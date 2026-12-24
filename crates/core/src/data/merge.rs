@@ -13,7 +13,7 @@
 //! （[`clear_if_never_used`]）。显示用的“还占着多少”不能用来判断：它不算合并不了的。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -44,6 +44,10 @@ const RETRY: Duration = Duration::from_secs(300);
 const LONGEST_RETRY: Duration = Duration::from_secs(24 * 3600);
 /// 连着这么多步什么也没有做成，就不再做：驱动说还有，又做不了。
 const MAX_IDLE: u32 = 16;
+/// 算放不放得下刚才没写成的时，给驱动自己的余量多留的，最多这么多。
+const SLACK: u64 = 1 << 20;
+/// 没有空间白抄了的，下一次至少要比这次多出这么多倍的 [`STEP`]：越试越多，最多到这里。
+const MOST_ROOM: u64 = 1 << 30;
 
 /// 合并哪些。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,8 +139,16 @@ pub enum MergeCase {
     #[default]
     Nothing,
     Running,
-    /// 做到一半，先让快没有空间的存储位置做。
-    GaveWay,
+    /// 做到一半，先做插进来的这一个（正在做的）。`both`：这里也快没有空间了，它有空间了就轮到这里。
+    GaveWay {
+        to: Option<String>,
+        both: bool,
+    },
+    /// 该合并了，正在做别的这一个。`urgent`：这里快没有空间了，它有空间了就轮到这里。
+    Waiting {
+        to: String,
+        urgent: bool,
+    },
     Paused,
     /// 没有常驻进程。
     NoDaemon,
@@ -164,7 +176,8 @@ impl MergeCase {
         match self {
             MergeCase::Nothing => "nothing",
             MergeCase::Running => "running",
-            MergeCase::GaveWay => "gave_way",
+            MergeCase::GaveWay { .. } => "gave_way",
+            MergeCase::Waiting { .. } => "waiting",
             MergeCase::Paused => "paused",
             MergeCase::NoDaemon => "no_daemon",
             MergeCase::NotInUse => "not_in_use",
@@ -188,6 +201,8 @@ pub struct MergeState {
     pub remaining: u64,
     /// 合并不了的原因：有读不出来、留着没有动的段文件。
     pub problem: Option<String>,
+    /// 可能还有该去掉的旧内容：没有还占着的，也还要完整地合并一遍。
+    pub old: bool,
 }
 
 impl MergeState {
@@ -197,7 +212,27 @@ impl MergeState {
         Some(match &self.case {
             MergeCase::Nothing => return None,
             MergeCase::Running => format!("正在合并，已腾出 {}", size_text(self.freed)),
-            MergeCase::GaveWay => "合并到一半停着，先让快没有空间的存储位置合并，之后接着做".into(),
+            MergeCase::GaveWay { to: None, .. } => {
+                "合并到一半停着，先合并快没有空间的存储位置，之后接着做".into()
+            }
+            MergeCase::GaveWay {
+                to: Some(to),
+                both: false,
+            } => format!(
+                "合并到一半停着，先合并存储位置 {to}（它快没有空间时插了队），之后接着做"
+            ),
+            MergeCase::GaveWay {
+                to: Some(to),
+                both: true,
+            } => format!(
+                "合并到一半停着：这里和存储位置 {to} 都快没有空间，轮流合并，它有空间了就接着做这里"
+            ),
+            MergeCase::Waiting { to, urgent: true } => {
+                format!("该合并了，正在合并存储位置 {to}，它有空间了就轮到这里")
+            }
+            MergeCase::Waiting { to, urgent: false } => {
+                format!("该合并了，等存储位置 {to} 合并完就做")
+            }
             MergeCase::Paused => "合并的任务暂停着，继续之后才腾出来".into(),
             MergeCase::NoDaemon => {
                 "没有 serve 或 mount 在运行，不会自己合并；想腾出来可以要求现在就合并".into()
@@ -228,6 +263,17 @@ impl MergeState {
         })
     }
 
+    /// 已经在做，或者排着、暂停着：不用再要求。
+    pub fn under_way(&self) -> bool {
+        matches!(
+            self.case,
+            MergeCase::Running
+                | MergeCase::GaveWay { .. }
+                | MergeCase::Waiting { .. }
+                | MergeCase::Paused
+        )
+    }
+
     /// 用户要求现在就合并的话会早些腾出来。
     pub fn by_hand(&self) -> bool {
         matches!(
@@ -255,13 +301,16 @@ impl MergeState {
 struct Rest {
     until: Instant,
     cancelled: bool,
+    /// 那时已经快没有空间了。原来不是、现在是的，不等到时候；用户取消的除外。
+    short: bool,
     /// 在等空间：可用空间到了这么多、或者又删掉了一些（`reclaimable` 多了），就不用等到时候。
     space: Option<(u64, u64)>,
 }
 
 impl Rest {
-    fn over(&self, now: Instant, st: &Stat) -> bool {
+    fn over(&self, now: Instant, st: &Stat, short: bool) -> bool {
         now >= self.until
+            || (short && !self.short && !self.cancelled)
             || self.space.is_some_and(|(free, reclaimable)| {
                 st.free.is_some_and(|f| f >= free) || st.reclaimable.unwrap_or(0) > reclaimable
             })
@@ -270,19 +319,27 @@ impl Rest {
 
 /// 上一次抄了一阵，什么也没有腾出来。状况没有变就不再开始，不管过了多久：不然没有人动这块盘，它也一直在写。
 /// 变了也要歇够，一次比一次久：可用空间忽多忽少时，每次都像是变了。
+///
+/// 等的那件事有了结果，就不用歇够：有了要的那么多空间，或者从不缺空间变成快没有空间。这两样都不会来回地
+/// 触发：再白抄一次，要的空间只会更多；快没有空间时也白抄过的，要不缺了再缺、又歇够了，才再算一次。
 #[derive(Clone, Copy, Debug)]
 struct Fruitless {
     times: u32,
     until: Instant,
     shape: Shape,
-    /// 可用空间到了这么多，也算变了。
+    /// 可用空间到了这么多，就是有空间了。
     free: Option<u64>,
+    /// 快没有空间的时候也白抄过；那之后不缺过。
+    short: bool,
+    eased: bool,
 }
 
 impl Fruitless {
-    fn holds(&self, now: Instant, st: &Stat, shape: Shape) -> bool {
+    fn holds(&self, now: Instant, st: &Stat, shape: Shape, short: bool) -> bool {
         let room = self.free.zip(st.free).is_some_and(|(want, f)| f >= want);
-        now < self.until || (self.shape == shape && !room)
+        let rested = now >= self.until;
+        let pressed = short && (!self.short || (self.eased && rested));
+        !room && !pressed && (!rested || self.shape == shape)
     }
 }
 
@@ -309,8 +366,10 @@ impl Shape {
 /// 只在内存里的。
 #[derive(Debug, Default)]
 struct Note {
-    /// 写入因为没有空间失败过：不等到触到保留空间。
-    asked: bool,
+    /// 写入因为没有空间失败过：可用空间到这么多，那一次才写得成。没有到之前算快没有空间。
+    asked: Option<u64>,
+    /// 上一次以为写得成了的时候，可用空间有这么多。又没有写成，就是还不够。
+    seemed: Option<u64>,
     rest: Option<Rest>,
     fruitless: Option<Fruitless>,
     /// 去掉旧内容的那一遍歇着，不影响腾空间的。
@@ -356,13 +415,21 @@ struct Judged {
 impl Note {
     fn judge(&mut self, l: &LocationInfo, st: &Stat, old: bool, now: Instant) -> Judged {
         let m = st.merge.unwrap_or_default();
+        if let Some(free) = l.free
+            && self.asked.take_if(|need| free >= *need).is_some()
+        {
+            self.seemed = Some(free);
+        }
+        let short = self.short(l);
         for rest in [&mut self.rest, &mut self.old_rest] {
-            rest.take_if(|r| r.over(now, st));
+            rest.take_if(|r| r.over(now, st, short));
+        }
+        if let Some(f) = &mut self.fruitless {
+            f.eased |= !short;
         }
         let shape = Shape::of(st, old);
-        let holds = |f: Fruitless| f.holds(now, st, shape);
+        let holds = |f: Fruitless| f.holds(now, st, shape, short);
         let resting = self.rest.is_some() || self.fruitless.is_some_and(holds);
-        let short = self.short(l);
         let held = self.held.min(st.reclaimable.unwrap_or(0));
         let enough = |free: u64| {
             let after = free.saturating_add(held);
@@ -380,8 +447,26 @@ impl Note {
         Judged { want, resting }
     }
 
+    /// 现在快没有空间了。只看现在：写入失败过的，有了那次要的空间就不算了。
     fn short(&self, l: &LocationInfo) -> bool {
-        self.asked || l.free.is_some_and(|f| f <= line(l))
+        l.free.is_some_and(|f| f <= line(l))
+            || self
+                .asked
+                .is_some_and(|need| l.free.is_none_or(|f| f < need))
+    }
+
+    /// 往 `l` 写 `size` 字节，没有空间。
+    fn ask(&mut self, l: &LocationInfo, size: u64) {
+        let need = line(l)
+            .saturating_add(size + size / 8)
+            .saturating_add(l.reserve.min(SLACK));
+        let more = self.seemed.map(|f| f.saturating_add(size.max(1)));
+        self.asked = self.asked.max(Some(need)).max(more);
+    }
+
+    /// 不用再为写入失败过急着做了。
+    fn unask(&mut self) {
+        (self.asked, self.seemed) = (None, None);
     }
 }
 
@@ -419,7 +504,9 @@ struct Job {
     loc: LocationId,
     at: MergedAt,
     /// 一开始用的那个实例：做到一半重新接入过的，从头再来。没有时是还没有开始。
-    store: Option<Arc<dyn ObjectStore>>,
+    ///
+    /// 只认得出它，不拿着它：暂停、限速、让着别处时都可能停很久，这期间下线、移除要马上放开那块盘。
+    store: Option<Weak<dyn ObjectStore>>,
     urgency: Option<MergeUrgency>,
     /// 做完之后去掉旧内容的记号。
     old: bool,
@@ -445,6 +532,20 @@ impl Job {
             remaining: 0,
             seen: None,
             idle: 0,
+        }
+    }
+
+    /// 停着的这一个快没有空间了，改成先做它。
+    fn hurry(&mut self, how: How) {
+        if self.how != How::All && self.how != how {
+            (self.how, self.urgency) = (how, None);
+        }
+    }
+
+    /// 扔掉做到一半的；那个实例已经放开了的，关掉时扔掉了。
+    fn abandon(&self) {
+        if let Some(s) = self.store.as_ref().and_then(Weak::upgrade) {
+            s.abandon_merge();
         }
     }
 }
@@ -481,6 +582,19 @@ impl DataLayer {
         self.merge_note(loc, |n| n.fruitless = None);
     }
 
+    /// 放开了：做到一半的没有了。
+    pub(super) fn merging_detached(&self, loc: LocationId) {
+        self.merge_note(loc, |n| (n.running, n.gave_way) = (false, false));
+    }
+
+    /// 除了 `but`，现在正在合并的那一个的名字。
+    fn merging_now(&self, view: &[LocationInfo], but: LocationId) -> Option<String> {
+        let notes = self.merging.lock().unwrap_or_else(|e| e.into_inner());
+        let running = |l: &&LocationInfo| notes.at.get(&l.id).is_some_and(|n| n.running);
+        let l = view.iter().filter(|l| l.id != but).find(running)?;
+        Some(l.name.clone())
+    }
+
     /// 这里现在能不能合并：在线，而且用户没有要停用它。排空中的本来就要搬空，只在要求时做。
     fn may_merge(l: &LocationInfo, asked: bool) -> bool {
         l.available()
@@ -511,7 +625,7 @@ impl DataLayer {
                 let judged = n.judge(&l, &st, old, now);
                 if !judged.want.is_some_and(How::urgent) {
                     // 没有能腾的：不用再记着。
-                    n.asked = false;
+                    n.unask();
                 }
                 judged.want.filter(|_| !judged.resting)
             });
@@ -527,11 +641,13 @@ impl DataLayer {
         !self.merges_due().is_empty()
     }
 
-    /// 往 `loc` 写因为没有空间没有成：不等到触到保留空间，尽快合并。返回给人看的说明；没有还占着的是 `None`。
-    pub(crate) fn short_so_merge(&self, loc: LocationId) -> Option<String> {
+    /// 往 `loc` 写 `size` 字节，因为没有空间没有成：不等到触到保留空间，尽快合并。返回给人看的说明；没有还占着的
+    /// 是 `None`。
+    pub(crate) fn short_so_merge(&self, loc: LocationId, size: u64) -> Option<String> {
         let st = self.store(loc).filter(|s| s.merges())?.recorded_stat();
         let held = st.reclaimable.filter(|b| *b > 0)?;
-        self.merge_note(loc, |n| n.asked = true);
+        let l = self.view().into_iter().find(|l| l.id == loc)?;
+        self.merge_note(loc, |n| n.ask(&l, size));
         let state = self.merge_state(loc)?;
         let how = match state.by_hand() {
             true => "（maintain merge，或者存储位置页面上的“现在就合并”）",
@@ -587,8 +703,11 @@ impl DataLayer {
     /// 一个存储位置的合并现在怎样；不用合并的驱动没有。
     pub fn merge_state(&self, loc: LocationId) -> Option<MergeState> {
         let store = self.store(loc).filter(|s| s.merges())?;
-        let l = self.view().into_iter().find(|l| l.id == loc)?;
+        let view = self.view();
+        let other = self.merging_now(&view, loc);
+        let l = view.into_iter().find(|l| l.id == loc)?;
         let st = store.recorded_stat();
+        let held = st.reclaimable.unwrap_or(0);
         let (now, keeper) = (self.merge_clock(), self.merge_keeper());
         let (old, has_old) = (
             self.old_content_due(loc),
@@ -598,15 +717,18 @@ impl DataLayer {
         Some(self.merge_note(loc, |n| {
             let judged = n.judge(&l, &st, old, now);
             let left = |r: &Rest| r.until.saturating_duration_since(now);
-            let case = if n.running {
+            let urgent = judged.want.is_some_and(How::urgent) && !judged.resting;
+            let case = if (n.running || n.gave_way) && keeper == Keeper::Paused {
                 // 停在暂停上的，不说正在做。
-                match keeper {
-                    Keeper::Paused => MergeCase::Paused,
-                    _ => MergeCase::Running,
-                }
+                MergeCase::Paused
+            } else if n.running {
+                MergeCase::Running
             } else if n.gave_way {
-                MergeCase::GaveWay
-            } else if st.reclaimable.unwrap_or(0) == 0 {
+                MergeCase::GaveWay {
+                    to: other,
+                    both: urgent,
+                }
+            } else if held == 0 && !has_old {
                 MergeCase::Nothing
             } else if !Self::may_merge(&l, false) {
                 MergeCase::NotInUse
@@ -614,14 +736,26 @@ impl DataLayer {
                 MergeCase::NoDaemon
             } else {
                 match (judged.want, judged.resting) {
-                    (None, _) if n.short(&l) => MergeCase::Scattered,
+                    (None, _) if n.short(&l) && held > 0 => MergeCase::Scattered,
                     (None, _) if has_old && !old => MergeCase::AfterRewrite,
+                    // 别的都做完了，只剩读不出来的。
+                    (None, _) if let Some(r) = n.old_rest.filter(|_| old) => {
+                        let why = problem.clone().unwrap_or_else(|| "没有进展".into());
+                        MergeCase::Failed(why, Some(left(&r)))
+                    }
                     (None, _) => MergeCase::UntilHalf,
                     (Some(_), _) if keeper == Keeper::Paused => MergeCase::Paused,
+                    (Some(_), false) if let Some(to) = other => MergeCase::Waiting { to, urgent },
                     (Some(_), false) => MergeCase::Soon,
                     (Some(_), true) => match (n.rest, n.need) {
                         (Some(r), _) if r.cancelled => MergeCase::Cancelled(left(&r)),
-                        (_, Some(need)) => MergeCase::NoRoom(need),
+                        (r, Some(need)) => {
+                            // 到了这么多才接着做，现在还差多少。
+                            let rest = r.and_then(|r| Some(r.space?.0));
+                            let want = rest.max(n.fruitless.and_then(|f| f.free));
+                            let left = want.zip(st.free).map(|(w, f)| w.saturating_sub(f));
+                            MergeCase::NoRoom(left.unwrap_or(need).max(1))
+                        }
                         (r, None) => {
                             // 白抄了一遍的，时间到了也不一定再试。
                             let r = r.filter(|_| n.fruitless.is_none());
@@ -637,6 +771,7 @@ impl DataLayer {
                 problem,
                 freed: if doing { n.state.freed } else { 0 },
                 remaining: if doing { n.state.remaining } else { 0 },
+                old: has_old,
             }
         }))
     }
@@ -653,19 +788,30 @@ impl DataLayer {
             MergeAsk::Now(only) => self.merges_asked(only)?,
         };
         let mut report = MergeReport::default();
-        // 后来的先做：快没有空间的插在做到一半的前面。
+        // 后来的先做：快没有空间的插在做到一半的前面。一个存储位置只有一个，几个都快没有空间时轮流。
         let mut jobs: Vec<Job> = todo.iter().rev().map(|(h, l)| Job::new(*h, l)).collect();
         // 这一次里做过、没有腾出来的：不再为它停下别的。
         let mut useless = HashSet::new();
         while let Some(mut job) = jobs.pop() {
+            // 轮到它了：第一步之前也可能因为限速等着。
+            self.merge_note(job.loc, |n| {
+                (n.gave_way, n.running) = (false, true);
+                n.state.freed = job.at.freed;
+                n.state.remaining = job.remaining;
+            });
             let ended = self.merge_at(&mut job, &useless, progress);
             self.merge_note(job.loc, |n| n.running = false);
             let ended = match ended {
                 Ok(Ended::GaveWay(how, to)) => {
                     // 做到一半的留在驱动里，回来接着做。
                     self.merge_note(job.loc, |n| n.gave_way = job.store.is_some());
+                    let mut next = match jobs.iter().position(|j| j.loc == to.id) {
+                        Some(i) => jobs.remove(i),
+                        None => Job::new(how, &to),
+                    };
+                    next.hurry(how);
                     jobs.push(job);
-                    jobs.push(Job::new(how, &to));
+                    jobs.push(next);
                     continue;
                 }
                 Ok(ended) => ended,
@@ -695,9 +841,7 @@ impl DataLayer {
     fn drop_halves(&self, job: &Job, rest: &[Job]) {
         for j in rest.iter().chain([job]) {
             self.merge_note(j.loc, |n| n.gave_way = false);
-            if let Some(s) = &j.store {
-                s.abandon_merge();
-            }
+            j.abandon();
         }
     }
 
@@ -723,7 +867,14 @@ impl DataLayer {
         job.at.why = self.note_ended(job.loc, job.how, ended)?;
         let at = job.at;
         if at.freed > 0 || at.why.is_some() || at.copied > 0 || job.how == How::All {
-            report.at.push(at);
+            // 一次里又轮到过的，算在一起。
+            match report.at.iter_mut().find(|a| a.name == at.name) {
+                Some(a) => {
+                    (a.copied, a.freed) = (a.copied + at.copied, a.freed + at.freed);
+                    a.why = at.why;
+                }
+                None => report.at.push(at),
+            }
         }
         Ok(())
     }
@@ -801,19 +952,23 @@ impl DataLayer {
                 return Ok(Ended::Left("离线了".into()));
             };
             // 重新接入过：没来得及落盘的删除又回来了，或者根本是另一块盘，从头再来。
-            if job.store.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &store)) {
+            let same = |s: &Weak<dyn ObjectStore>| Weak::ptr_eq(s, &Arc::downgrade(&store));
+            if job.store.as_ref().is_some_and(|s| !same(s)) {
                 return Ok(Ended::Left("重新接入了".into()));
             }
-            // 自己不缺空间时，先让缺的做；自己也缺了，不等占到一半。
-            let short = self.merge_note(loc, |n| n.short(l));
-            if !short && let Some((how, l)) = self.more_urgent(loc, useless) {
+            // 每一步都按现在的情形看：自己不缺空间（或者缺，这样做也腾不出来）时，先让缺的做；自己也缺了，
+            // 不等占到一半。
+            let (st, now) = (store.recorded_stat(), self.merge_clock());
+            let mine = self.merge_note(loc, |n| n.judge(l, &st, false, now).want);
+            let urgent = mine.is_some_and(How::urgent);
+            if !urgent && let Some((how, l)) = self.more_urgent(loc, useless) {
                 return Ok(Ended::GaveWay(how, l));
             }
-            if short && job.how == How::Routine {
-                (job.how, job.urgency) = (How::LowSpace, None);
+            if urgent && job.how == How::Routine {
+                job.hurry(How::LowSpace);
             }
             if job.store.is_none() {
-                job.store = Some(store.clone());
+                job.store = Some(Arc::downgrade(&store));
                 // 先定下从哪里开始算旧的，再取时刻：这之后删掉的，归下一遍。
                 job.old = job.how == How::All && self.begin_old_content_pass(loc)?;
             }
@@ -847,8 +1002,6 @@ impl DataLayer {
             job.at.freed += step.freed;
             job.remaining = step.remaining;
             self.merge_note(loc, |n| {
-                n.gave_way = false;
-                n.running = true;
                 n.state.freed = job.at.freed;
                 n.state.remaining = job.remaining;
             });
@@ -911,14 +1064,14 @@ impl DataLayer {
         let Some(st) = self.store(loc).map(|s| s.recorded_stat()) else {
             return;
         };
-        let free = match ended {
+        let more = match ended {
             Ended::Blocked(MergeBlocked::NoSpace { need }) => {
-                let more = need.unwrap_or(at.copied).max(STEP);
-                st.free.map(|f| f.saturating_add(more))
+                Some(need.unwrap_or(at.copied).max(STEP))
             }
             _ => None,
         };
         let (now, old) = (self.merge_clock(), self.old_content_due(loc));
+        let l = self.view().into_iter().find(|l| l.id == loc);
         self.merge_note(loc, |n| {
             let wrote = at.copied > 0 || matches!(ended, Ended::Broke(_));
             if !wrote || at.freed > 0 {
@@ -927,13 +1080,19 @@ impl DataLayer {
                 }
                 return;
             }
-            let times = n.fruitless.map_or(0, |f| f.times) + 1;
+            let before = n.fruitless;
+            let times = before.map_or(0, |f| f.times) + 1;
+            // 越试要的越多：空间一点点多出来时也不会每次都试。
+            let more = more.map(|m: u64| m.max((STEP << (times - 1).min(8)).min(MOST_ROOM)));
+            let free = st.free.zip(more).map(|(f, m)| f.saturating_add(m));
             let wait = RETRY * 2_u32.saturating_pow(times.min(20) - 1);
             n.fruitless = Some(Fruitless {
                 times,
                 until: now + wait.min(LONGEST_RETRY),
                 shape: Shape::of(&st, old),
-                free,
+                free: free.max(before.and_then(|f| f.free)),
+                short: l.is_some_and(|l| n.short(&l)) || before.is_some_and(|f| f.short),
+                eased: false,
             });
         });
     }
@@ -947,9 +1106,12 @@ impl DataLayer {
     ) -> Result<Option<String>, DataError> {
         let st = self.store(loc).map(|s| s.recorded_stat());
         let now = self.merge_clock();
+        let l = self.view().into_iter().find(|l| l.id == loc);
+        let short = l.is_some_and(|l| self.merge_note(loc, |n| n.short(&l)));
         let rest = |d: Duration| Rest {
             until: now + d,
             cancelled: false,
+            short,
             space: None,
         };
         let mut need = None;
@@ -962,7 +1124,7 @@ impl DataLayer {
                         ..rest(REST)
                     });
                     n.need = None;
-                    n.asked = false;
+                    n.unask();
                 });
                 return Ok(None);
             }
@@ -1010,7 +1172,7 @@ impl DataLayer {
                 n.held = 0;
             }
             if why.is_none() {
-                n.asked = false;
+                n.unask();
             }
             if why.is_none() && how == How::All {
                 n.old_rest = None;
@@ -1187,8 +1349,8 @@ pub struct OldContent {
 }
 
 impl OldContent {
-    /// 给人看的一句。`leaked`：在换掉可能泄露了的密钥。
-    pub fn describe(&self, leaked: bool) -> String {
+    /// 给人看的一句。`leaked`：在换掉可能泄露了的密钥；`merge`：那里的合并现在怎样，离线时没有。
+    pub fn describe(&self, leaked: bool, merge: Option<&MergeState>) -> String {
         let what = match leaked {
             true => "用泄露之前的密钥加密的旧内容（和没有加密的）",
             false => "没有加密的旧内容",
@@ -1202,9 +1364,20 @@ impl OldContent {
             }
             (None, _) => "多少还不知道".into(),
         };
-        let then = match &self.problem {
-            Some(why) => format!("现在去不掉：{why}"),
-            None => "旧的都换过来、删掉、合并掉之后才没有，serve 或 mount 运行时会自己做".into(),
+        let now = merge.and_then(|m| Some((m.text()?, m)));
+        let then = match (&self.problem, now) {
+            (Some(why), _) => format!("现在去不掉：{why}"),
+            (None, Some((text, m))) => format!(
+                "旧的都换过来、删掉、完整地合并一遍之后才没有：{text}{}",
+                if m.by_hand() {
+                    "（maintain merge）"
+                } else {
+                    ""
+                }
+            ),
+            (None, None) => {
+                "旧的都换过来、删掉、合并掉之后才没有，serve 或 mount 运行时会自己做".into()
+            }
         };
         format!(
             "删掉了、或者等着删的{what}可能还留在大文件里（{size}），直接看文件就找得到；{then}"

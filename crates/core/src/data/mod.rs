@@ -1014,6 +1014,7 @@ impl DataLayer {
     /// 不再使用一个存储位置。进行中的读写已经拿到的句柄不受影响。
     pub fn detach(&self, id: LocationId) {
         self.stores.write().unwrap().retain(|(i, _)| *i != id);
+        self.merging_detached(id);
     }
 
     /// 运行中接入一个新的存储位置。已经接入的存储位置不能重复接入。

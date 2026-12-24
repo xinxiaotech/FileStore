@@ -122,7 +122,8 @@ impl DataLayer {
         let policy = self.policy.policy_of(blob)?;
         let fallback = self.fallback_selector();
         // 放不放得下看存下的大小。
-        let view = self.room_for(&self.view(), data.len() as u64, purpose);
+        let stored = data.len() as u64;
+        let view = self.room_for(&self.view(), stored, purpose);
         let min = &policy.min_copies;
         let need = min.required();
         if view.is_empty() {
@@ -166,7 +167,7 @@ impl DataLayer {
             }
             let reached = min.count(&view, planned.iter().chain(&spare).copied());
             if reached < need {
-                return Err(self.min_copies_not_met(&policy, &view, need, reached, &[]));
+                return Err(self.min_copies_not_met(&policy, &view, stored, need, reached, &[]));
             }
         }
         // 写缓存写下的缓存副本的有效期从写入时起算。
@@ -244,7 +245,14 @@ impl DataLayer {
                 now,
             );
             if batch.is_empty() {
-                return Err(self.min_copies_not_met(&policy, &view, need, have, &progress.failed));
+                return Err(self.min_copies_not_met(
+                    &policy,
+                    &view,
+                    stored,
+                    need,
+                    have,
+                    &progress.failed,
+                ));
             }
         }
     }
@@ -292,11 +300,12 @@ impl DataLayer {
     /// `failed` 是这次写失败的存储位置。另外列出持久副本要求、写缓存和备用存储位置本来会用到、
     /// 现在不能写的存储位置（没有接入、下线、离线、只读、没有空间、触到保留空间），并说明
     /// 备用存储位置的情况：没有设置，或者没有存储位置符合。`sized` 是这次写入用的视图
-    /// （见 [`DataLayer::room_for`]），按它判断有没有空间。
+    /// （见 [`DataLayer::room_for`]），按它判断有没有空间；`size` 是要写多少。
     fn min_copies_not_met(
         &self,
         policy: &Policy,
         sized: &[LocationInfo],
+        size: u64,
         need: usize,
         reached: usize,
         failed: &[(LocationId, StorageError)],
@@ -318,7 +327,7 @@ impl DataLayer {
         for (loc, e) in failed {
             reasons.push(format!("存储位置 {} 写入失败（{e}）", name(*loc)));
             if *e == StorageError::NoSpace {
-                reasons.extend(self.short_so_merge(*loc));
+                reasons.extend(self.short_so_merge(*loc, size));
                 space += 1;
             } else {
                 other += 1;
@@ -384,7 +393,7 @@ impl DataLayer {
                         crate::reserve::size_text(free)
                     )
                 });
-                reasons.extend(self.short_so_merge(l.id));
+                reasons.extend(self.short_so_merge(l.id, size));
                 continue;
             }
             other += 1;

@@ -102,9 +102,18 @@ pub(crate) fn status(svc: &Services) -> R {
             (
                 "old_content",
                 l.old_content.as_ref().map_or("null".into(), |o| {
+                    let merge = svc.layer.merge_state(l.id);
+                    let text = merge.as_ref().and_then(|m| m.text());
                     json::object(&[
                         ("bytes", json::opt_u64(o.bytes)),
                         ("problem", json::opt_string(o.problem.as_deref())),
+                        // 那里的合并现在怎样，给人看的一句；离线时是 null。
+                        ("merge", json::opt_string(text.as_deref())),
+                        // 现在能要求合并：在线，而且没有正在做或者排着的。
+                        (
+                            "can_merge",
+                            merge.is_some_and(|m| !m.under_way()).to_string(),
+                        ),
                     ])
                 }),
             ),

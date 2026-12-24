@@ -11,6 +11,7 @@ use super::encryption::{World, files};
 use super::merging::{SEGMENTS, small};
 use crate::clock::Clock as _;
 use crate::data::{BlobId, Keeper, MergeAsk, MergeCase, MergeReport};
+use crate::encryption;
 use crate::locations;
 use crate::placement::Locations as _;
 use crate::reserve::Reserve;
@@ -442,7 +443,9 @@ fn cancelling_drops_the_half_that_gave_way_too() {
         let half = |name: &str| files(&r.w.location_dir(name).join("incoming")).len();
         if half("a") == 1 && half("b") == 1 {
             halves += 1;
-            assert_eq!(l.merge_state(r.id("a")).unwrap().case, MergeCase::GaveWay);
+            let case = l.merge_state(r.id("a")).unwrap().case;
+            let to = Some("b".into());
+            assert_eq!(case, MergeCase::GaveWay { to, both: false });
         }
         halves < 2
     });
@@ -590,7 +593,7 @@ fn what_is_told_about_merging_names_the_case() {
     assert_eq!(case(), MergeCase::Scattered);
     let text = l.merge_state(id).unwrap().text().unwrap();
     assert!(text.contains("不会自己合并"), "{text}");
-    let why = l.short_so_merge(id).unwrap();
+    let why = l.short_so_merge(id, 4000).unwrap();
     assert!(why.contains(&text) && why.contains("maintain merge"));
     // 删得多一些：该合并了。
     let left = r.thin(left, 3, false);
@@ -632,4 +635,324 @@ fn what_is_told_about_merging_names_the_case() {
     assert_eq!(case(), MergeCase::Soon);
     r.round(Duration::ZERO);
     r.w.assert_reads(&left);
+}
+
+/// 几个都快没有空间：轮流，各做到又写得进去为止。写入失败过的也一样，不因为失败过就一直占着。说的也对。
+#[test]
+fn full_locations_take_turns_until_each_is_writable_again() {
+    for names in [&["a", "b"][..], &["a", "b", "c"]] {
+        let r = rig(names);
+        let left = r.thin(r.fill(120), 3, true);
+        let l = &r.w.r().layer;
+        l.set_merge_keeper(Some(Arc::new(|| Keeper::Ready)));
+        for name in names {
+            r.shim.step(name, 1000);
+            r.w.reserve(name, 1000);
+            r.shim.capacity(name, Some(r.w.bytes_on(name) + 100));
+        }
+        r.w.look();
+        r.w.r().live.invalidate();
+        for name in names {
+            l.short_so_merge(r.id(name), 4000).unwrap();
+        }
+        // 这么多才写得进去：保留空间、它的四分之一、要写的和一点余量。
+        let writable = 1000 + 250 + 4500 + 1000;
+        let (mut turns, mut recovered) = (Vec::new(), Vec::new());
+        l.merge_with(MergeAsk::Due, &mut |_, _| {
+            r.w.look();
+            r.w.r().live.invalidate();
+            let view = r.w.r().live.locations();
+            let at = |n: &str| view.iter().find(|l| l.name == n).unwrap();
+            let free = |n: &str| at(n).free.unwrap();
+            let case = |n: &str| l.merge_state(r.id(n)).unwrap().case;
+            let doing: Vec<_> = (names.iter())
+                .filter(|n| case(n) == MergeCase::Running)
+                .collect();
+            let [doing] = doing[..] else {
+                panic!("正在做的是 {doing:?}");
+            };
+            if turns.last() != Some(doing) {
+                turns.push(doing);
+            }
+            for n in names.iter().filter(|n| *n != doing) {
+                let line = if recovered.contains(n) {
+                    1251
+                } else {
+                    writable
+                };
+                let full = free(n) < line && at(n).merge_gain > 0;
+                match case(n) {
+                    MergeCase::GaveWay { to, both } => {
+                        assert_eq!((to.as_deref(), both), (Some(*doing), full), "{n}");
+                    }
+                    MergeCase::Waiting { to, urgent } => {
+                        assert_eq!((to.as_str(), urgent), (*doing, full), "{n}");
+                    }
+                    _ => assert_eq!(at(n).reclaimable, Some(0), "{n}"),
+                }
+            }
+            for n in names {
+                if free(n) >= writable && !recovered.contains(n) {
+                    // 刚写得进去：这时别的没有一个已经做得多出很多。
+                    recovered.push(*n);
+                    let most = names.iter().map(|n| free(n)).max().unwrap();
+                    assert!(most < 4 * writable, "{n} 等到别的都有 {most} 了");
+                }
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(recovered.len(), names.len(), "{recovered:?}");
+        assert!(turns.len() > names.len(), "没有轮流：{turns:?}");
+        r.w.assert_reads(&left);
+        assert!(names.iter().all(|n| r.w.held(n) == Some(0)));
+    }
+}
+
+/// 这个进程在 `dir` 里打开着的文件。
+#[cfg(target_os = "linux")]
+fn open_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+    let all = fds.filter_map(|e| std::fs::read_link(e.path()).ok());
+    all.filter(|p| p.starts_with(dir)).collect()
+}
+
+/// 不再用 `name` 了：几秒之内它的文件都关掉了。
+#[cfg(target_os = "linux")]
+fn assert_released(r: &Rig, name: &str, what: &str) {
+    let dir = r.w.location_dir(name);
+    assert!(!open_in(&dir).is_empty(), "{what}：没有测到要测的");
+    locations::set_desired(&r.w.r().meta, name, crate::placement::DesiredState::Offline).unwrap();
+    r.w.r().live.release_taken_offline(&r.w.r().layer);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !open_in(&dir).is_empty() {
+        assert!(
+            std::time::Instant::now() < until,
+            "{what}：还开着 {:?}",
+            open_in(&dir)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(files(&dir.join("incoming")).len(), 0, "{what}");
+}
+
+/// 任务停着（暂停、限速、让着别处）的时候下线：马上放开那块盘，不等任务接着做。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_location_taken_offline_is_released_while_a_task_waits() {
+    use crate::benchmark;
+    // 正在合并的，第几步都一样。
+    for at in [2, 3, 6] {
+        let r = rig(&["a"]);
+        r.thin(r.fill(60), 3, true);
+        r.shim.step("a", 1000);
+        let mut n = 0;
+        let ask = MergeAsk::Now(Some(r.id("a")));
+        let l = &r.w.r().layer;
+        let done = l.merge_with(ask, &mut |_, _| {
+            n += 1;
+            if n == at {
+                assert_released(&r, "a", "合并");
+            }
+            true
+        });
+        let done = done.unwrap();
+        assert!(done.at[0].why.is_some() && n == at, "{done:?}");
+    }
+    // 做到一半、让给了别处的。
+    {
+        let r = rig(&["a", "b"]);
+        let left = r.thin(r.fill(60), 3, true);
+        ["a", "b"].iter().for_each(|n| r.shim.step(n, 1000));
+        r.w.reserve("b", 1000);
+        let l = &r.w.r().layer;
+        let (mut n, mut released) = (0, false);
+        let ask = MergeAsk::Now(Some(r.id("a")));
+        l.merge_with(ask, &mut |_, _| {
+            n += 1;
+            if n == 4 {
+                r.shim.capacity("b", Some(r.w.bytes_on("b") + 100));
+                r.w.look();
+                r.w.r().live.invalidate();
+            }
+            let case = l.merge_state(r.id("a")).map(|s| s.case);
+            if !released && matches!(case, Some(MergeCase::GaveWay { .. })) {
+                released = true;
+                assert_released(&r, "a", "让着别处");
+            }
+            true
+        })
+        .unwrap();
+        assert!(released);
+        r.w.assert_reads(&left);
+    }
+    // 回收。
+    {
+        let r = rig(&["a"]);
+        let all = r.fill(20);
+        all[..10].iter().for_each(|f| r.w.remove(f.0));
+        r.w.clock.advance(Duration::from_secs(3600));
+        let l = &r.w.r().layer;
+        let waiting = l.pending_delete_count().unwrap();
+        let mut n = 0;
+        l.reclaim_with(&mut |_, _| {
+            n += 1;
+            if n == 5 {
+                assert_released(&r, "a", "回收");
+            }
+            true
+        })
+        .unwrap();
+        // 没有问到落盘了没有的，记录都留着。
+        assert_eq!(l.pending_delete_count().unwrap(), waiting);
+    }
+    // 测速。
+    {
+        let r = rig(&["a", "b"]);
+        r.fill(4);
+        let opts = benchmark::Options::default();
+        let (l, live) = (&r.w.r().layer, &r.w.r().live);
+        let mut n = 0;
+        let _ = benchmark::test_location(l, live, r.id("a"), &opts, &|| false, &mut |_, _| {
+            n += 1;
+            if n == 4 {
+                // 只是数着它的调用的也不拿着。
+                assert_released(&r, "b", "同一块盘上的别处");
+                assert_released(&r, "a", "测速");
+            }
+            true
+        });
+        assert!(n >= 4);
+    }
+    // 检查、调和、重写：做到第几份都一样。
+    for what in ["检查", "调和", "重写"] {
+        let r = rig(&["a", "b"]);
+        r.w.master();
+        r.fill(20);
+        let l = &r.w.r().layer;
+        encryption::set_encrypted(l, "a", true).unwrap();
+        let mut n = 0;
+        let mut progress = |_: usize, _: usize| {
+            n += 1;
+            if n == 3 {
+                assert_released(&r, "a", what);
+            }
+            true
+        };
+        match what {
+            "检查" => drop(l.check_with(&mut progress).unwrap()),
+            "调和" => drop(l.reconcile_with(&mut progress).unwrap()),
+            _ => drop(l.rewrite_copies_with(&mut progress).unwrap()),
+        }
+        assert!(n >= 3, "{what}");
+    }
+}
+
+/// 白抄了一遍，歇着：要的空间有了，或者自己快没有空间了，不等到时候；没有变化的仍然不做。
+#[test]
+fn the_rest_after_a_useless_merge_ends_when_what_it_waited_for_is_there() {
+    // 别的程序占掉了空间。
+    let r = rig(&["s"]);
+    let left = r.thin(r.fill(40), 3, true);
+    let ctl = r.shim.of("s");
+    r.shim.step("s", 1000);
+    r.shim.capacity("s", Some(r.w.bytes_on("s") + 100_000));
+    *ctl.fails.lock().unwrap() = Some((3000, Fails::NoSpace));
+    let soon = Duration::from_secs(1);
+    r.round(soon);
+    let once = r.copied("s");
+    assert!(once > 3000);
+    (0..20).for_each(|_| drop(r.round(soon)));
+    assert_eq!(r.copied("s"), once);
+    let said = |r: &Rig| {
+        let l = &r.w.r().layer;
+        l.set_merge_keeper(Some(Arc::new(|| Keeper::Ready)));
+        l.merge_state(r.id("s")).unwrap().case
+    };
+    let MergeCase::NoRoom(need) = said(&r) else {
+        panic!("{:?}", said(&r));
+    };
+    // 有了说的那么多，马上做。
+    *ctl.fails.lock().unwrap() = None;
+    let now = r.w.bytes_on("s") + 100_000;
+    r.shim.capacity("s", Some(now + need - 5000));
+    r.round(soon);
+    assert_eq!(r.copied("s"), once);
+    r.shim.capacity("s", Some(now + need + 5000));
+    r.round(soon);
+    assert_eq!(r.w.held("s"), Some(0));
+    r.w.assert_reads(&left);
+
+    // 出错白抄了，然后快没有空间了。
+    for wants in [false, true] {
+        let r = rig(&["s"]);
+        let left = r.thin(r.fill(40), 3, true);
+        let ctl = r.shim.of("s");
+        r.shim.step("s", 1000);
+        r.w.reserve("s", 1000);
+        r.shim.capacity("s", Some(1 << 30));
+        *ctl.fails.lock().unwrap() = Some((3000, Fails::Error));
+        r.round(soon);
+        let once = r.copied("s");
+        assert!(once > 3000);
+        r.shim.capacity("s", Some(r.w.bytes_on("s") + 100));
+        if wants {
+            *ctl.fails.lock().unwrap() = None;
+            r.round(soon);
+            assert_eq!(r.w.held("s"), Some(0));
+        } else {
+            // 还是不行：只多试一次。
+            (0..200).for_each(|_| drop(r.round(Duration::from_secs(7200))));
+            let twice = r.copied("s");
+            assert!(twice > once && twice <= 2 * once + 1000, "{once} {twice}");
+            // 一会儿缺一会儿不缺，一个月。
+            for n in 0..30 * 24 * 12_u64 {
+                let free = if n % 2 == 0 { 100 } else { 1 << 29 };
+                r.shim.capacity("s", Some(r.w.bytes_on("s") + free));
+                r.round(Duration::from_secs(300));
+            }
+            let all = r.copied("s");
+            assert!(all <= 50 * (once + 1000), "{once} {all}");
+        }
+        r.w.assert_reads(&left);
+    }
+}
+
+/// 去掉旧内容的那一遍取消了：没有还占着的，也说着、说多久再试，能要求现在就做。
+#[test]
+fn a_cancelled_pass_over_old_content_is_told_about_and_can_be_asked_for() {
+    let r = rig(&["s"]);
+    r.w.master();
+    let l = &r.w.r().layer;
+    l.set_merge_keeper(Some(Arc::new(|| Keeper::Ready)));
+    let all = r.fill(12);
+    all[1..].iter().for_each(|f| r.w.remove(f.0));
+    encryption::set_encrypted(l, "s", true).unwrap();
+    r.w.rewrite();
+    r.w.reclaim();
+    // 快没有空间时顺手都合并掉了，但不是从头到尾的一遍。
+    let store = l.store_of(r.id("s")).unwrap();
+    while !store.merge_step(1 << 20, MergeUrgency::All).unwrap().done {}
+    drop(store);
+    r.w.look();
+    assert_eq!(r.w.held("s"), Some(0));
+    let state = || l.merge_state(r.id("s")).unwrap();
+    assert!(
+        state().old && state().case == MergeCase::Soon,
+        "{:?}",
+        state()
+    );
+    assert!(l.wants_merge());
+    l.merge_with(MergeAsk::Due, &mut |_, _| false).unwrap();
+    let now = state();
+    assert!(matches!(now.case, MergeCase::Cancelled(_)), "{now:?}");
+    assert!(now.old && now.by_hand() && !now.under_way());
+    let old = r.w.status("s").old_content.unwrap();
+    let text = old.describe(false, Some(&now));
+    assert!(text.contains("分钟后自己再做") && text.contains("maintain merge"));
+    // 要求了就做完，之后什么也不说。
+    let ask = MergeAsk::Now(Some(r.id("s")));
+    l.merge_with(ask, &mut |_, _| true).unwrap();
+    assert_eq!(r.w.status("s").old_content, None);
+    assert_eq!(state().text(), None);
 }

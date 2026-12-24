@@ -769,7 +769,9 @@ impl Command {
             | Self::Mounts {
                 action: None | Some(P::Remount { .. } | P::Forget { .. } | P::Auto { .. }),
             } => Daemon,
-            Self::Key(K::Status | K::Backup { .. } | K::Confirm) => Here,
+            // 旧内容什么时候合并掉，只有常驻进程知道。
+            Self::Key(K::Status) => Daemon,
+            Self::Key(K::Backup { .. } | K::Confirm) => Here,
             // 要用接入着的存储位置。
             Self::Key(K::Import { .. } | K::Change { .. }) => DaemonOrAlone,
             // 改设置的在这里改记录；要预览的另外请常驻进程算（见 `preview_first`）。

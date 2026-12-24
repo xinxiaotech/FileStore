@@ -370,13 +370,16 @@ impl<'a> Facts<'a> {
     fn merge(&self, l: &filestore_core::placement::LocationInfo) -> Option<String> {
         use filestore_core::reserve::size_text;
         let st = self.layer.merge_state(l.id)?;
-        let held = l.reclaimable.filter(|h| *h > 0).zip(st.text());
-        let held = held.map(|(h, text)| {
+        // 没有还占着的，也可能还要为旧内容完整地合并一遍。
+        let held = st.text().map(|text| {
             let how = match st.by_hand() {
                 true => format!("（maintain merge {}）", l.name),
                 false => String::new(),
             };
-            format!("删掉了、还占着：{}，{text}{how}", size_text(h))
+            match l.reclaimable.filter(|h| *h > 0) {
+                Some(h) => format!("删掉了、还占着：{}，{text}{how}", size_text(h)),
+                None => format!("可能还有删掉了的旧内容：{text}{how}"),
+            }
         });
         let kept = st.problem.map(|why| format!("有合并不了的：{why}"));
         let all: Vec<String> = held.into_iter().chain(kept).collect();

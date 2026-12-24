@@ -258,6 +258,8 @@ pub(crate) fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                         ("freed", m.freed.to_string()),
                         ("remaining", m.remaining.to_string()),
                         ("problem", json::opt_string(m.problem.as_deref())),
+                        // 可能还有该去掉的旧内容：没有还占着的，也还要合并一遍。
+                        ("old_content", m.old.to_string()),
                     ])
                 }),
             ),

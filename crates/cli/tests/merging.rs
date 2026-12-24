@@ -272,3 +272,72 @@ fn a_full_disk_becomes_writable_again_by_itself_after_deleting_most_of_it() {
         assert!(got == noise(i, LEN), "f{i}");
     }
 }
+
+/// 合并暂停着的时候下线：几秒之内就不再打开着那里的任何文件，盘能卸载。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_location_taken_offline_while_its_merge_is_paused_can_be_unmounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    let add = ["location", "add", "--enable", "s", "--driver"];
+    ok(&db, &[&add[..], &["local-segments", "-c", &path]].concat());
+    let (server, addr) = serve(&db, &[]);
+    let fds = PathBuf::from(format!("/proc/{}/fd", server.0.id()));
+    let open = || -> Vec<PathBuf> {
+        let all = files(&fds).into_iter();
+        all.filter_map(|f| std::fs::read_link(f).ok())
+            .filter(|f| f.starts_with(&disk))
+            .collect()
+    };
+    for i in 0..60 {
+        let target = format!("/api/upload?path=/f{i}");
+        let (code, e) = post(&addr, &target, &noise(i, 300_000));
+        assert_eq!(code, 200, "{e}");
+    }
+    // 慢得停得住：腾出这些要抄好几秒，一步抄完等几秒。
+    post(&addr, "/api/tasks/limit?task=merge&bytes=2000000", b"");
+    for i in (0..60).step_by(3) {
+        ok(&db, &["file", "rm", &format!("/f{i}")]);
+    }
+    ok(&db, &["maintain", "reclaim", "--now", "--yes"]);
+    ok(&db, &["maintain", "merge", "s", "--no-wait"]);
+    let listed = || ok(&db, &["task", "list"]);
+    let merging = |said: &str| -> Option<String> {
+        let now = said.split("定期：").next()?;
+        let line = now.lines().find(|l| l.contains("] 合并"))?;
+        Some(line.split(['[', ']']).nth(1)?.to_string())
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "{what}：{:?}\n{}",
+                open(),
+                listed()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    until("没有开始合并", &|| merging(&listed()).is_some());
+    let id = merging(&listed()).unwrap();
+    let (code, e) = post(&addr, &format!("/api/tasks/pause?id={id}&paused=1"), b"");
+    assert_eq!(code, 200, "{e}");
+    until("没有停下来", &|| listed().contains("已暂停"));
+    assert!(!open().is_empty());
+    ok(&db, &["location", "offline", "s"]);
+    until("下线了还打开着", &|| open().is_empty());
+    assert!(listed().contains("已暂停"), "{}", listed());
+    // 上线、继续之后没有丢什么。
+    ok(&db, &["location", "online", "s"]);
+    post(&addr, &format!("/api/tasks/pause?id={id}"), b"");
+    post(&addr, "/api/tasks/limit?task=merge&bytes=0", b"");
+    until("没有再接入", &|| !open().is_empty());
+    for i in (0..60).filter(|i| i % 3 != 0) {
+        let got = get(&addr, &format!("/api/download?path=/f{i}"));
+        assert!(got == noise(i, 300_000), "f{i}");
+    }
+}

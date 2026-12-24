@@ -85,7 +85,7 @@
 | 记录号 | record number，`seq` | | 段文件里每条 object 记录一个的 64 位数，每次接入从随机数开始，合并时不变；删除记录靠它认准一条 |
 | 结尾 | end record，`Kind::End`，类型 `End` | | 段文件最后的 64 字节，指出最近的目录记录在哪里、是不是正常停下的 |
 | 合并一步 | `merge_step`，`MergeStep`、`MergeUrgency` | | 段文件驱动合并的单位：上层给出最多抄多少、有多急，返回做了多少、还剩多少 |
-| 合并的情形 | `MergeCase`，`MergeState::text`，接口里 `merge.case`、`merge.text` | 见界面 | 删掉了、还占着的现在为什么不腾、什么时候腾；命令行、网页、错误里是同一句 |
+| 合并的情形 | `MergeCase`，`MergeState::text`，接口里 `merge.case`、`merge.text`（加密的接口里 `old_content.merge`） | 见界面 | 删掉了、还占着的现在为什么不腾、什么时候腾；命令行、网页、错误里是同一句 |
 | 删掉了、还占着 | `reclaimable`（`Stat` 的字段，接口同名） | | object 已经删掉、它在段文件里占的地方还没有腾出来 |
 | 旧内容（段文件里） | `old_content`，类型 `OldContent` | | 启用加密或怀疑泄露之后，删掉了、还留在段文件里的没有加密的（或者用可能泄露了的密钥加密的）内容；合并掉才没有 |
 | 有没有留着删掉了的内容 | `Residue`，`residue` | | 驱动明说盘上还有没有删掉了的内容：一点也没有、没有删掉了的、可能有。只凭它去掉“旧内容”的记号 |
