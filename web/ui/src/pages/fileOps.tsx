@@ -132,7 +132,7 @@ export function useFileOps(o: { dir: string[]; entries: DirEntry[]; onChanged: (
 
   // 占着空间的才说：空目录、空文件没有要腾的。有别的硬链接、还开着、在离线的盘上的，这时还不删，所以只说“不再用的”。
   const freed = (bytes?: number) =>
-    bytes === 0 ? '' : `不再用的数据${status.recoveryHold ? '等恢复保护解除之后' : `约 ${shortSpan(status.gcGrace)}后`}开始删，还有多少在任务页看得到。`
+    bytes === 0 ? '' : `不再用的数据${status.recoveryHold ? '等恢复后保护解除之后' : `约 ${shortSpan(status.reclaimGrace)}后`}开始删，还有多少在任务页看得到。`
 
   let dialog: ReactNode = null
   if (op?.kind === 'mkdir') {

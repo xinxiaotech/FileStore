@@ -40,8 +40,8 @@ fn setup(
     // 保底份数和份数一样：刷出要等每一份都写成，测到的是写满这几份的速度。
     let (base, mut config) = policy_store::snapshot(&meta).unwrap();
     let clause = ReplicaRequirementClause::n_of(copies, Selector::any());
-    config.fs_level.expected_placement = Some(config.auto_requirement(&[clause]));
-    config.fs_level.min_copies = Some(MinCopies::of(copies));
+    config.default_policy.durable_requirement = Some(config.auto_requirement(&[clause]));
+    config.default_policy.min_copies = Some(MinCopies::of(copies));
     policy_store::commit(&meta, &base, &config, None).unwrap();
     let attached = locations::attach_all(&meta, &builtin_drivers()).unwrap();
     let layer = DataLayer::new(meta.clone(), attached.stores, Arc::new(SystemClock), opts)

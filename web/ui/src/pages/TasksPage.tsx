@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { failText } from '../api'
-import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, liftRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, releaseRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { getWaiting } from '../api/waiting'
 import { useApp } from '../app'
 import { DeleteNow } from '../components/DeleteNow'
-import { DropWaiting } from '../components/DropWaiting'
+import { DeleteWaiting } from '../components/DeleteWaiting'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
@@ -14,50 +14,46 @@ import type { PendingDeleteAt } from '../model/pendingDelete'
 import { summarize, type MaintainAction, type PeriodicCheckInfo, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import type { WaitingAt } from '../model/waiting'
 import { navigate } from '../route'
-import { DeleteQuarantinedDialog, LiftRecoveryHoldDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
+import { DeleteQuarantinedDialog, ReleaseRecoveryHoldDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
 
 /**
  * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
- * auto 是常驻进程自己发起时的名字和说明（every 是它多久做一次）。
+ * auto 是常驻进程自己开始时的说明（every 是它多久做一次）。
  */
-const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string; auto?: { name: string; desc: (every: string) => string } }> = {
+const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string; auto?: (every: string) => string }> = {
   check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   reconcile: {
-    name: '重新规划',
-    desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的',
-    action: 'replan',
+    name: '调和',
+    desc: '让每个 object 的副本符合放置策略：补缺的，够了之后移除多余的',
+    action: 'reconcile',
     unit: (d, t) => `已调和 ${d} / ${t} 个 object`,
-    auto: { name: '调和', desc: (every) => `常驻进程自己发起（存储位置状态有变化时，另外每 ${every}一次）：补缺的副本，满足后清多余的` },
+    auto: (every) => `服务自己开始（存储位置状态有变化时，另外每 ${every}一次）：补缺的副本，够了之后移除多余的`,
   },
-  reclaim: { name: '回收', desc: '物理删除已到期的旧数据', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: { name: '回收', desc: (every) => `常驻进程每 ${every}一次：物理删除已到期的旧数据` } },
-  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份缓存副本`, auto: { name: '淘汰缓存', desc: (every) => `常驻进程每 ${every}一次（存储位置新触到保留空间时马上一次）：移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本` } },
+  reclaim: { name: '回收', desc: '删掉已过宽限期的旧数据，腾出空间', action: 'reclaim', unit: (d, t) => `已处理 ${d} / ${t} 项到期的待删除`, auto: (every) => `服务每 ${every}一次：删掉已过宽限期的旧数据，腾出空间` },
+  evict: { name: '淘汰缓存', desc: '移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本', unit: (d, t) => `已处理 ${d} / ${t} 份缓存副本`, auto: (every) => `服务每 ${every}一次（存储位置新触到保留空间时马上一次）：移走过期的缓存副本，和触到保留空间的存储位置上可淘汰的缓存副本` },
   recheck: { name: '读到损坏之后的核对', desc: '读取时读到了损坏的副本：核对那些 object 的每份副本，按检查的规则修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
-  'periodic-check': { name: '定期检查', desc: '常驻进程按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
-  compact: { name: '整理', desc: '看遍所有 tile，碎片化、相互遮蔽的 slice 达到触发条件的合并成完整的 object（刷出之后也会顺带整理刚写的 tile）', action: 'compact', unit: (d, t) => `已看 ${d} / ${t} 个 tile` },
+  'periodic-check': { name: '定期检查', desc: '服务按轮核对最后核对时间早于周期的副本，做完自动修复', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
+  compact: { name: '整理', desc: '把反复改写留下的零碎 object 合并成完整的：看遍所有 tile，达到条件的才合并。刚写过的 tile 写完之后也会顺带整理', action: 'compact', unit: (d, t) => `已看 ${d} / ${t} 个 tile` },
   'apply-rules': { name: '对已有文件应用新文件规则', desc: '按新文件规则重算一个目录下已有的文件的标签，只改确认页里选中的；和列出时不同的文件跳过', unit: (d, t) => `已处理 ${d} / ${t} 个文件` },
   snapshot: {
     name: '元数据库快照',
     desc: '取一份元数据库的一致快照，放到每个能接收新数据的存储位置，读回核对，再清理更早的快照',
     unit: (d, t) => `已处理 ${d} / ${t} 个存储位置`,
-    auto: { name: '元数据库快照', desc: (every) => `常驻进程每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置` },
+    auto: (every) => `服务每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置`,
   },
-  'drop-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
-  'speed-test': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
+  'delete-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
+  'benchmark': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
   rewrite: { name: '重写副本', desc: '启用、停用加密或换了密钥之后，把以前写的副本一份份换过来；新的读回核对过，旧的才删', unit: (d, t) => `已处理 ${d} / ${t} 份副本` },
-  'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
+  'resume-repair': { name: '继续修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
-/** 任务在页面上的名字：常驻进程自己发起的调和叫“调和”，手动开始的叫“重新规划”；照常修复带上存储位置。 */
-const taskName = (task: MaintainTask, origin: 'manual' | 'auto', target?: string | null) => ((origin === 'auto' && TASKS[task].auto?.name) || TASKS[task].name) + (target ? ` ${target}` : '')
-
-
-/** 限速作用的那种任务的名字：限速按任务种类记，调和的限速对常驻进程发起的调和和手动开始的重新规划都起作用。 */
-const limitName = (task: MaintainTask) => (task === 'reconcile' ? '调和和重新规划' : TASKS[task].name)
+/** 任务在页面上的名字：继续修复、测速带上存储位置。 */
+const taskName = (task: MaintainTask, target?: string | null) => TASKS[task].name + (target ? ` ${target}` : '')
 
 /** 定期检查的卡片上要说明正在进行的那一轮：到期的份数里就有它正在读的。 */
 const withRound = (p: PeriodicCheckInfo, round: RunningTaskInfo | undefined): PeriodicCheckInfo => (round ? { ...p, running: { done: round.done, total: round.total } } : p)
 
-const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', replan: 'reconcile', compact: 'compact' }
+const TASK_OF: Partial<Record<MaintainAction, MaintainTask>> = { check: 'check', reclaim: 'reclaim', reconcile: 'reconcile', compact: 'compact' }
 
 const mine = startedHere
 
@@ -66,8 +62,8 @@ function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningT
   const every = scheduled.find((s) => s.task === t.task)?.every
   return {
     id: String(t.id),
-    name: taskName(t.task, t.origin, t.target),
-    desc: t.origin === 'auto' && about.auto && every != null ? about.auto.desc(span(every)) : about.desc,
+    name: taskName(t.task, t.target),
+    desc: t.origin === 'auto' && about.auto && every != null ? about.auto(span(every)) : about.desc,
     percent: t.total > 0 ? (t.done / t.total) * 100 : null,
     state: [
       t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
@@ -87,9 +83,9 @@ function toQueued(t: QueuedTaskInfo, running: RunningTaskInfo[], now: number): Q
   const ago = span(Math.max(0, now - t.queuedAt))
   return {
     id: String(t.id),
-    name: taskName(t.task, t.origin, t.target),
+    name: taskName(t.task, t.target),
     desc: TASKS[t.task].desc,
-    state: `排队：等${before ? taskName(before.task, before.origin, before.target) : '同组的任务'}结束后开始（${ago.startsWith('不到') ? ago : `约 ${ago}`}前交来）`,
+    state: `排队：等${before ? taskName(before.task, before.target) : '同组的任务'}结束后开始（${ago.startsWith('不到') ? ago : `约 ${ago}`}前交来）`,
   }
 }
 
@@ -149,18 +145,18 @@ export function TasksPage() {
   const [deletingNow, setDeletingNow] = useState<{ count: number; until: number }>()
   // 设置一种任务限速的对话框：开着时是哪种任务和它的状态。
   const [limitEdit, setLimitEdit] = useState<{ task: MaintainTask; name: string; busy?: boolean; error?: string } | null>(null)
-  // 设置文件系统级定期检查周期的对话框：开着时是它的状态。
+  // 设置整个文件系统定期检查周期的对话框：开着时是它的状态。
   const [periodicEdit, setPeriodicEdit] = useState<{ busy?: boolean; error?: string } | null>(null)
   // 正在确认删除的被隔离的副本：选中的几份，或者全部。
   const [deleting, setDeleting] = useState<{ which: string[] | 'all'; busy?: boolean; error?: string } | null>(null)
-  // 确认解除恢复保护的对话框：开着时是它的状态。
+  // 确认解除恢复后保护的对话框：开着时是它的状态。
   const [lifting, setLifting] = useState<{ busy?: boolean; error?: string } | null>(null)
   const confirmLift = () => {
     setLifting({ busy: true })
-    liftRecoveryHold().then(
+    releaseRecoveryHold().then(
       () => {
         setLifting(null)
-        app.notify('ok', '恢复保护已解除：照常回收和移除多余的副本。')
+        app.notify('ok', '恢复后保护已解除：照常回收和移除多余的副本。')
         app.reload()
         events.reload()
       },
@@ -171,13 +167,13 @@ export function TasksPage() {
   const [starting, setStarting] = useState<MaintainAction[]>([])
 
   const report = (t: FinishedTaskInfo) => {
-    const name = taskName(t.task, t.origin, t.target)
+    const name = taskName(t.task, t.target)
     if (t.interrupted) app.notify('bad', `${name}：${t.message}`)
     else if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
-    else if (t.task === 'snapshot' || t.task === 'apply-rules' || (t.task === 'drop-waiting' && !t.cancelled)) app.notify('ok', t.message)
+    else if (t.task === 'snapshot' || t.task === 'apply-rules' || (t.task === 'delete-waiting' && !t.cancelled)) app.notify('ok', t.message)
     else {
       // 有的结果自己就以任务的名字开头：前面已经写了名字，不重复。
-      const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复|重写副本)：/, '$1')
+      const result = t.message.replace(/^(已取消，)?(调和|整理|继续修复|重写副本)：/, '$1')
       app.notify('ok', t.cancelled ? `${name}：${result}` : `${name}完成。${result}`)
     }
   }
@@ -205,7 +201,7 @@ export function TasksPage() {
     running: list?.running.map((t) => toRunning(t, list.scheduled)),
     queued: (list?.queued ?? []).map((t) => toQueued(t, list?.running ?? [], app.now)),
     // 常驻进程定期做、现在没在做的任务，各一句下次什么时候做。
-    idle: (list?.scheduled ?? []).filter((s) => !list?.running.some((t) => t.task === s.task)).map((s) => `${taskName(s.task, 'auto')}：${nextRun(s, app.now)}`),
+    idle: (list?.scheduled ?? []).filter((s) => !list?.running.some((t) => t.task === s.task)).map((s) => `${taskName(s.task)}：${nextRun(s, app.now)}`),
     repairPaused: (list?.repairPaused ?? []).map((p) => ({ location: p.location, missing: p.missing, corrupt: p.corrupt })),
     recoveryHold: app.status.recoveryHold ?? undefined,
     checking: !!list && (list.running.some((t) => t.task === 'check') || list.queued.some((t) => t.task === 'check')),
@@ -216,7 +212,7 @@ export function TasksPage() {
     waiting: waiting.data?.locations,
     unread: waiting.data?.unread,
     pendingDeletes: pendingDeletes(app.locations),
-    graceMs: app.status.gcGrace,
+    graceMs: app.status.reclaimGrace,
     // 检查做完就修复；给不出受影响的文件。加速模式、孤儿检查都还没有，不给，视图标“未实现”。
     periodic: periodic.data && withRound(periodic.data, list?.running.find((t) => t.task === 'periodic-check')),
     check: list && {
@@ -226,7 +222,7 @@ export function TasksPage() {
       unreachable: last?.unreachable ?? 0,
       lostObjects: last?.lostObjectCount ?? 0,
       at: last?.at ?? null,
-      quarantinedNow: last?.repaired ?? 0,
+      quarantinedNow: last?.quarantinedCount ?? 0,
       unreachableLocations: last?.unreachableAt ?? [],
     },
   }
@@ -275,7 +271,7 @@ export function TasksPage() {
   }
   const deletingSummary = deleting && quarantine.data && (deleting.which === 'all' ? quarantine.data.total : summarize(quarantine.data.copies.filter((q) => deleting.which.includes(q.id))))
 
-  // 照常修复：请求发出去、任务还没出现在列表里时不重复发。
+  // 继续修复：请求发出去、任务还没出现在列表里时不重复发。
   const resuming = useRef(new Set<string>())
   const onResumeRepair = (location: string) => {
     if (resuming.current.has(location)) return
@@ -284,11 +280,11 @@ export function TasksPage() {
       .then(
         (s) => {
           mine.add(s.id)
-          const note = submittedNote(s, `照常修复 ${location}`)
+          const note = submittedNote(s, `继续修复 ${location}`)
           if (note) app.notify('ok', note)
           tasks.reload()
         },
-        (e: unknown) => app.notify('bad', failText(`没能照常修复 ${location}`, e)),
+        (e: unknown) => app.notify('bad', failText(`没能继续修复 ${location}`, e)),
       )
       .finally(() => resuming.current.delete(location))
   }
@@ -298,18 +294,18 @@ export function TasksPage() {
     setPeriodic(setting).then(
       () => {
         setPeriodicEdit(null)
-        app.notify('ok', setting == null ? '文件系统级的定期检查改为内置默认。' : setting === 'off' ? '文件系统级改为不定期检查：没有另设周期的存储位置不再定期检查。' : `文件系统级的定期检查改为${checkEveryText(setting)}。`)
+        app.notify('ok', setting == null ? '整个文件系统的定期检查改为内置默认。' : setting === 'off' ? '整个文件系统改为不定期检查：没有另设周期的存储位置不再定期检查。' : `整个文件系统的定期检查改为${checkEveryText(setting)}。`)
         periodic.reload()
         tasks.reload()
       },
-      (e: unknown) => setPeriodicEdit({ error: failText('保存没有成功', e) }),
+      (e: unknown) => setPeriodicEdit({ error: failText('保存失败', e) }),
     )
   }
 
   const onTask = (id: string, action: 'pause' | 'limit' | 'cancel') => {
     const t = list?.running.find((r) => String(r.id) === id)
     if (action === 'limit') {
-      if (t) setLimitEdit({ task: t.task, name: limitName(t.task) })
+      if (t) setLimitEdit({ task: t.task, name: taskName(t.task) })
       return
     }
     const failed = (what: string) => (e: unknown) => {
@@ -339,7 +335,7 @@ export function TasksPage() {
         app.notify('ok', bytesPerSec == null ? `${name}不再限速。` : `${name}限速每秒 ${size(bytesPerSec)}，以后的${name}也按它。`)
         tasks.reload()
       },
-      (e: unknown) => setLimitEdit({ task, name, error: failText('保存没有成功', e) }),
+      (e: unknown) => setLimitEdit({ task, name, error: failText('保存失败', e) }),
     )
   }
 
@@ -353,7 +349,7 @@ export function TasksPage() {
       onMaintain={onMaintain}
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}
-      onDropWaiting={setDropping}
+      onDeleteWaiting={setDropping}
       onDeleteNow={() => {
         const online = data.pendingDeletes.filter((p) => !p.offline)
         setDeletingNow({ count: online.reduce((n, p) => n + p.count, 0), until: Math.max(...online.map((p) => p.lastDueAt)) })
@@ -368,7 +364,7 @@ export function TasksPage() {
     />
     {deletingNow && <DeleteNow {...deletingNow} onClose={() => setDeletingNow(undefined)} onStarted={tasks.reload} />}
     {dropping && (
-      <DropWaiting
+      <DeleteWaiting
         w={dropping}
         onClose={() => setDropping(undefined)}
         onStarted={() => {
@@ -391,7 +387,7 @@ export function TasksPage() {
     )}
     {lifting && app.status.recoveryHold && (
       <Overlay onClose={() => setLifting(null)}>
-        <LiftRecoveryHoldDialog missing={app.status.recoveryHold.missing} busy={lifting.busy} error={lifting.error} onCancel={() => setLifting(null)} onConfirm={confirmLift} />
+        <ReleaseRecoveryHoldDialog missing={app.status.recoveryHold.missing} busy={lifting.busy} error={lifting.error} onCancel={() => setLifting(null)} onConfirm={confirmLift} />
       </Overlay>
     )}
     {deleting && deletingSummary && (

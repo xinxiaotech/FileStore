@@ -41,7 +41,11 @@ fn a_moved_object_is_found_and_recorded_before_it_is_called_lost() {
     let r = m.layer.check().unwrap();
     assert_eq!(r.refound, vec![(object, to)]);
     assert!(r.lost.is_empty());
-    assert_eq!((r.missing.len(), r.repaired), (1, 1), "原来那份照常隔离");
+    assert_eq!(
+        (r.missing.len(), r.quarantined_count),
+        (1, 1),
+        "原来那份照常隔离"
+    );
     assert!(r.changed_replicas());
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     // 再检查一遍：没有要找的了。
@@ -60,7 +64,7 @@ fn a_file_on_a_location_not_yet_enabled_is_not_taken() {
     let r = m.layer.check().unwrap();
     assert!(r.refound.is_empty());
     assert_eq!(r.lost, vec![object]);
-    // 恢复保护期间不说丢失，也不结束保护：那里没有找过。
+    // 恢复后保护期间不说丢失，也不结束保护：那里没有找过。
     m.meta
         .put_param("recovery_hold", Some("1 snapshot -"))
         .unwrap();
@@ -116,7 +120,7 @@ fn a_file_made_to_have_the_same_size_and_crc32_is_a_damaged_copy() {
     m.controls[0].overwrite_directly(object, b"abcdef".to_vec());
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     let r = m.layer.check().unwrap();
-    assert_eq!((r.corrupt.len(), r.repaired), (1, 1), "{r:?}");
+    assert_eq!((r.corrupt.len(), r.quarantined_count), (1, 1), "{r:?}");
 }
 
 #[test]
@@ -185,7 +189,7 @@ fn a_surplus_copy_waiting_for_reclaim_is_taken_back_when_it_is_the_last_one() {
 }
 
 /// 只在“可以靠它移除别处副本”的存储位置上找：在线、没有下线、现在读得到自己的身份标记。别的算没
-/// 找过，恢复保护不解除。
+/// 找过，恢复后保护不解除。
 #[test]
 fn a_location_that_cannot_be_relied_on_is_not_searched() {
     use crate::placement::{DesiredState, ObservedState};
@@ -223,7 +227,7 @@ fn a_location_that_cannot_be_relied_on_is_not_searched() {
     }
 }
 
-/// 找到一半才上线的存储位置，前面的 object 没有在它上面找过：不判为丢失，恢复保护不解除。
+/// 找到一半才上线的存储位置，前面的 object 没有在它上面找过：不判为丢失，恢复后保护不解除。
 #[test]
 fn a_location_brought_online_halfway_through_the_check_still_counts_as_not_searched() {
     let m = Multi::new(2, copies(1));

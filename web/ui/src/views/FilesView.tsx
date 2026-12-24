@@ -57,7 +57,7 @@ export function FilesView(p: FilesViewProps) {
   const noDirHealth = p.entries.some((e) => e.kind === 'dir' && !e.health)
   return (
     <div className="fs">
-      <PageHead title="文件" lead="浏览、上传、下载和整理。离线存储位置上的数据会灰显，名字、大小和属性照常可看。">
+      <PageHead title="文件" lead="浏览、上传、下载和管理文件。存储位置离线时，名字、大小和属性照常可看，只在那里的内容读不了，显示成灰色。">
         <button type="button" className="btn" onClick={() => p.onAction('mkdir')}>新建目录</button>
         <button type="button" className="btn primary" onClick={() => p.onAction('upload')}>上传</button>
       </PageHead>
@@ -241,7 +241,7 @@ export function FileTagsBlock({ d, sources }: { d: FileDetail; sources?: boolean
     <div>
       <div className="label">文件标签</div>
       {!d.fileTags && <Pending state="未实现" />}
-      {d.fileTags && fileTags.length === 0 && <span className="muted">没有标签，策略全部来自文件系统级设置。</span>}
+      {d.fileTags && fileTags.length === 0 && <span className="muted">没有标签，策略全部来自默认策略。</span>}
       {sources ? (
         <div className="stack" style={{ gap: 8 }}>
           {fileTags.map((l) => (
@@ -260,7 +260,7 @@ export function FileTagsBlock({ d, sources }: { d: FileDetail; sources?: boolean
   )
 }
 
-/** 策略五部分各自的生效值，以及它来自哪条绑定、文件系统级设置还是内置默认。 */
+/** 策略五部分各自的生效值，以及它来自哪条绑定、默认策略还是内置默认。 */
 export function PolicyBlock({ d }: { d: FileDetail }) {
   return (
     <div>

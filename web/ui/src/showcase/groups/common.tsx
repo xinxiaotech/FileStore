@@ -17,9 +17,9 @@ import { noop } from '../shared'
 function InfoTipShowcase() {
   return (
     <div className="fs" style={{ padding: '20px 20px 150px', display: 'flex', flexDirection: 'column', gap: 36 }}>
-      <div>收起：词的旁边有一个小“i”，点它、聚焦后回车、触屏点按都能展开。 <span className="chip warn"><i aria-hidden="true" />接入不上 17</span><InfoTip label="接入不上">所在的存储位置暂时读不到。</InfoTip></div>
+      <div>收起：词的旁边有一个小“i”，点它、聚焦后回车、触屏点按都能展开。 <span className="chip warn"><i aria-hidden="true" />读不到 17</span><InfoTip label="读不到">所在的存储位置暂时读不到。</InfoTip></div>
       <div>展开，说明框靠左：<InfoTip label="待整理" defaultOpen>这一格的 slice 太多，或被后来的写入遮住的部分太多，整理之后读起来更快、占的空间更少。</InfoTip></div>
-      <div style={{ textAlign: 'right' }}>展开，靠右（用在靠近右边缘的地方）：<InfoTip label="接入不上" align="right" defaultOpen>这份副本所在的存储位置暂时读不到：离线、需要登录，或读取时出了错。没读到内容，就没法判断副本有没有问题，所以既不算无误，也不算有问题。让存储位置恢复后再核对。</InfoTip></div>
+      <div style={{ textAlign: 'right' }}>展开，靠右（用在靠近右边缘的地方）：<InfoTip label="读不到" align="right" defaultOpen>这份副本所在的存储位置暂时读不到：离线、需要登录，或读取时出了错。没读到内容，就没法判断副本有没有问题，所以既不算无误，也不算有问题。让存储位置恢复后再核对。</InfoTip></div>
     </div>
   )
 }
@@ -34,10 +34,10 @@ function ShellStory({ state }: { state: 'lost' | 'notices' | 'loading' | 'failed
       : state === 'menu' ? { defaultMenuOpen: true } : {}
   return (
     <Framed active={state === 'notices' ? 'files' : 'locations'} badges={{ locations: 1, tasks: 2 }} last={last} shell={shell}>
-      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} onOpenPolicy={() => {}} graceMs={5 * 60_000} onDeleteNow={noop} onDropWaiting={noop} />}
+      {state === 'lost' && <LocationsView locations={mixed} now={NOW} onSelect={() => {}} onAction={(a) => setLast(a)} onAdd={() => setLast('添加存储位置')} onOpenRequirement={() => {}} onOpenPolicy={() => {}} graceMs={5 * 60_000} onDeleteNow={noop} onDeleteWaiting={noop} />}
       {state === 'notices' && <FilesView path={['照片', '2024']} filter={{ query: '', problemsOnly: false }} onFilter={() => {}} entries={photos2024} offline={offlineNotice} onOpenDir={() => {}} onSelect={() => {}} onAction={(a) => setLast(a)} />}
       {(state === 'loading' || state === 'menu') && <div className="fs"><PageHead title="存储位置" lead="" /><Loading what="存储位置列表" /></div>}
-      {state === 'failed' && <div className="fs"><PageHead title="存储位置" lead="" /><LoadFailed what="存储位置列表" error="常驻进程返回 500：元数据库被另一个进程锁着（database is locked）。" onRetry={() => setLast('重试')} /></div>}
+      {state === 'failed' && <div className="fs"><PageHead title="存储位置" lead="" /><LoadFailed what="存储位置列表" error="服务返回 500：元数据库被另一个进程锁着（database is locked）。" onRetry={() => setLast('重试')} /></div>}
     </Framed>
   )
 }
@@ -47,7 +47,7 @@ export default {
   title: '通用',
   order: 200,
   stories: [
-    { id: 'shell-lost', title: '连不上常驻进程', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
+    { id: 'shell-lost', title: '连不上服务', desc: '连续几次请求失败后，页面顶部说明连不上、数据停在什么时候，侧栏的状态变红；可以手动重新连接。页面内容照常显示（是旧的）。', el: <ShellStory state="lost" /> },
     { id: 'shell-notices', title: '操作结果', desc: '页面顶部列出刚做的操作的结果：成功的几秒后自己消失，失败的写明原因，留着直到关掉（点“关闭”试试）。', el: <ShellStory state="notices" /> },
     { id: 'shell-menu', title: '窄屏的菜单', desc: '把窗口缩到 900 像素以内看：左侧收成顶上的一条，写着现在在哪一页；要处理的事的件数在“菜单”上。这里是展开的样子。宽屏上左侧照常。', el: <ShellStory state="menu" /> },
     { id: 'page-loading', title: '读取中', desc: '', el: <ShellStory state="loading" /> },

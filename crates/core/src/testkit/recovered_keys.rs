@@ -57,7 +57,7 @@ pub(super) fn assert_no_key_is_gone(w: &World, name: &str, what: &str) {
 
 pub(super) fn settle(w: &World) {
     encryption::upkeep(&w.r().layer);
-    // 恢复保护期间不重写。
+    // 恢复后保护期间不重写。
     let _ = w.r().layer.rewrite_copies_with(&mut |_, _| true);
     w.reclaim();
     let _ = snapshot::take(&w.r().layer, &mut |_, _| true);
@@ -173,7 +173,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
     let away = w.dir.path().join("away");
     for older in 0..STAGES.len() {
         for now in 0..STAGES.len() {
-            // 盘是旧的：不靠恢复保护，也就没有“先离线、解除”这一种。
+            // 盘是旧的：不靠恢复后保护，也就没有“先离线、解除”这一种。
             let disk_older = now < older;
             if !(disk_older && absent) {
                 let what = format!(
@@ -204,7 +204,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
                     std::fs::rename(w.location_dir("a"), &away).unwrap();
                     w.start();
                     w.r().layer.check().unwrap();
-                    crate::recovery::lift(&w.r().meta).unwrap();
+                    crate::recovery::release(&w.r().meta).unwrap();
                     encryption::upkeep(&w.r().layer);
                     w.stop();
                     std::fs::rename(&away, w.location_dir("a")).unwrap();
@@ -332,7 +332,7 @@ fn a_leak_while_a_location_is_away_never_makes_it_plain_after_a_restore() {
             let _ = std::fs::remove_dir_all(w.location_dir("a"));
             w.start();
             w.r().layer.check().unwrap();
-            crate::recovery::lift(&w.r().meta).unwrap();
+            crate::recovery::release(&w.r().meta).unwrap();
             assert!(
                 encryption::status(&w.r().meta).unwrap().leak.is_some(),
                 "{what}"
@@ -642,7 +642,7 @@ fn the_old_master_key_is_needed_until_snapshots_and_manual_backups_are_replaced(
         dir: Some(w.config.clone()),
         given: vec![],
     };
-    snapshot::verify_backup(&x, &w.db(), &here).unwrap();
+    snapshot::check_backup(&x, &w.db(), &here).unwrap();
     w.stop();
     std::fs::rename(&away, w.location_dir("b")).unwrap();
     w.start();

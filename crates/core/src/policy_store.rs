@@ -1,10 +1,10 @@
 //! 放置策略的设置，存在元数据库里，属于文件系统自己：起了名字的副本要求、绑定（文件标签条件
-//! 加上策略的几个部分）、文件系统级设置（没有绑定给出某一部分时用的值），以及文件系统级的
+//! 加上策略的几个部分）、默认策略（没有绑定给出某一部分时用的值），以及默认策略里的
 //! 备用存储位置（不属于策略，和它们一起设置）。
 //!
 //! 求一个文件的策略时整套设置放在内存里（[`PolicyConfig`]），五部分各自按顺序取第一条命中并
-//! 给出了这一部分的绑定，没有就用文件系统级设置，再没有用内置默认。存储形态还没有实现，
-//! 绑定和文件系统级设置只有其余四部分。
+//! 给出了这一部分的绑定，没有就用默认策略，再没有用内置默认。存储形态还没有实现，
+//! 绑定和默认策略只有其余四部分。
 //!
 //! 任何改动都在同一个事务里把 `param` 里的 `policy_version` 加一（内存里的一套据此重读），并
 //! 记下需要一次全量调和（[`crate::data::request_full_reconcile`]）。
@@ -37,7 +37,7 @@ const FALLBACK_KEY: &str = "fallback_locations";
 pub type RequirementId = i64;
 pub type BindingId = i64;
 
-/// 起了名字的副本要求：一组条目，被预期位置、读缓存、写缓存引用。
+/// 起了名字的副本要求：一组条目，被持久副本要求、读缓存、写缓存引用。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedRequirement {
     pub id: RequirementId,
@@ -60,10 +60,10 @@ pub struct WritePart {
     pub ttl: u64,
 }
 
-/// 策略的几个部分；`None` 表示没有给出，由后面的绑定、文件系统级设置或内置默认决定。
+/// 策略的几个部分；`None` 表示没有给出，由后面的绑定、默认策略或内置默认决定。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyParts {
-    pub expected_placement: Option<RequirementId>,
+    pub durable_requirement: Option<RequirementId>,
     pub min_copies: Option<MinCopies>,
     pub read: Option<ReadPart>,
     pub write: Option<WritePart>,
@@ -72,7 +72,7 @@ pub struct PolicyParts {
 /// 策略的一个部分。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    ExpectedPlacement,
+    DurableRequirement,
     MinCopies,
     Read,
     Write,
@@ -80,7 +80,7 @@ pub enum Part {
 
 impl Part {
     pub const ALL: [Part; 4] = [
-        Part::ExpectedPlacement,
+        Part::DurableRequirement,
         Part::MinCopies,
         Part::Read,
         Part::Write,
@@ -89,32 +89,28 @@ impl Part {
     /// 界面和命令行上的叫法。
     pub fn label(self) -> &'static str {
         match self {
-            Part::ExpectedPlacement => "预期位置",
+            Part::DurableRequirement => "持久副本要求",
             Part::MinCopies => "保底份数",
             Part::Read => "读策略",
             Part::Write => "写策略",
         }
     }
 
-    /// 接口和命令行里的代码名。
+    /// 接口里的代码名。
     pub fn code(self) -> &'static str {
         match self {
-            Part::ExpectedPlacement => "expected_placement",
+            Part::DurableRequirement => "durable_requirement",
             Part::MinCopies => "min_copies",
             Part::Read => "read",
             Part::Write => "write",
         }
-    }
-
-    pub fn parse(s: &str) -> Option<Part> {
-        Part::ALL.into_iter().find(|p| p.code() == s)
     }
 }
 
 impl PolicyParts {
     pub fn has(&self, part: Part) -> bool {
         match part {
-            Part::ExpectedPlacement => self.expected_placement.is_some(),
+            Part::DurableRequirement => self.durable_requirement.is_some(),
             Part::MinCopies => self.min_copies.is_some(),
             Part::Read => self.read.is_some(),
             Part::Write => self.write.is_some(),
@@ -130,7 +126,7 @@ impl PolicyParts {
         let read = self.read.as_ref().and_then(|r| r.cache);
         let write = self.write.as_ref().and_then(|w| w.cache);
         [
-            (Part::ExpectedPlacement, self.expected_placement),
+            (Part::DurableRequirement, self.durable_requirement),
             (Part::Read, read),
             (Part::Write, write),
         ]
@@ -159,7 +155,7 @@ impl Binding {
 pub enum PartOrigin {
     /// 按顺序的第几条绑定（从 0 起）和它的 id。
     Binding(usize, BindingId),
-    FsLevel,
+    DefaultPolicy,
     Builtin,
 }
 
@@ -169,7 +165,7 @@ pub struct PolicyConfig {
     pub requirements: Vec<NamedRequirement>,
     /// 按先后顺序。
     pub bindings: Vec<Binding>,
-    pub fs_level: PolicyParts,
+    pub default_policy: PolicyParts,
 }
 
 /// 求出的策略，和每部分来自哪里（按 [`Part::ALL`] 的顺序）。
@@ -193,7 +189,7 @@ pub enum ConfigChange {
     },
     /// 还被引用时拒绝。
     DeleteRequirement(RequirementId),
-    SetFsLevel(PolicyParts),
+    SetDefaultPolicy(PolicyParts),
     /// 加在最后。
     AddBinding {
         condition: Vec<(String, String)>,
@@ -344,7 +340,7 @@ pub fn parse_clause_selector(s: &str) -> Result<Selector, DataError> {
     })
 }
 
-/// 同时写几份持久副本的写法：非负整数，或 `all`（预期位置规划出的全部）。
+/// 同时写几份持久副本的写法：非负整数，或 `all`（持久副本要求规划出的全部）。
 pub fn parse_concurrent_copies(s: &str) -> Option<Count> {
     match s {
         "all" => Some(Count::All),
@@ -407,7 +403,7 @@ fn auto_name(clauses: &[ReplicaRequirementClause]) -> String {
 /// 内置默认的各部分写成一句话，写法同 [`part_text`]。
 pub fn builtin_part_text(part: Part) -> &'static str {
     match part {
-        Part::ExpectedPlacement => "1 份，放在任意存储位置",
+        Part::DurableRequirement => "1 份，放在任意存储位置",
         Part::MinCopies => "1 份，按存储位置计",
         Part::Read => "读缓存 不用",
         Part::Write => "同时写持久副本 全部；写缓存 不用",
@@ -445,7 +441,7 @@ pub fn part_text(
         None => "不用".into(),
     };
     match part {
-        Part::ExpectedPlacement => parts.expected_placement.map(req),
+        Part::DurableRequirement => parts.durable_requirement.map(req),
         Part::MinCopies => parts.min_copies.as_ref().map(min_copies_text),
         Part::Read => parts
             .read
@@ -515,7 +511,7 @@ impl PolicyConfig {
             .ok_or_else(|| DataError::Meta(format!("引用了不存在的副本要求 {id}")))
     }
 
-    /// 带着这些文件标签的文件的策略。没有标签的文件（和没有文件的 blob）五部分都来自文件系统级
+    /// 带着这些文件标签的文件的策略。没有标签的文件（和没有文件的 blob）五部分都来自默认策略
     /// 设置或内置默认。
     pub fn resolve(&self, tags: &Tags) -> Result<Resolved, DataError> {
         let hits: Vec<(usize, &Binding)> = if tags.is_empty() {
@@ -533,10 +529,10 @@ impl PolicyConfig {
                     return (PartOrigin::Binding(*i, b.id), &b.parts);
                 }
             }
-            if self.fs_level.has(part) {
-                (PartOrigin::FsLevel, &self.fs_level)
+            if self.default_policy.has(part) {
+                (PartOrigin::DefaultPolicy, &self.default_policy)
             } else {
-                (PartOrigin::Builtin, &self.fs_level)
+                (PartOrigin::Builtin, &self.default_policy)
             }
         };
         let mut policy = Policy::single_copy_anywhere();
@@ -548,9 +544,9 @@ impl PolicyConfig {
                 continue;
             }
             match part {
-                Part::ExpectedPlacement => {
-                    let id = parts.expected_placement.expect("有这一部分");
-                    policy.expected_placement = self.clauses_of(id)?.to_vec();
+                Part::DurableRequirement => {
+                    let id = parts.durable_requirement.expect("有这一部分");
+                    policy.durable_requirement = self.clauses_of(id)?.to_vec();
                 }
                 Part::MinCopies => {
                     policy.min_copies = parts.min_copies.clone().expect("有这一部分");
@@ -583,12 +579,12 @@ impl PolicyConfig {
         Ok(Resolved { policy, origins })
     }
 
-    /// 文件系统级设置（加内置默认）给出的策略：没有标签的文件用它。
-    pub fn fs_level_policy(&self) -> Result<Policy, DataError> {
+    /// 默认策略（加内置默认）给出的策略：没有标签的文件用它。
+    pub fn resolved_default_policy(&self) -> Result<Policy, DataError> {
         Ok(self.resolve(&Tags::new())?.policy)
     }
 
-    /// 引用了这个副本要求的地方，写成“第 2 条 · 预期位置”“文件系统级设置 · 读缓存”。
+    /// 引用了这个副本要求的地方，写成“第 2 条 · 持久副本要求”“默认策略 · 读缓存”。
     pub fn used_by(&self, id: RequirementId) -> Vec<String> {
         let mut out = Vec::new();
         let label = |p: Part| match p {
@@ -603,9 +599,9 @@ impl PolicyConfig {
                 }
             }
         }
-        for (p, r) in self.fs_level.references() {
+        for (p, r) in self.default_policy.references() {
             if r == id {
-                out.push(format!("文件系统级设置 · {}", label(p)));
+                out.push(format!("默认策略 · {}", label(p)));
             }
         }
         out
@@ -684,7 +680,7 @@ impl PolicyConfig {
             check_binding(&b.condition, &b.parts)?;
             self.check_parts(&b.parts)?;
         }
-        self.check_parts(&self.fs_level)
+        self.check_parts(&self.default_policy)
     }
 
     /// 改动之后的设置；改动不合理时返回错误，什么都不改。新建的副本要求和绑定的编号是临时的
@@ -730,9 +726,9 @@ impl PolicyConfig {
                 }
                 out.requirements.retain(|r| r.id != *id);
             }
-            ConfigChange::SetFsLevel(parts) => {
+            ConfigChange::SetDefaultPolicy(parts) => {
                 self.check_parts(parts)?;
-                out.fs_level = parts.clone();
+                out.default_policy = parts.clone();
             }
             ConfigChange::AddBinding { condition, parts } => {
                 check_binding(condition, parts)?;
@@ -804,8 +800,8 @@ fn check_binding(condition: &[(String, String)], parts: &PolicyParts) -> Result<
 
 // ---- 读写元数据库 ----
 
-/// 策略五部分在表里的列（绑定和文件系统级设置相同）。
-const PART_COLUMNS: &str = "expected_placement, min_copies, count_by, read_set, read_cache, \
+/// 策略五部分在表里的列（绑定和默认策略相同）。
+const PART_COLUMNS: &str = "durable_requirement, min_copies, count_by, read_set, read_cache, \
      read_ttl, write_set, concurrent_copies, write_cache, write_ttl";
 
 fn parts_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<PolicyParts> {
@@ -815,7 +811,7 @@ fn parts_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<PolicyPa
     let write_set: bool = r.get(at + 6)?;
     let concurrent: Option<String> = r.get(at + 7)?;
     Ok(PolicyParts {
-        expected_placement: r.get(at)?,
+        durable_requirement: r.get(at)?,
         min_copies: min.map(|n| MinCopies {
             copies: n as usize,
             count_by: count_by.filter(|k| !k.is_empty()),
@@ -848,7 +844,7 @@ fn part_values(p: &PolicyParts) -> [rusqlite::types::Value; 10] {
     let int = |v: Option<i64>| v.map_or(Value::Null, Value::Integer);
     let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
     [
-        int(p.expected_placement),
+        int(p.durable_requirement),
         int(p.min_copies.as_ref().map(|m| m.copies as i64)),
         text(p.min_copies.as_ref().and_then(|m| m.count_by.clone())),
         Value::Integer(p.read.is_some() as i64),
@@ -930,9 +926,9 @@ pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
             });
         }
     }
-    let fs_level = c
+    let default_policy = c
         .query_row(
-            &format!("SELECT {PART_COLUMNS} FROM fs_level_settings WHERE id=1"),
+            &format!("SELECT {PART_COLUMNS} FROM default_policy WHERE id=1"),
             [],
             |r| parts_from_row(r, 0),
         )
@@ -941,7 +937,7 @@ pub fn load_config(c: &Connection) -> Result<PolicyConfig, DataError> {
     Ok(PolicyConfig {
         requirements,
         bindings,
-        fs_level,
+        default_policy,
     })
 }
 
@@ -995,7 +991,7 @@ fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError
                 *id = Some(*new);
             }
         };
-        fix(&mut parts.expected_placement);
+        fix(&mut parts.durable_requirement);
         if let Some(r) = &mut parts.read {
             fix(&mut r.cache);
         }
@@ -1003,7 +999,7 @@ fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError
             fix(&mut w.cache);
         }
     };
-    renumber(&mut out.fs_level);
+    renumber(&mut out.default_policy);
     for (i, b) in out.bindings.iter_mut().enumerate() {
         renumber(&mut b.parts);
         let id = (b.id > 0).then_some(b.id);
@@ -1026,10 +1022,10 @@ fn save(c: &Connection, config: &PolicyConfig) -> Result<PolicyConfig, DataError
         b.id = c.last_insert_rowid();
     }
     let mut values: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(1)];
-    values.extend(part_values(&out.fs_level));
+    values.extend(part_values(&out.default_policy));
     c.execute(
         &format!(
-            "INSERT OR REPLACE INTO fs_level_settings(id, {PART_COLUMNS})
+            "INSERT OR REPLACE INTO default_policy(id, {PART_COLUMNS})
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
         ),
         rusqlite::params_from_iter(values),
@@ -1063,7 +1059,7 @@ pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
 /// 保存或者预览之前，设置被别处改过了。
 pub const CHANGED: &str = "放置设置在这期间被别处改过，请重新查看后再改";
 
-/// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
+/// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了默认策略）。从
 /// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
 /// `fallback` 给了就同时改备用存储位置（`Some(None)` 表示不用），和设置在同一个事务里、同样让
 /// 版本号加一。返回写下之后的设置（新建的有了正式编号）。
@@ -1208,7 +1204,7 @@ pub fn naming_removed(c: &Connection) -> Result<Vec<String>, DataError> {
     Ok(out)
 }
 
-/// 哪些设置点名了这个存储位置，各写成一句：`副本要求 异地（第 2 条 · 预期位置）`、`备用存储位置`。
+/// 哪些设置点名了这个存储位置，各写成一句：`副本要求 异地（第 2 条 · 持久副本要求）`、`备用存储位置`。
 /// 没有被引用的副本要求也算。普通移除之前这些都要先改掉。
 pub fn named_by(c: &Connection, id: LocationId) -> Result<Vec<String>, DataError> {
     Ok(naming(&load_config(c)?, load_fallback(c)?.as_ref(), id))
@@ -1242,7 +1238,7 @@ fn requirement_and_users(config: &PolicyConfig, r: &NamedRequirement) -> String 
     format!("副本要求 {}（{users}）", r.name)
 }
 
-/// 条目是 `placements` 里某一组、用作预期位置的副本要求，写法同 [`naming`]。用来说出排空因为
+/// 条目是 `placements` 里某一组、用作持久副本要求的副本要求，写法同 [`naming`]。用来说出排空因为
 /// 哪些设置点名了它而完不成（[`crate::data::DrainWaits::named_placements`]）。
 pub fn placements_text(
     config: &PolicyConfig,
@@ -1250,8 +1246,8 @@ pub fn placements_text(
 ) -> Vec<String> {
     let parts = config.bindings.iter().map(|b| &b.parts);
     let used: Vec<RequirementId> = parts
-        .chain([&config.fs_level])
-        .filter_map(|p| p.expected_placement)
+        .chain([&config.default_policy])
+        .filter_map(|p| p.durable_requirement)
         .collect();
     config
         .requirements
@@ -1261,9 +1257,9 @@ pub fn placements_text(
         .collect()
 }
 
-/// 没有命名层时的策略：文件系统级设置。
+/// 没有命名层时的策略：默认策略。
 pub fn get(meta: &Meta) -> Result<Policy, DataError> {
-    config(meta)?.fs_level_policy()
+    config(meta)?.resolved_default_policy()
 }
 
 /// 保存策略时指出的问题：不妨碍保存，但用户多半不是这个意思，或者需要知道后果。
@@ -1275,16 +1271,16 @@ pub struct Warning {
     pub text: String,
 }
 
-/// 文件系统级设置和备用存储位置的一行说明，给命令行显示。
+/// 默认策略和备用存储位置的一行说明，给命令行显示。
 pub fn describe(meta: &Meta, names: &LocationNames) -> Result<String, DataError> {
     let config = config(meta)?;
     let mut out: Vec<String> = Part::ALL
         .into_iter()
         .map(|p| {
-            let text = part_text(&config, &config.fs_level, p, names)
+            let text = part_text(&config, &config.default_policy, p, names)
                 .unwrap_or_else(|| builtin_part_text(p).into());
             match p {
-                Part::ExpectedPlacement | Part::MinCopies => format!("{} {text}", p.label()),
+                Part::DurableRequirement | Part::MinCopies => format!("{} {text}", p.label()),
                 Part::Read | Part::Write => text,
             }
         })
@@ -1311,7 +1307,7 @@ pub fn pending_hint<'a>(
         return String::new();
     }
     format!(
-        "符合条件的存储位置 {} 还没有启用，不算在内：先启用（location set 名字 --desired enabled，或者在网页上点“启用”）。",
+        "符合条件的存储位置 {} 还没有启用，不算在内：先启用（location enable 名字，或者在网页上点“启用”）。",
         names.join("、")
     )
 }
@@ -1337,7 +1333,7 @@ pub fn warnings(
     }
     let clauses = |c: &Option<CacheRequirement>| c.iter().flat_map(|c| c.clauses.clone()).collect();
     for (what, clauses) in [
-        ("预期位置", policy.expected_placement.clone()),
+        ("持久副本要求", policy.durable_requirement.clone()),
         ("读缓存", clauses(&policy.read_cache)),
         ("写缓存", clauses(&policy.write.cache)),
     ] {
@@ -1349,7 +1345,7 @@ pub fn warnings(
                     text: format!(
                         "{what}的条目“{}”点名的存储位置里有 {removed} 个已经移除{}：编辑它所在的副本要求，去掉或换掉它们。",
                         clause_text(clause, &locations.into()),
-                        if what != "预期位置" {
+                        if what != "持久副本要求" {
                             ""
                         } else if can_fill(clause, locations) {
                             "，剩下的凑得满它要的份数，照常算达成"
@@ -1394,7 +1390,7 @@ pub fn warnings(
             out.push(Warning {
                 code: "named_location_removed",
                 text: format!(
-                    "备用存储位置（{text}）点名的里面有 {removed} 个已经移除：在文件系统级设置里去掉或换掉它们。"
+                    "备用存储位置（{text}）点名的里面有 {removed} 个已经移除：去掉或换掉它们。"
                 ),
             });
         }
@@ -1407,7 +1403,7 @@ pub fn warnings(
         None => "按存储位置计".into(),
     };
     let targets = write_targets(policy, &ideal);
-    // 预期位置自己凑得出几份：不看写策略，把规划出的持久副本都算上。
+    // 持久副本要求自己凑得出几份：不看写策略，把规划出的持久副本都算上。
     let durable = min.count(
         &ideal,
         targets
@@ -1425,7 +1421,7 @@ pub fn warnings(
             .filter(|t| t.cache)
             .map(|t| t.location),
     );
-    // 预期位置和写缓存凑不够时，加上备用存储位置按配置凑得出几份。
+    // 持久副本要求和写缓存凑不够时，加上备用存储位置按配置凑得出几份。
     let with_fallback = match fallback {
         Some(sel) if targets.reachable < need => {
             let planned: Vec<_> = targets
@@ -1440,16 +1436,16 @@ pub fn warnings(
         _ => targets.reachable,
     };
     let planned_by = if policy.write.cache.is_some() {
-        "预期位置和写缓存加起来"
+        "持久副本要求和写缓存加起来"
     } else {
-        "预期位置"
+        "持久副本要求"
     };
-    let used = policy.expected_placement.iter();
+    let used = policy.durable_requirement.iter();
     let used = used.chain(policy.write.cache.iter().flat_map(|c| &c.clauses));
     let used = used.map(|c| &c.selector);
     let hint = pending_hint(used.chain(fallback), locations);
     let durable_hint = pending_hint(
-        policy.expected_placement.iter().map(|c| &c.selector),
+        policy.durable_requirement.iter().map(|c| &c.selector),
         locations,
     );
     if with_fallback < need {
@@ -1476,12 +1472,12 @@ pub fn warnings(
         out.push(Warning {
             code: "min_copies_needs_cache",
             text: format!(
-                "保底 {need} 份（{counted}），预期位置最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。{durable_hint}"
+                "保底 {need} 份（{counted}），持久副本要求最多只凑得出 {durable} 份，缺的要靠写缓存的副本补：这些缓存副本会一直受保护、不淘汰，占着写缓存所在的存储位置。{durable_hint}"
             ),
         });
     }
     if targets.raised_by > 0 && targets.reachable >= need {
-        // 说用户填的份数：写缓存所在的存储位置也被预期位置选中时，那一份直接写成持久副本，
+        // 说用户填的份数：写缓存所在的存储位置也被持久副本要求选中时，那一份直接写成持久副本，
         // 同时写的持久副本比填的多，但那不是为保底加的。
         let asked = match policy.write.concurrent_copies {
             Count::N(n) => n,
@@ -1537,12 +1533,12 @@ mod tests {
             two,
             "一样的条目用同一个"
         );
-        config.fs_level.expected_placement = Some(two);
+        config.default_policy.durable_requirement = Some(two);
         let config = config
             .apply(&ConfigChange::AddBinding {
                 condition: vec![("类型".into(), "热".into())],
                 parts: PolicyParts {
-                    expected_placement: Some(ssd),
+                    durable_requirement: Some(ssd),
                     ..PolicyParts::default()
                 },
             })
@@ -1551,11 +1547,11 @@ mod tests {
         assert_eq!(saved, policy_store_config(&meta));
         let name = |id: Option<i64>| saved.requirement(id.unwrap()).unwrap().name.clone();
         assert_eq!(
-            name(saved.fs_level.expected_placement),
+            name(saved.default_policy.durable_requirement),
             "2 份，放在任意存储位置"
         );
         assert_eq!(
-            name(saved.bindings[0].parts.expected_placement),
+            name(saved.bindings[0].parts.durable_requirement),
             "1 份，放在 tier=ssd"
         );
         assert!(saved.bindings[0].id > 0);
@@ -1595,7 +1591,7 @@ mod tests {
         .unwrap()
     }
 
-    /// 设计里的例子：类型=封面、重要度=高、用途=录制三条绑定，加文件系统级设置。
+    /// 设计里的例子：类型=封面、重要度=高、用途=录制三条绑定，加默认策略。
     #[test]
     fn each_part_comes_from_the_first_matching_binding_that_gives_it() {
         let meta = Meta::open_memory().unwrap();
@@ -1643,7 +1639,7 @@ mod tests {
         let cover = add(
             &[("类型", "封面")],
             PolicyParts {
-                expected_placement: Some(online),
+                durable_requirement: Some(online),
                 read: Some(ReadPart {
                     cache: None,
                     ttl: 0,
@@ -1654,7 +1650,7 @@ mod tests {
         let important = add(
             &[("重要度", "高")],
             PolicyParts {
-                expected_placement: Some(keep),
+                durable_requirement: Some(keep),
                 ..Default::default()
             },
         );
@@ -1670,7 +1666,7 @@ mod tests {
             },
         );
         let fs_parts = PolicyParts {
-            expected_placement: Some(one),
+            durable_requirement: Some(one),
             min_copies: Some(MinCopies::of(2)),
             read: Some(ReadPart {
                 cache: Some(ssd),
@@ -1682,13 +1678,13 @@ mod tests {
                 ttl: 0,
             }),
         };
-        let (config, _) = super::change(&meta, &ConfigChange::SetFsLevel(fs_parts)).unwrap();
+        let (config, _) = super::change(&meta, &ConfigChange::SetDefaultPolicy(fs_parts)).unwrap();
         let req = |id| config.requirement(id).unwrap().clauses.clone();
 
         let r = config
             .resolve(&tags(&[("重要度", "高"), ("用途", "录制"), ("别的", "x")]))
             .unwrap();
-        assert_eq!(r.policy.expected_placement, req(keep));
+        assert_eq!(r.policy.durable_requirement, req(keep));
         assert_eq!(r.policy.write.cache.as_ref().unwrap().clauses, req(ssd));
         assert_eq!(r.policy.write.concurrent_copies, Count::All);
         assert_eq!(r.policy.min_copies, MinCopies::of(2));
@@ -1697,8 +1693,8 @@ mod tests {
             r.origins,
             [
                 PartOrigin::Binding(1, important),
-                PartOrigin::FsLevel,
-                PartOrigin::FsLevel,
+                PartOrigin::DefaultPolicy,
+                PartOrigin::DefaultPolicy,
                 PartOrigin::Binding(2, recording),
             ]
         );
@@ -1706,23 +1702,23 @@ mod tests {
         let r = config
             .resolve(&tags(&[("重要度", "高"), ("类型", "封面")]))
             .unwrap();
-        assert_eq!(r.policy.expected_placement, req(online));
+        assert_eq!(r.policy.durable_requirement, req(online));
         assert_eq!(r.policy.read_cache, None);
         assert_eq!(r.origins[0], PartOrigin::Binding(0, cover));
-        // 没有标签、标签都不符合、值不同：全部来自文件系统级设置。
+        // 没有标签、标签都不符合、值不同：全部来自默认策略。
         for t in [
             tags(&[]),
             tags(&[("类型", "照片")]),
             tags(&[("重要度", "低")]),
         ] {
             let r = config.resolve(&t).unwrap();
-            assert_eq!(r.origins, [PartOrigin::FsLevel; 4]);
-            assert_eq!(r.policy, config.fs_level_policy().unwrap());
+            assert_eq!(r.origins, [PartOrigin::DefaultPolicy; 4]);
+            assert_eq!(r.policy, config.resolved_default_policy().unwrap());
         }
-        // 文件系统级设置也没有的部分用内置默认。
+        // 默认策略也没有的部分用内置默认。
         let (config, _) = super::change(
             &meta,
-            &ConfigChange::SetFsLevel(PolicyParts {
+            &ConfigChange::SetDefaultPolicy(PolicyParts {
                 min_copies: Some(MinCopies::of(2)),
                 ..Default::default()
             }),
@@ -1733,16 +1729,16 @@ mod tests {
             r.origins,
             [
                 PartOrigin::Builtin,
-                PartOrigin::FsLevel,
+                PartOrigin::DefaultPolicy,
                 PartOrigin::Builtin,
                 PartOrigin::Builtin
             ]
         );
         assert_eq!(
-            r.policy.expected_placement,
-            Policy::single_copy_anywhere().expected_placement
+            r.policy.durable_requirement,
+            Policy::single_copy_anywhere().durable_requirement
         );
-        // 调换顺序之后，封面和重要度=高一起时预期位置来自重要度=高。
+        // 调换顺序之后，封面和重要度=高一起时持久副本要求来自重要度=高。
         let (config, _) = super::change(
             &meta,
             &ConfigChange::ReorderBindings(vec![important, cover, recording]),
@@ -1751,7 +1747,7 @@ mod tests {
         let r = config
             .resolve(&tags(&[("重要度", "高"), ("类型", "封面")]))
             .unwrap();
-        assert_eq!(r.policy.expected_placement, req(keep));
+        assert_eq!(r.policy.durable_requirement, req(keep));
         assert_eq!(r.origins[0], PartOrigin::Binding(0, important));
         assert_eq!(r.origins[2], PartOrigin::Binding(1, cover));
     }
@@ -1769,7 +1765,7 @@ mod tests {
         );
         assert_eq!((version(), requested()), ("1".into(), Some("1".into())));
         let parts = PolicyParts {
-            expected_placement: Some(a),
+            durable_requirement: Some(a),
             ..Default::default()
         };
         let (_, b) = super::change(
@@ -1783,7 +1779,7 @@ mod tests {
         let b = b.unwrap();
         // 还被引用的副本要求不能删，说出被谁用着。
         let err = super::change(&meta, &ConfigChange::DeleteRequirement(a)).unwrap_err();
-        assert!(err.to_string().contains("第 1 条 · 预期位置"), "{err}");
+        assert!(err.to_string().contains("第 1 条 · 持久副本要求"), "{err}");
         // 不合理的改动什么都不改，版本号也不变。
         let before = (config(&meta).unwrap(), version());
         let bad = [
@@ -1806,11 +1802,11 @@ mod tests {
             ConfigChange::AddBinding {
                 condition: cond(&[("k", "v")]),
                 parts: PolicyParts {
-                    expected_placement: Some(999),
+                    durable_requirement: Some(999),
                     ..Default::default()
                 },
             },
-            ConfigChange::SetFsLevel(PolicyParts {
+            ConfigChange::SetDefaultPolicy(PolicyParts {
                 write: Some(WritePart {
                     concurrent_copies: Count::N(0),
                     cache: None,
@@ -1857,7 +1853,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            super::change(&meta, &ConfigChange::SetFsLevel(parts))
+            super::change(&meta, &ConfigChange::SetDefaultPolicy(parts))
         };
         let by_disk = MinCopies::of(2).counted_by("disk");
         set(by_disk.clone(), Count::N(3)).unwrap();
@@ -1889,10 +1885,10 @@ mod tests {
         LocationInfo::new(LocationId([n; 16]), &format!("l{n}"))
     }
 
-    /// 预期位置是任意存储位置上存 `copies` 份，保底 `min` 份，别的是内置默认。
+    /// 持久副本要求是任意存储位置上存 `copies` 份，保底 `min` 份，别的是内置默认。
     fn plain(copies: usize, min: usize) -> Policy {
         let mut p = Policy::single_copy_anywhere();
-        p.expected_placement[0].count = Count::N(copies);
+        p.durable_requirement[0].count = Count::N(copies);
         p.min_copies = MinCopies::of(min);
         p
     }
@@ -1925,7 +1921,7 @@ mod tests {
         let two = [loc(1).tag("disk", "a"), loc(2).tag("disk", "a")];
         // 默认策略没有可提示的。
         assert!(codes(&plain(1, 1), &two).is_empty());
-        // 预期位置一份、保底两份，没有写缓存：写入会失败。
+        // 持久副本要求一份、保底两份，没有写缓存：写入会失败。
         let p = plain(1, 2);
         assert_eq!(codes(&p, &two), vec!["min_copies_unreachable"]);
         assert!(warnings(&p, None, &two)[0].text.contains("凑得出 1 份"));
@@ -2083,11 +2079,11 @@ mod tests {
         let name = &config.requirement(first).unwrap().name;
         assert_eq!(name, "1 份，放在 点名的 1 个存储位置");
         let parts = PolicyParts {
-            expected_placement: Some(first),
+            durable_requirement: Some(first),
             ..PolicyParts::default()
         };
         let text = |names: &LocationNames| {
-            part_text(&config, &parts, Part::ExpectedPlacement, names).unwrap()
+            part_text(&config, &parts, Part::DurableRequirement, names).unwrap()
         };
         assert_eq!(
             text(&[(a, "旧".to_string())].into_iter().collect()),
@@ -2134,12 +2130,12 @@ mod tests {
         let mut p = Policy::new(clause(Selector::named([locs[0].id, gone])));
         assert_eq!(codes(&p, None), ["named_location_removed"]);
         // 都移除了：写入会失败，也说出来。
-        p.expected_placement = clause(Selector::named([gone]));
+        p.durable_requirement = clause(Selector::named([gone]));
         assert_eq!(
             codes(&p, None),
             ["named_location_removed", "min_copies_unreachable"]
         );
-        p.expected_placement = clause(Selector::any());
+        p.durable_requirement = clause(Selector::any());
         p.read_cache = Some(CacheRequirement {
             clauses: clause(Selector::named([gone])),
             ttl: std::time::Duration::from_secs(1),
@@ -2198,14 +2194,14 @@ mod tests {
         let codes = |p: &Policy, f: Option<&Selector>| -> Vec<&'static str> {
             warnings(p, f, &three).into_iter().map(|w| w.code).collect()
         };
-        // 预期位置一份（只在 a 盘上）、保底两份按盘计：没有备用存储位置时写入会失败；
+        // 持久副本要求一份（只在 a 盘上）、保底两份按盘计：没有备用存储位置时写入会失败；
         // 有了就靠它补，副本会一直留在那里。
         let mut p = {
             let mut p = plain(1, 2);
             p.min_copies = p.min_copies.counted_by("disk");
             p
         };
-        p.expected_placement[0].selector = Selector::tag("disk", "a");
+        p.durable_requirement[0].selector = Selector::tag("disk", "a");
         assert_eq!(codes(&p, None), vec!["min_copies_unreachable"]);
         assert_eq!(codes(&p, Some(&spare)), vec!["min_copies_needs_fallback"]);
         let w = warnings(&p, Some(&spare), &three);
@@ -2214,7 +2210,7 @@ mod tests {
             "{}",
             w[0].text
         );
-        // 备用存储位置和预期位置在同一块盘上：算不上多一份，仍会失败。
+        // 备用存储位置和持久副本要求在同一块盘上：算不上多一份，仍会失败。
         let same_disk = Selector::tag("disk", "a");
         assert_eq!(codes(&p, Some(&same_disk)), vec!["min_copies_unreachable"]);
         assert!(
@@ -2238,7 +2234,7 @@ mod tests {
             codes(&p, Some(&typo)),
             vec!["fallback_no_match", "min_copies_unreachable"]
         );
-        // 预期位置自己就够：备用存储位置用不上，不提示。
+        // 持久副本要求自己就够：备用存储位置用不上，不提示。
         assert!(codes(&plain(1, 1), Some(&spare)).is_empty());
     }
 
@@ -2265,7 +2261,7 @@ mod tests {
             p
         };
         assert!(codes(&p, &three).is_empty());
-        // 写缓存所在的存储位置也被预期位置选中：那一份直接写成持久副本，提示里说的仍是填的份数。
+        // 写缓存所在的存储位置也被持久副本要求选中：那一份直接写成持久副本，提示里说的仍是填的份数。
         let two = [loc(1).tag("tier", "ssd"), loc(2)];
         let p = cached(2, 2, Count::N(0));
         let w = warnings(&p, None, &two);
@@ -2286,7 +2282,7 @@ mod tests {
         // 保底两份：写缓存一份，还要直接写一份持久副本；不再有窗口。
         let p = cached(2, 2, Count::N(0));
         assert_eq!(codes(&p, &locs), vec!["concurrent_copies_raised"]);
-        // 预期位置只有一份、保底两份：靠写缓存的副本补足，它会一直留着。
+        // 持久副本要求只有一份、保底两份：靠写缓存的副本补足，它会一直留着。
         let p = cached(1, 2, Count::All);
         assert_eq!(codes(&p, &locs), vec!["min_copies_needs_cache"]);
     }

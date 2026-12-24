@@ -30,7 +30,7 @@ export const mountsConfigError: MountsData = {
   ...mountsData,
   mounts: [{ ...mountsData.mounts[1] }],
   configFile: null,
-  configError: '本机配置 /home/user/.config/filestore/mounts/fs-3f9a6c1e2b7d4a50.txt 看不懂（第 4 行看不懂）；没有改动它，修好或移走它之后重启常驻进程',
+  configError: '本机配置 /home/user/.config/filestore/mounts/fs-3f9a6c1e2b7d4a50.txt 看不懂（第 4 行看不懂）；没有改动它，修好或移走它之后重启服务',
   form: { ...mountsData.form, autoMount: false },
 }
 

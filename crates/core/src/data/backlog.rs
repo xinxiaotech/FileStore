@@ -2,7 +2,7 @@
 //! 确认不了的。
 //!
 //! 淘汰每分钟来一次。盘长期不接时这样的副本可能有几十万份，每次都从头判断一遍要几秒、几十秒，结果
-//! 都一样。所以记下来，结果取决于的东西没变就跳过：存储位置的状态、确认有效期、放置设置变了全部
+//! 都一样。所以记下来，结果取决于的东西没变就跳过：存储位置的状态、核对有效期、放置设置变了全部
 //! 重来，某个 object 的副本记录变了只重看它。时间过去只会让最近核对过的变成不算，不会让淘汰不了的变得
 //! 能淘汰，不用管。
 //!
@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::{DataError, DataLayer};
 use crate::clock::Timestamp;
 use crate::storage::{LocationId, ObjectId};
-use crate::{confirm_window, policy_store};
+use crate::{check_valid_for, policy_store};
 
 /// 最多记这么多份（每份约 20 字节），再多的每次照常判断。
 const MAX: usize = 2_000_000;
@@ -89,7 +89,7 @@ impl DataLayer {
         }
         let policy = self
             .meta
-            .with(|c| Ok((policy_store::version(c)?, confirm_window::load(c)?.value)))?;
+            .with(|c| Ok((policy_store::version(c)?, check_valid_for::load(c)?.value)))?;
         policy.hash(&mut h);
         self.invalidated.lock().unwrap().last().hash(&mut h);
         self.unreadable

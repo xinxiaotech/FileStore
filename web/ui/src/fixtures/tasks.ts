@@ -23,7 +23,7 @@ const quarantinedLoss: QuarantinedCopy[] = [
 ]
 
 /**
- * 定期检查：文件系统级用内置默认每 30 天；昨天那一轮核对了 18,240 份，全部无误。现在在线的存储位置上
+ * 定期检查：整个文件系统用内置默认每 30 天；昨天那一轮核对了 18,240 份，全部无误。现在在线的存储位置上
  * 到期 2,310 份（新写的和 30 天前核对过的），离线的 WD-8T 上另有 9,800 份等它上线。
  */
 export const periodicNormal: PeriodicCheckInfo = {
@@ -37,7 +37,7 @@ export const periodicNormal: PeriodicCheckInfo = {
   last: { at: NOW - 17 * 3600_000, good: 18_240, corrupt: 0, missing: 0, unreachable: 0, lostObjects: 0, quarantined: 0 },
 }
 
-/** 定期检查在文件系统级关掉了；上一轮（关掉之前）发现 2 份损坏，隔离了 1 份，另一份没有好副本、一个 object 丢了。 */
+/** 定期检查在整个文件系统关掉了；上一轮（关掉之前）发现 2 份损坏，隔离了 1 份，另一份没有好副本、一个 object 丢了。 */
 export const periodicOff: PeriodicCheckInfo = {
   setting: 'off',
   builtin: 30 * DAY,
@@ -60,11 +60,11 @@ export const tasksBusy: FullTasks = {
     { id: 'reconcile', name: '调和 · 复制副本', desc: '把内置 SSD 写缓存里的 424 个 object 复制到外置盘 Seagate-4T', percent: 38, state: '1.1 / 2.9 GiB · 12 MiB/s · 剩约 2 分', paused: false },
     { id: 'drain', name: '排空 旧盘 sdb1', desc: '搬到别处的数据 62%', percent: 62, state: '53 / 86 GiB · 40 MiB/s · 能搬的约 8 分搬完；另有 15 GiB 要等外置盘 WD-8T 上线', paused: false },
   ],
-  queued: [{ id: 'q1', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', state: '排队：等调和结束后开始（3 分钟前交来）' }],
+  queued: [{ id: 'q1', name: '调和', desc: '让每个 object 的副本符合放置策略：补缺的，够了之后移除多余的', state: '排队：等调和结束后开始（3 分钟前交来）' }],
   idle: ['整理：空闲', '回收：下次约 1 分钟后'],
   events: [
     { at: NOW - 26 * 3600_000, text: '存储位置状态有变化，开始调和' },
-    { at: NOW - 25 * 3600_000, text: '调和：复制 212，移除 0，未满足 0，出错 0' },
+    { at: NOW - 25 * 3600_000, text: '调和：复制 212，移除 0，未达成 0，出错 0' },
     { at: NOW - 5 * 3600_000, text: '回收了 96 个 object' },
     { at: NOW - 12 * 60_000, text: '淘汰了 14 份过期的缓存副本' },
   ],
@@ -74,7 +74,7 @@ export const tasksBusy: FullTasks = {
     { locationId: '8f3c…a91e', location: '外置盘 WD-8T', offline: true, count: 12, bytes: 0, unsizedCount: 12, firstDueAt: NOW - 2 * DAY, lastDueAt: NOW - 2 * DAY },
   ],
   graceMs: 5 * 60_000,
-  // 两天前检查时 WD-8T 已经离线：它上面的副本都接入不上；其余存储位置的副本数加起来是 302,663。
+  // 两天前检查时 WD-8T 已经离线：它上面的副本都读不到；其余存储位置的副本数加起来是 302,663。
   check: { good: 302_660, corrupt: 3, missing: 0, lostObjects: 0, unreachable: 232_158, at: NOW - 2 * DAY, quarantinedNow: 3, unreachableLocations: ['外置盘 WD-8T'], lostFiles: [] },
   periodic: periodicNormal,
   quarantined: quarantinedBusy,
@@ -107,18 +107,18 @@ export const tasksChecking: FullTasks = {
 export const tasksPausedLimited: FullTasks = {
   ...tasksIdle,
   running: [
-    { id: '21', name: '调和', desc: '常驻进程自己发起（存储位置状态有变化时，另外每 5 分钟一次）：补缺的副本，满足后清多余的', percent: 35, state: '已调和 14,810 / 42,316 个 object · 已读写 3.1 GiB', paused: true, cancellable: true, limitable: true },
+    { id: '21', name: '调和', desc: '服务自己开始（存储位置状态有变化时，另外每 5 分钟一次）：补缺的副本，够了之后移除多余的', percent: 35, state: '已调和 14,810 / 42,316 个 object · 已读写 3.1 GiB', paused: true, cancellable: true, limitable: true },
     { id: '22', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', percent: 12, state: '已核对 64,180 / 534,821 份副本 · 已读写 9.6 GiB · 限速 20 MiB/s', paused: false, cancellable: true, limitable: true },
-    { id: '23', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: true, pausing: true, cancellable: true, limitable: false },
+    { id: '23', name: '回收', desc: '服务每 1 分钟一次：删掉已过宽限期的旧数据，腾出空间', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: true, pausing: true, cancellable: true, limitable: false },
   ],
 }
 
-/** 检查在跑时又点了“检查”、又照常修复网盘：两个都排在它后面，“检查”按钮显示已排队。 */
+/** 检查在跑时又点了“检查”、又继续修复网盘：两个都排在它后面，“检查”按钮显示已排队。 */
 export const tasksQueued: FullTasks = {
   ...tasksChecking,
   queued: [
     { id: '11', name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', state: '排队：等完整性检查结束后开始（不到 1 分钟前交来）' },
-    { id: '12', name: '照常修复 网盘', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', state: '排队：等完整性检查结束后开始（不到 1 分钟前交来）' },
+    { id: '12', name: '继续修复 网盘', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', state: '排队：等完整性检查结束后开始（不到 1 分钟前交来）' },
   ],
 }
 
@@ -129,8 +129,8 @@ export const tasksQueued: FullTasks = {
  */
 export const tasksBackend: TasksData = {
   running: [
-    { id: '8', name: '重新规划', desc: '让每个 object 的副本符合放置策略：补缺的，满足后清多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
-    { id: '9', name: '回收', desc: '常驻进程每 1 分钟一次：物理删除已到期的旧数据', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
+    { id: '8', name: '调和', desc: '让每个 object 的副本符合放置策略：补缺的，够了之后移除多余的', percent: 27, state: '已调和 11,480 / 42,316 个 object', paused: false, cancellable: true },
+    { id: '9', name: '回收', desc: '服务每 1 分钟一次：删掉已过宽限期的旧数据，腾出空间', percent: 60, state: '已处理 96 / 160 项到期的待删除', paused: false, cancellable: true },
   ],
   queued: [],
   idle: ['淘汰缓存：下次不到 1 分钟后'],

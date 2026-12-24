@@ -1,7 +1,7 @@
 //! 保留空间：存储位置的可用空间不高于它时，不再往那里放新数据。
 //!
 //! 取值是绝对值、占总空间的比例，或两者都写（取较大者）。生效值按三层取最先有值的一层：
-//! 存储位置自己的设置、文件系统级的设置（存在元数据库的 `param` 表里）、内置默认值。
+//! 存储位置自己的设置、整个文件系统的设置（存在元数据库的 `param` 表里）、内置默认值。
 //! 每层是一个整体，上层有值就整体替换下层。存储位置上写 0 表示不保留，不写表示沿用。
 
 use std::fmt;
@@ -16,7 +16,7 @@ pub const BUILTIN_RESERVE: Reserve = Reserve {
     percent: None,
 };
 
-/// 文件系统级的保留空间在 `param` 表里的键。
+/// 整个文件系统的保留空间在 `param` 表里的键。
 const PARAM_KEY: &str = "reserve";
 
 /// 一层保留空间的设置。两项都没有等于不保留（和写 0 一样）。
@@ -33,7 +33,7 @@ pub struct Reserve {
 pub enum ReserveLayer {
     /// 存储位置自己的设置。
     Location,
-    /// 文件系统级的设置。
+    /// 整个文件系统的设置。
     Global,
     /// 内置默认值。
     Builtin,
@@ -53,7 +53,7 @@ impl ReserveLayer {
     pub fn label(self) -> &'static str {
         match self {
             ReserveLayer::Location => "这个存储位置自己的设置",
-            ReserveLayer::Global => "文件系统级的设置",
+            ReserveLayer::Global => "整个文件系统的设置",
             ReserveLayer::Builtin => "内置默认",
         }
     }
@@ -201,7 +201,7 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
-/// 生效的一层：存储位置自己的、文件系统级的、内置默认，取最先有值的。
+/// 生效的一层：存储位置自己的、整个文件系统的、内置默认，取最先有值的。
 pub fn resolve(own: Option<Reserve>, global: Option<Reserve>) -> (Reserve, ReserveLayer) {
     match (own, global) {
         (Some(r), _) => (r, ReserveLayer::Location),
@@ -223,7 +223,7 @@ pub fn unreadable(meta: &Meta) -> Result<Vec<String>, DataError> {
         let global = param(c, PARAM_KEY)?;
         if let Some(v) = global.filter(|v| Reserve::parse(v).is_err()) {
             out.push(format!(
-                "文件系统级的保留空间“{v}”读不懂，按没有设置算（用内置默认）；重新设置一次就好"
+                "整个文件系统的保留空间“{v}”读不懂，按没有设置算（用内置默认）；重新设置一次就好"
             ));
         }
         let mut stmt = c.prepare(
@@ -234,7 +234,7 @@ pub fn unreadable(meta: &Meta) -> Result<Vec<String>, DataError> {
             let (name, v) = row?;
             if Reserve::parse(&v).is_err() {
                 out.push(format!(
-                    "存储位置 {name} 的保留空间“{v}”读不懂，按没有设置算（沿用文件系统级的设置）；重新设置一次就好"
+                    "存储位置 {name} 的保留空间“{v}”读不懂，按没有设置算（用整个文件系统的设置）；重新设置一次就好"
                 ));
             }
         }
@@ -242,12 +242,12 @@ pub fn unreadable(meta: &Meta) -> Result<Vec<String>, DataError> {
     })
 }
 
-/// 文件系统级的保留空间；没有设置时 `None`（用内置默认）。
+/// 整个文件系统的保留空间；没有设置时 `None`（用内置默认）。
 pub fn global(meta: &Meta) -> Result<Option<Reserve>, DataError> {
     Ok(decode(meta.get_param(PARAM_KEY)?))
 }
 
-/// 设置文件系统级的保留空间；`None` 表示不设置（用内置默认）。
+/// 设置整个文件系统的保留空间；`None` 表示不设置（用内置默认）。
 pub fn set_global(meta: &Meta, value: Option<Reserve>) -> Result<(), DataError> {
     if let Some(r) = &value {
         r.validate().map_err(DataError::Invalid)?;
@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(global(&meta).unwrap(), None);
         let found = unreadable(&meta).unwrap();
         assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].contains("文件系统级的保留空间“lots”读不懂"));
+        assert!(found[0].contains("整个文件系统的保留空间“lots”读不懂"));
         assert!(found[1].contains("存储位置 d1 的保留空间“200%”读不懂"));
         // 重新设置之后不再列出。
         set_global(&meta, Some(Reserve::NONE)).unwrap();

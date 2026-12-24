@@ -43,7 +43,7 @@ export function takeIntent(i: Intent): boolean {
 export function policyAttention(status: Status): AttentionItem[] {
   const out: AttentionItem[] = []
   if (status.namedRemoved.length > 0) {
-    out.push({ level: 'warn', title: '有设置点名了已经移除的存储位置', detail: `${status.namedRemoved.join('；')}：预期位置里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。`, action: { label: '去修改', page: 'policy' } })
+    out.push({ level: 'warn', title: '有设置点名了已经移除的存储位置', detail: `${status.namedRemoved.join('；')}：持久副本要求里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成；缓存和备用存储位置少了它。在放置策略页去掉或换掉它。`, action: { label: '去修改', page: 'policy' } })
   }
   return out
 }
@@ -59,7 +59,7 @@ export function encryptionAttention(status: Status): AttentionItem[] {
 
 /**
  * 完整性方面需要用户处理的事，概览页列出，导航上计数：上次检查发现没有好副本的 object，
- * 暂停了自动修复的存储位置（照常修复或者重新检查之后消失），上次检查发现、但没有隔离的其他有问题的副本
+ * 暂停了自动修复的存储位置（继续修复或者重新检查之后消失），上次检查发现、但没有隔离的其他有问题的副本
  * （重新检查通过后消失），现在被隔离、等待确认删除的副本（删除后消失）。
  */
 export function checkAttention(status: Status): AttentionItem[] {
@@ -78,21 +78,21 @@ export function checkAttention(status: Status): AttentionItem[] {
     const from = h.origin === 'snapshot' ? '快照' : '备份'
     out.push(
       h.checkedAt == null
-        ? { level: 'warn', title: `元数据库是从${from}恢复的，恢复之后的检查还没有做完`, detail: '做完之前不删除任何 object 文件、不移除任何副本（恢复保护）。常驻进程会自己做这次检查，把所有的存储位置都接上。', action }
-        : { level: 'warn', title: `恢复保护还在：${h.missing.join('、')} 没有查全`, detail: `元数据库是从${from}恢复的，那之后可能有副本搬到了没查全的存储位置上，所以仍然不删除任何 object 文件、不移除任何副本。接上它们会再检查一次；确定不等它们了，在任务页解除。`, action },
+        ? { level: 'warn', title: `元数据库是从${from}恢复的，恢复之后的检查还没有做完`, detail: '做完之前不删除任何 object 文件、不移除任何副本（恢复后保护）。服务会自己做这次检查，把所有的存储位置都接上。', action }
+        : { level: 'warn', title: `恢复后保护还在：${h.missing.join('、')} 没有查全`, detail: `元数据库是从${from}恢复的，那之后可能有副本搬到了没查全的存储位置上，所以仍然不删除任何 object 文件、不移除任何副本。接上它们会再检查一次；确定不等它们了，在任务页解除。`, action },
     )
   }
   for (const p of status.repairPaused) {
-    out.push({ level: 'warn', title: `${p.location} 一次丢失了大量副本，已暂停对它的自动修复`, detail: `它上面 ${(p.missing + p.corrupt).toLocaleString()} 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页照常修复。`, action })
+    out.push({ level: 'warn', title: `${p.location} 一次丢失了大量副本，已暂停对它的自动修复`, detail: `它上面 ${(p.missing + p.corrupt).toLocaleString()} 份有问题的副本没有隔离，也不会从别处补。多半是路径、挂载或账号出了问题：修好后重新检查；确认真的丢了，在任务页继续修复。`, action })
   }
   if (c && c.lostObjectCount === 0) {
     // 暂缓修复的那些上面已经单独列出。
     const held = status.repairPaused.reduce((n, p) => n + p.missing + p.corrupt, 0)
-    const unhandled = c.corrupt + c.missing - c.repaired - held
+    const unhandled = c.corrupt + c.missing - c.quarantinedCount - held
     if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；修复时没有隔离它们（修复前重新核对时情况变了，或者找不到当下通过的另一份），再检查一次。', action })
   }
   if (status.quarantinedCount > 0) {
-    out.push({ level: 'warn', title: `${status.quarantinedCount.toLocaleString()} 份被隔离的副本等待确认删除`, detail: '检查时发现它们损坏或丢失，已经隔离：不再算数，调和器从好副本补一份。确认没用了在任务页删除；有的要删除后才能在原来的存储位置补一份。', action: { label: '去处理', page: 'tasks' } })
+    out.push({ level: 'warn', title: `${status.quarantinedCount.toLocaleString()} 份被隔离的副本等待确认删除`, detail: '检查时发现它们损坏或丢失，已经隔离：不再算数，调和从好副本补一份。确认没用了在任务页删除；有的要删除后才能在原来的存储位置补一份。', action: { label: '去处理', page: 'tasks' } })
   }
   return out
 }
@@ -104,7 +104,7 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
     if (l.desired === 'offline' || l.desired === 'pending') continue
     if (l.observed === 'offline') {
       const since = l.since ? ` ${span(now - l.since)}` : ''
-      const what = l.uniqueBytes > 0 ? `其上有 ${size(l.uniqueBytes)} 的数据没有别处的副本，相关的文件现在读不了，名字和属性仍可浏览。` : l.objectCount > 0 ? '它上面的数据别处都有副本，读取不受影响。' : ''
+      const what = l.onlyCopyBytes > 0 ? `其上有 ${size(l.onlyCopyBytes)} 的数据没有别处的副本，相关的文件现在读不了，名字和属性仍可浏览。` : l.objectCount > 0 ? '它上面的数据别处都有副本，读取不受影响。' : ''
       // 说清会不会自己回来、要用户做什么，按钮直接带到它的“上线”。
       const soon = l.reachable ? autoBackSoon(l) : null
       const reason = l.lastError ? `原因：${l.lastError}。` : ''
@@ -114,19 +114,19 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
         : failed && soon
         ? `原因：${failed}。${soon}再试；修好之后不想等就点“上线”。`
         : failed
-        ? `上次自动恢复没有成功：${failed}。能访问之后，连着约 ${shortSpan(l.autoBack!.waitMs)}都能访问就再试。`
+        ? `上次自动上线失败：${failed}。能访问之后，连着约 ${shortSpan(l.autoBack!.waitMs)}都能访问就再试。`
         : soon
         ? '不用做什么；不想等就点“上线”。'
         : l.reachable
         ? '又能访问了，点“上线”恢复使用。'
         : l.autoBack
-        ? `接回来之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动恢复使用。${reason}`
+        ? `接回来之后，连着约 ${shortSpan(l.autoBack.waitMs)}都能访问就自动上线。${reason}`
         : l.notAttached === 'never-tried'
           ? '现在没有接入它，改期望状态不会接入它，要上线才能使用。'
-          : `不会自动恢复，接回后要上线。${reason}`
+          : `不会自动上线，接回后要上线。${reason}`
       out.push({
-        level: l.uniqueBytes > 0 ? 'bad' : 'warn',
-        title: stuck ? `${l.name} 正在接入，还没有回应` : failed && soon ? `${l.name} 又能访问了，但自动恢复没有成功` : soon ? `${l.name} 又能访问了，${soon}自动恢复` : l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
+        level: l.onlyCopyBytes > 0 ? 'bad' : 'warn',
+        title: stuck ? `${l.name} 正在接入，还没有回应` : failed && soon ? `${l.name} 又能访问了，但自动上线失败` : soon ? `${l.name} 又能访问了，${soon}自动上线` : l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
         detail: how + what,
         action: { label: stuck ? '去查看' : '去上线', page: 'locations', locationId: l.id },
       })

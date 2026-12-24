@@ -272,7 +272,7 @@ impl DataLayer {
             v.dedup();
             v
         };
-        let grace_due = ts(self.clock.now().plus(self.options.gc_grace));
+        let grace_due = ts(self.clock.now().plus(self.options.reclaim_grace));
         // 提交期间结束的后台写要等提交有了结果才知道怎么记。
         let committing = Committing::begin(uploaded.iter().map(|u| &*u.writes));
         let outcome = self.meta.with(|c| {
@@ -394,7 +394,7 @@ impl DataLayer {
     /// 原样重写的（见 [`DataLayer::compact_tile_in`]）。换的只是存下的 object，slice 不变。
     ///
     /// 最近 [`QUIET`] 之内写过的 tile 先不动。试过压不动的记下来，以后不再读。每个只试一次；新的
-    /// 写不下（空间不能低于保留空间）就停下，不为后面的白读。恢复保护期间不做：旧的文件删不掉，
+    /// 写不下（空间不能低于保留空间）就停下，不为后面的白读。恢复后保护期间不做：旧的文件删不掉，
     /// 只会多占空间。
     fn compress_raw(
         &self,
@@ -501,7 +501,7 @@ impl DataLayer {
             Err(e @ (DataError::BlobNotFound | DataError::Meta(_))) => return Err(e),
             Err(e) => return Ok(Recoded::NotWritten(e)),
         };
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         let committing = Committing::begin(std::iter::once(&*u.writes));
         let outcome = self.meta.with(|c| {
             let tx = c.transaction()?;

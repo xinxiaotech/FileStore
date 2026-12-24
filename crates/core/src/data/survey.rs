@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::forecast::RoomViews;
 use super::replica_stream::{ReplicaStream, id_at};
 use super::{BlobId, DataError, DataLayer, MinCopiesStatus, ObjectReplicas};
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 use crate::locations::Occupancy;
 use crate::meta::Meta;
 use crate::placement::{
@@ -39,13 +39,13 @@ pub struct DrainBlockers {
 /// 排空中的存储位置上挡着排空完成的持久副本：份数和字节数。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrainWaits {
-    /// 预期位置放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
+    /// 别处放不下的：条目凑不满（符合条件的存储位置不够、分散不开、离线或写满）。调和不移除
     /// 它们。
     pub unplaced: (usize, u64),
     /// `unplaced` 里因为条目点名了这个存储位置、点名的里面又没有别的可选才放不下的（见
     /// [`drain_stuck_by_naming`]）：不改设置就搬不走。
     pub named: (usize, u64),
-    /// `named` 涉及的预期位置的条目，去重。
+    /// `named` 涉及的持久副本要求的条目，去重。
     pub named_placements: Vec<Vec<ReplicaRequirementClause>>,
     /// 条目凑得满，但分到的副本里有的在读不到的存储位置上，或者剩下的副本要等读不到的存储位置上线才
     /// 确认得了完好：在那之前不移除。这里的缓存副本为同样的原因淘汰不了的也算。
@@ -60,12 +60,14 @@ enum Wait {
     Unreachable(Vec<LocationId>),
 }
 
-/// 策略相同、副本不足的 object：预期位置有条目还缺份数。
+/// 策略相同、副本不足的 object：持久副本要求有条目还缺份数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Short {
     pub policy: Policy,
     pub object_count: usize,
-    /// 按配置（存储位置都在线、可写、有空间）也凑不满：调和补不齐，要改预期位置或者添加、启用存储位置。
+    /// 它们解开之后一共多大。
+    pub bytes: u64,
+    /// 按配置（存储位置都在线、可写、有空间）也凑不满：调和补不齐，要改持久副本要求或者添加、启用存储位置。
     pub unfillable: bool,
 }
 
@@ -103,6 +105,11 @@ impl Survey {
         };
         (of(false), of(true))
     }
+
+    /// 副本不足的 object 解开之后一共多大。
+    pub fn short_bytes(&self) -> u64 {
+        self.short.iter().map(|s| s.bytes).sum()
+    }
 }
 
 /// 只看元数据库就数得出来的。被隔离的副本不算副本，另外计数。
@@ -132,7 +139,8 @@ fn tally(
     meta.read(|c| {
         let mut out = Tally::default();
         let mut numbers: HashMap<ObjectReplicas, u32> = HashMap::new();
-        let mut pending = c.prepare("SELECT location_id, COUNT(*) FROM gc_queue GROUP BY 1")?;
+        let mut pending =
+            c.prepare("SELECT location_id, COUNT(*) FROM reclaim_queue GROUP BY 1")?;
         let mut rows = pending.query([])?;
         while let Some(r) = rows.next()? {
             let n = r.get::<_, i64>(1)? as usize;
@@ -264,7 +272,7 @@ impl DataLayer {
         })?;
         // 各个策略下，这样分布的 object 是不是副本不足；各有几个不足。
         let mut shorts: HashMap<(usize, u32), bool> = HashMap::new();
-        let mut short_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut short_counts: BTreeMap<usize, Amount> = BTreeMap::new();
         let mut leans: HashMap<(usize, u32), bool> = HashMap::new();
         let mut protects: HashMap<(usize, u32, LocationId), bool> = HashMap::new();
         let mut rooms = RoomViews::new(&view);
@@ -278,7 +286,7 @@ impl DataLayer {
                 .entry((k, shape))
                 .or_insert_with(|| short(policy, &view, replicas))
             {
-                *short_counts.entry(k).or_default() += 1;
+                add(short_counts.entry(k).or_default(), size);
             }
             let min = &policy.min_copies;
             if *leans
@@ -313,11 +321,14 @@ impl DataLayer {
             }
         }
         let ideal = by_configuration(&view);
-        let short = short_counts.into_iter().map(|(k, object_count)| Short {
-            unfillable: !plan(&policies[k], &ideal, &[]).full(),
-            policy: policies[k].clone(),
-            object_count,
-        });
+        let short = short_counts
+            .into_iter()
+            .map(|(k, (object_count, bytes))| Short {
+                unfillable: !plan(&policies[k], &ideal, &[]).full(),
+                policy: policies[k].clone(),
+                object_count,
+                bytes,
+            });
         Ok(Survey {
             objects: t.objects,
             stored_bytes: t.stored_bytes,
@@ -332,7 +343,7 @@ impl DataLayer {
     }
 }
 
-/// 预期位置有没有条目还缺份数：现有的持久副本分给各条目，凑不满。
+/// 持久副本要求有没有条目还缺份数：现有的持久副本分给各条目，凑不满。
 fn short(policy: &Policy, view: &[LocationInfo], replicas: &ObjectReplicas) -> bool {
     let plan = plan_avoiding(policy, view, &replicas.durable(), &replicas.quarantined);
     plan.clauses.iter().any(|c| c.have < c.needed)
@@ -394,7 +405,7 @@ impl DrainWaits {
                 add(&mut self.unplaced, size);
                 if by_name() {
                     add(&mut self.named, size);
-                    let placement = &policy.expected_placement;
+                    let placement = &policy.durable_requirement;
                     if !self.named_placements.contains(placement) {
                         self.named_placements.push(placement.clone());
                     }

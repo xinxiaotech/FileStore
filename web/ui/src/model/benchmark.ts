@@ -5,7 +5,7 @@ export interface SpeedRange {
 }
 
 /** 一次存储位置测速的结果：大约的数字。 */
-export interface SpeedResult {
+export interface BenchmarkResult {
   /** 测完的时间（毫秒）。 */
   at: number
   roundCount: number
@@ -23,7 +23,7 @@ export interface SpeedResult {
 }
 
 /** 正在测，或者排在别的测速后面。 */
-export interface SpeedRunning {
+export interface BenchmarkRunning {
   id: number
   queued: boolean
   done: number
@@ -32,10 +32,10 @@ export interface SpeedRunning {
   cancelling: boolean
 }
 
-export interface SpeedTestInfo {
+export interface BenchmarkInfo {
   /** 上次测速；没有测过时为 null。 */
-  last: SpeedResult | null
-  running: SpeedRunning | null
+  last: BenchmarkResult | null
+  running: BenchmarkRunning | null
   /** 现在不能测的原因；能测时为 null。 */
   blocked: string | null
   /** 最多写入多少字节；读出的也这么多。 */

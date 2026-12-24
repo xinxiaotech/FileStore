@@ -53,7 +53,7 @@ fn a_write_goes_elsewhere_when_its_location_was_just_removed() {
     m.layer.detach(lid(0));
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     assert_eq!((rows(&m, "replica", 0), rows(&m, "replica", 1)), (0, 1));
-    assert_eq!(rows(&m, "gc_queue", 0), 0);
+    assert_eq!(rows(&m, "reclaim_queue", 0), 0);
 
     let m = Multi::new(2, copies(1));
     m.controls[1].set_read_only(true);
@@ -64,7 +64,7 @@ fn a_write_goes_elsewhere_when_its_location_was_just_removed() {
     m.controls[1].set_read_only(false);
     m.flush(id).unwrap();
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
-    assert_eq!(rows(&m, "gc_queue", 0), 0);
+    assert_eq!(rows(&m, "reclaim_queue", 0), 0);
 }
 
 /// 写的期间移除，没有别处能写：刷出失败，数据还在缓冲里；待删除表里不留它的登记。
@@ -85,7 +85,7 @@ fn a_flush_does_not_commit_onto_a_location_removed_while_it_wrote() {
         assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
         assert_eq!(rows(&m, "replica", 0), 0);
         // 待启用的还接着，登记留着，到期后回收删掉写下的文件；移除了的没有人会去删，不留。
-        assert_eq!(rows(&m, "gc_queue", 0), i64::from(pending));
+        assert_eq!(rows(&m, "reclaim_queue", 0), i64::from(pending));
     }
 }
 
@@ -119,7 +119,10 @@ fn a_flush_rewrites_elsewhere_what_it_wrote_to_a_location_removed_meanwhile() {
     m.layer.detach(lid(0));
     assert_eq!(m.layer.read_at(id, 0, 16).unwrap(), b"abcdefghijklmnop");
     assert_eq!((rows(&m, "replica", 0), rows(&m, "replica", 1)), (0, 3));
-    assert_eq!((rows(&m, "gc_queue", 0), rows(&m, "gc_queue", 1)), (0, 0));
+    assert_eq!(
+        (rows(&m, "reclaim_queue", 0), rows(&m, "reclaim_queue", 1)),
+        (0, 0)
+    );
     // 后两个没有重写。
     assert_eq!(m.controls[1].object_count(), 3);
 }
@@ -196,7 +199,7 @@ fn a_late_copy_is_not_recorded_on_a_removed_location() {
         m.controls[0].release(Op::Put);
         m.layer.wait_background_writes();
         assert_eq!((rows(&m, "replica", 0), rows(&m, "replica", 1)), (0, 1));
-        assert_eq!(rows(&m, "gc_queue", 0), i64::from(pending));
+        assert_eq!(rows(&m, "reclaim_queue", 0), i64::from(pending));
     }
 }
 
@@ -224,7 +227,10 @@ fn a_copy_is_not_recorded_on_a_removed_location() {
             assert_eq!(m.layer.reconcile().unwrap().copied, 0);
             assert_eq!(m.controls[0].object_count(), 0, "没有往那里写");
         }
-        assert_eq!((rows(&m, "replica", 0), rows(&m, "gc_queue", 0)), (0, 0));
+        assert_eq!(
+            (rows(&m, "replica", 0), rows(&m, "reclaim_queue", 0)),
+            (0, 0)
+        );
         assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     }
 }

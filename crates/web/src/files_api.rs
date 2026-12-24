@@ -74,7 +74,7 @@ fn readable_name(r: Readable) -> &'static str {
 /// 一个文件的副本状况，按它最差的 object 算。状态从重到轻：
 /// `undecodable` 有 object 副本完好、却解不开，读不出来（等存储位置上线也没有用）；
 /// `unreadable` 全都读不到；`partly-unreadable` 一部分读不到；`cache-only` 有数据还没有持久副本；
-/// `partial` 预期位置没有达成（持久副本不够）；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
+/// `partial` 持久副本要求没有达成（持久副本不够）；`ok` 已达成（`unavailable` 是其中暂时读不到的份数）。
 /// `names_removed` 是有条目点名的存储位置已经移除，和达没达成分开说，要用户改掉。
 /// `min_copies` 是保底份数：要求几份、按计数键算现在有几份、其中几份是缓存副本。
 fn health_json(p: &PlacementStatus, names: &Names) -> String {
@@ -203,7 +203,7 @@ fn count_json(c: Count) -> String {
     }
 }
 
-/// 副本为什么在备用存储位置上：`kind` 是 `by_configuration`（按配置预期位置和写缓存就凑不够）、
+/// 副本为什么在备用存储位置上：`kind` 是 `by_configuration`（按配置持久副本要求和写缓存就凑不够）、
 /// `unavailable`（`locations` 里的存储位置现在放不下新副本）或 `settled`（已经补上，等淘汰）。
 fn fallback_reason_json(names: &Names, r: &FallbackReason) -> String {
     let (kind, locations): (&str, &[LocationId]) = match r {
@@ -382,7 +382,7 @@ fn tags_json(svc: &Services, ino: Ino) -> Result<String, (u16, String)> {
     ))
 }
 
-/// 这个文件的策略：各部分的值写成一句话，以及来自哪里（第几条绑定、文件系统级设置、内置默认）。
+/// 这个文件的策略：各部分的值写成一句话，以及来自哪里（第几条绑定、默认策略、内置默认）。
 fn policy_json(svc: &Services, names: &Names, ino: Ino) -> Result<String, (u16, String)> {
     use filestore_core::policy_store::{self, Part, PartOrigin};
     let tags: filestore_core::placement::Tags = svc
@@ -408,11 +408,11 @@ fn policy_json(svc: &Services, names: &Names, ino: Ino) -> Result<String, (u16, 
                         policy_store::part_text(&config, &b.parts, *part, &names.0),
                     )
                 }
-                PartOrigin::FsLevel => (
-                    "fs_level",
+                PartOrigin::DefaultPolicy => (
+                    "default_policy",
                     "null".into(),
                     "null".into(),
-                    policy_store::part_text(&config, &config.fs_level, *part, &names.0),
+                    policy_store::part_text(&config, &config.default_policy, *part, &names.0),
                 ),
                 PartOrigin::Builtin => ("builtin", "null".into(), "null".into(), None),
             };

@@ -10,6 +10,7 @@ use filestore_core::data::{DataLayer, Options};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::naming::TagPolicy;
+use filestore_core::placement::Locations as _;
 use filestore_core::policy_store::StoredFallback;
 use filestore_core::storage::DriverSource;
 
@@ -161,30 +162,137 @@ pub(crate) fn write_locations(
     live: &locations::LiveLocations,
     daemon: bool,
 ) -> Result<(), Failure> {
-    use filestore_core::placement::{Locations, ObservedState};
-    use filestore_core::reserve::{resolve, size_text};
     let w = |out: &mut dyn std::io::Write, line: String| {
         writeln!(out, "{line}").map_err(|e| e.to_string())
     };
-    let waiting = live.waiting();
-    let records = locations::list(meta).unwrap_or_default();
-    let global = filestore_core::reserve::global(meta).ok().flatten();
-    let check_global = filestore_core::periodic::global(meta).ok().flatten();
     for note in filestore_core::reserve::unreadable(meta).unwrap_or_default() {
         w(out, format!("注意：{note}"))?;
     }
+    let facts = Facts::read(meta, live, daemon)?;
     for l in live.locations() {
-        let own = records
-            .iter()
-            .find(|r| r.id == l.id)
-            .and_then(|r| r.reserve);
-        let (setting, layer) = resolve(own, global);
+        let f = facts.of(&l);
+        w(
+            out,
+            format!(
+                "{}  {}  {}  {}  {}  {}  {}{}",
+                l.name,
+                f.observed,
+                f.desired,
+                f.space,
+                f.reserve,
+                f.check_every,
+                f.auto_online,
+                f.error
+                    .map_or(String::new(), |e| format!("  最近错误：{e}")),
+            ),
+        )?;
+        if let Some(d) = f.waiting {
+            w(out, format!("  {d}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 一个存储位置现在的状态和设置，一项一行；另外说出定期检查到期了多少。`daemon` 见 [`write_locations`]。
+pub(crate) fn location_facts(
+    meta: &Meta,
+    live: &locations::LiveLocations,
+    id: filestore_core::storage::LocationId,
+    daemon: bool,
+) -> Result<Vec<String>, Failure> {
+    use filestore_core::periodic::{self, CheckEvery};
+    let err = |e: filestore_core::data::DataError| e.to_string();
+    let facts = Facts::read(meta, live, daemon)?;
+    let l = live.locations().into_iter().find(|l| l.id == id);
+    let l = l.ok_or("它刚被移除了")?;
+    let f = facts.of(&l);
+    let record = facts.records.iter().find(|r| r.id == id);
+    let (every, _) = periodic::resolve(record.and_then(|r| r.check_every), facts.check_global);
+    let due = match every {
+        CheckEvery::Off => "：长期不读的数据坏了不会被发现".to_string(),
+        CheckEvery::Every(ms) => {
+            let now = SystemClock.now().0;
+            let (count, bytes, _) = periodic::due_at(meta, id, now, ms).map_err(err)?;
+            format!(
+                "，现在到期 {count} 份副本，要读 {}",
+                filestore_core::reserve::size_text(bytes)
+            )
+        }
+    };
+    let encryption = if record.is_some_and(|r| r.encrypted()) {
+        "加密：开"
+    } else {
+        "加密：关"
+    };
+    let mut out = vec![
+        format!("期望状态：{}", f.desired),
+        format!("观察状态：{}", f.observed),
+    ];
+    out.extend(f.error.map(|e| format!("最近错误：{e}")));
+    out.extend(f.waiting);
+    out.extend([
+        format!("空间：{}", f.space),
+        f.reserve,
+        format!("{}{due}", f.check_every),
+        f.auto_online,
+        encryption.to_string(),
+    ]);
+    Ok(out)
+}
+
+/// 说明存储位置的状态要用的，读一次。
+struct Facts<'a> {
+    meta: &'a Meta,
+    live: &'a locations::LiveLocations,
+    daemon: bool,
+    records: Vec<locations::LocationRecord>,
+    waiting: Vec<locations::Waiting>,
+    reserve_global: Option<filestore_core::reserve::Reserve>,
+    check_global: Option<filestore_core::periodic::CheckEvery>,
+}
+
+/// 一个存储位置的状态和设置，每样写成一句。
+struct LocationFacts {
+    observed: &'static str,
+    desired: &'static str,
+    space: String,
+    reserve: String,
+    check_every: String,
+    auto_online: String,
+    error: Option<String>,
+    /// 在常驻进程里：离线着的在等什么。
+    waiting: Option<String>,
+}
+
+impl<'a> Facts<'a> {
+    fn read(
+        meta: &'a Meta,
+        live: &'a locations::LiveLocations,
+        daemon: bool,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            meta,
+            live,
+            daemon,
+            records: locations::list(meta).map_err(|e| e.to_string())?,
+            waiting: live.waiting(),
+            reserve_global: filestore_core::reserve::global(meta).ok().flatten(),
+            check_global: filestore_core::periodic::global(meta).ok().flatten(),
+        })
+    }
+
+    fn of(&self, l: &filestore_core::placement::LocationInfo) -> LocationFacts {
+        use filestore_core::placement::ObservedState;
+        use filestore_core::reserve::{resolve, size_text};
+        let (live, daemon) = (self.live, self.daemon);
+        let record = self.records.iter().find(|r| r.id == l.id);
+        let (setting, layer) = resolve(record.and_then(|r| r.reserve), self.reserve_global);
         let h = live.health_of(l.id);
-        let space = h.as_ref().map(|h| h.space()).unwrap_or((None, None));
+        let (total, free) = h.as_ref().map_or((None, None), |h| h.space());
         // 设置里有比例而总空间不知道：比例这部分暂按 0 算，要说出来，不能写成“不保留”。
-        let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && space.0.is_none();
+        let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         let reserve = format!(
-            "  保留 {}（{}{}）{}",
+            "保留空间：{}（{}{}）{}",
             match (l.reserve, share_unknown) {
                 (0, true) => "总空间不知道，暂按 0 算".to_string(),
                 (0, false) => "不保留".to_string(),
@@ -198,23 +306,20 @@ pub(crate) fn write_locations(
                 String::new()
             },
             if l.reserve_hit() {
-                "，触到保留空间：暂不接收新数据；有可淘汰的缓存副本时会淘汰它们，没有的话要腾出空间，或者用 location set 名字 --reserve 调低保留空间"
+                format!(
+                    "，触到保留空间：暂不接收新数据；有可淘汰的缓存副本时会淘汰它们，没有的话要腾出空间，或者用 location set {} --reserve 调低保留空间",
+                    l.name
+                )
             } else {
-                ""
+                String::new()
             }
         );
-        let record = records.iter().find(|r| r.id == l.id);
-        let own_check = record.and_then(|r| r.check_every);
-        let auto_online = record.is_none_or(|r| r.auto_online);
-        let (every, every_layer) = filestore_core::periodic::resolve(own_check, check_global);
-        let reserve = format!(
-            "{reserve}  定期检查 {}（{}）  意外离线后自动恢复 {}",
-            every.describe(),
-            every_layer.label(),
-            if auto_online { "开" } else { "关" }
+        let (every, every_layer) = filestore_core::periodic::resolve(
+            record.and_then(|r| r.check_every),
+            self.check_global,
         );
-        let waiting = waiting.iter().find(|w| w.id == l.id);
-        let state = if h.as_ref().is_some_and(|h| h.confirming()) {
+        let waiting = self.waiting.iter().find(|w| w.id == l.id);
+        let observed = if h.as_ref().is_some_and(|h| h.confirming()) {
             "正在确认是不是离线了"
         } else if l.observed == ObservedState::Online {
             "在线"
@@ -225,27 +330,29 @@ pub(crate) fn write_locations(
         } else {
             "离线"
         };
-        let error = h
-            .and_then(|h| h.last_error())
-            .map(|e| e.message)
-            .or_else(|| live.problem_of(l.id).map(|p| p.text))
-            .map(|e| format!("  最近错误：{e}"))
-            .unwrap_or_default();
-        w(
-            out,
-            format!(
-                "{}  {state}  {}  总 {}  可用 {}{reserve}{error}",
-                l.name,
-                locations::desired_name(l.desired),
-                space.0.map_or("未知".into(), |v| v.to_string()),
-                space.1.map_or("未知".into(), |v| v.to_string()),
+        let known = |v: Option<u64>| v.map_or("未知".to_string(), size_text);
+        let desired = record.map(|r| locations::desired_text(self.meta, r));
+        LocationFacts {
+            observed,
+            desired: desired.and_then(Result::ok).unwrap_or(l.desired.label()),
+            space: format!("可用 {} / 总共 {}", known(free), known(total)),
+            reserve,
+            check_every: format!("定期检查：{}（{}）", every.describe(), every_layer.label()),
+            auto_online: format!(
+                "离线后自动上线：{}",
+                if record.is_none_or(|r| r.auto_online) {
+                    "开"
+                } else {
+                    "关"
+                }
             ),
-        )?;
-        if let Some(d) = waiting.filter(|_| daemon) {
-            w(out, format!("  {}", d.describe()))?;
+            error: h
+                .and_then(|h| h.last_error())
+                .map(|e| e.message)
+                .or_else(|| live.problem_of(l.id).map(|p| p.text)),
+            waiting: waiting.filter(|_| daemon).map(|w| w.describe()),
         }
     }
-    Ok(())
 }
 
 /// 没有用 `--db` 或环境变量指定时的元数据库位置：各平台放应用数据的目录。

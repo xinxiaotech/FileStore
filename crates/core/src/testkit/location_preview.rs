@@ -126,10 +126,10 @@ fn two_copies(meta: &Meta) {
     };
     let id = policy_store::change(meta, &create).unwrap().1;
     let parts = PolicyParts {
-        expected_placement: id,
+        durable_requirement: id,
         ..PolicyParts::default()
     };
-    policy_store::change(meta, &ConfigChange::SetFsLevel(parts)).unwrap();
+    policy_store::change(meta, &ConfigChange::SetDefaultPolicy(parts)).unwrap();
 }
 
 /// 起一个只点名 `at` 的副本要求，命中 `类型=<value>` 的文件用它。
@@ -143,7 +143,7 @@ fn bind(meta: &Meta, value: &str, at: LocationId) {
     let add = ConfigChange::AddBinding {
         condition: vec![("类型".into(), value.into())],
         parts: PolicyParts {
-            expected_placement: Some(id),
+            durable_requirement: Some(id),
             ..PolicyParts::default()
         },
     };

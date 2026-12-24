@@ -120,7 +120,7 @@ function Moves({ p, kind, noFallback }: { p: LocationPreview; kind: PreviewKind;
         <div className="preview">
           <b>{`${kind === 'remove' ? '移除后在别处补' : '要复制'} ${copies(p.copy)}`}</b>
           <Lines rows={p.routes.map((r) => ({ key: `${r.from}\n${r.to}`, what: `${r.from} → ${r.to}`, a: r }))} />
-          {p.toFallback.count > 0 && <span className="muted">{`其中 ${copies(p.toFallback)}放到备用存储位置，预期位置能放之后再搬走。`}</span>}
+          {p.toFallback.count > 0 && <span className="muted">{`其中 ${copies(p.toFallback)}放到备用存储位置，持久副本放得下之后再搬走。`}</span>}
           {tight.length > 0 && <span className="muted">{`现在还能放：${tight.map((t) => `${t.location} ${size(t.room)}`).join('，')}。`}</span>}
         </div>
       )}

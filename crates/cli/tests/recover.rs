@@ -38,7 +38,7 @@ fn fails(db: &Path, args: &[&str]) -> String {
 
 fn put(db: &Path, path: &str, data: &[u8]) {
     let mut c = filestore(db)
-        .args(["file", "put", path])
+        .args(["file", "put", "-", path])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -94,7 +94,7 @@ impl Serve {
         (code, body)
     }
 
-    /// 等到整体状态里的恢复保护让 `done` 满意，返回它（JSON 原文）。
+    /// 等到整体状态里的恢复后保护让 `done` 满意，返回它（JSON 原文）。
     fn wait_hold(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
         let start = std::time::Instant::now();
         loop {
@@ -145,7 +145,7 @@ impl Rig {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("fs.db");
         ok(&db, &["fs", "create", "--tile-size", "1024"]);
-        ok(&db, &["fs", "reserve", "0"]);
+        ok(&db, &["fs", "set", "--reserve", "0"]);
         let r = Rig { dir, db };
         for i in 1..=disks {
             std::fs::create_dir(r.disk(i)).unwrap();
@@ -180,15 +180,25 @@ impl Rig {
         beside(&self.db, suffix)
     }
 
-    /// `metadata recover` 加上从这几个存储位置恢复的参数。
+    /// `metadata snapshot restore` 加上从这几个存储位置恢复的参数。
     fn recover_args(&self, disks: &[usize], more: &[&str]) -> Vec<String> {
-        let mut v = vec!["metadata".to_string(), "recover".into()];
+        let mut v = ["metadata", "snapshot", "restore"]
+            .map(String::from)
+            .to_vec();
         for i in disks {
             v.push("--from".into());
             v.push(self.disk(*i).display().to_string());
         }
         v.extend(more.iter().map(|s| s.to_string()));
         v
+    }
+
+    /// 这几个存储位置的目录里有哪些快照。
+    fn list(&self, disks: &[usize]) -> Output {
+        let mut args = self.recover_args(disks, &[]);
+        args[2] = "list".into();
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        run(&self.db, &args)
     }
 
     fn recover(&self, disks: &[usize], more: &[&str]) -> Output {
@@ -217,7 +227,7 @@ fn beside(db: &Path, suffix: &str) -> PathBuf {
 fn a_leftover_wal_of_the_old_database_is_refused_and_kept() {
     let r = Rig::new(1);
     put(&r.db, "/a.txt", b"hello");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     let bak = r.dir.path().join("fs.bak");
     ok(&r.db, &["metadata", "backup", bak.to_str().unwrap()]);
     // 常驻进程被强杀：WAL 里还有没写回的改动。
@@ -247,12 +257,12 @@ fn a_leftover_wal_of_the_old_database_is_refused_and_kept() {
     let out = r.recover(&[1], &[]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(r.cat("/a.txt"), b"hello");
-    ok(&r.db, &["metadata", "verify"]);
+    ok(&r.db, &["metadata", "check"]);
     // 从备份恢复同样能用，备份文件本身一个字节也没变。
     let other = r.dir.path().join("other.db");
     let before = std::fs::read(&bak).unwrap();
     ok(&other, &["metadata", "restore", bak_arg]);
-    ok(&other, &["metadata", "verify"]);
+    ok(&other, &["metadata", "check"]);
     assert_eq!(std::fs::read(&bak).unwrap(), before);
     assert!(!beside(&bak, "-wal").exists() && !beside(&bak, "-shm").exists());
 }
@@ -271,7 +281,7 @@ fn a_clean_stop_leaves_the_database_complete_in_one_file() {
     for (name, stop) in stops {
         let s = Serve::start(&r.db);
         put(&r.db, &format!("/{name}"), b"hello");
-        ok(&r.db, &["metadata", "snapshot"]);
+        ok(&r.db, &["metadata", "snapshot", "create"]);
         ok(&r.db, &["file", "mkdir", &format!("/{name}-last")]);
         stop(s);
         for f in ["-wal", "-shm", ".daemon.addr"] {
@@ -312,7 +322,7 @@ fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 fn recovery_only_reads_the_directories_it_is_given() {
     let r = Rig::new(1);
     put(&r.db, "/a.txt", b"hello");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     let plain = r.disk(9);
     std::fs::create_dir_all(plain.join("incoming")).unwrap();
     std::fs::write(plain.join("incoming").join("photo.jpg"), b"mine").unwrap();
@@ -324,10 +334,10 @@ fn recovery_only_reads_the_directories_it_is_given() {
         assert!(contents(&plain) == before.0, "{what}");
         assert!(contents(&r.disk(1)) == before.1, "{what}");
     };
-    let out = text(&r.recover(&[9, 1], &["--list"]));
+    let out = text(&r.list(&[9, 1]));
     assert!(out.contains("1 份快照"), "{out}");
     same("只列出");
-    let out = text(&r.recover(&[9], &["--list"]));
+    let out = text(&r.list(&[9]));
     assert!(out.contains("没有找到"), "{out}");
     // 把盘变成只读的样子；同一个目录换个写法再给一次。
     #[cfg(unix)]
@@ -354,7 +364,7 @@ fn recovery_only_reads_the_directories_it_is_given() {
     assert_eq!(r.cat("/a.txt"), b"hello");
     // 正被另一个常驻进程使用：照样读得出来。
     let _s = Serve::start(&r.db);
-    let out = text(&r.recover(&[1], &["--list"]));
+    let out = text(&r.list(&[1]));
     assert!(out.contains("份快照"), "{out}");
     assert!(out.contains("正被运行中的 filestore 使用"), "{out}");
 }
@@ -371,20 +381,20 @@ fn object_count(disk: &Path) -> usize {
 #[test]
 fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
     let r = Rig::new(2);
-    ok(&r.db, &["fs", "policy", "--copies", "1"]);
-    ok(&r.db, &["location", "set", "d2", "--desired", "read-only"]);
+    ok(&r.db, &["policy", "set", "--copies", "1"]);
+    ok(&r.db, &["location", "read-only", "d2"]);
     put(&r.db, "/a.txt", b"hello");
     assert_eq!(object_count(&r.disk(1)), 1);
     let drain = |from: &str, to: &str| {
-        ok(&r.db, &["location", "set", to, "--desired", "enabled"]);
-        ok(&r.db, &["location", "set", from, "--desired", "drained"]);
+        ok(&r.db, &["location", "enable", to]);
+        ok(&r.db, &["location", "drain", from]);
         ok(&r.db, &["maintain", "reconcile"]);
     };
     // 搬到 d2，d1 上的文件待删除；这时取快照和备份。
     drain("d1", "d2");
     let bak = r.dir.path().join("fs.bak");
     ok(&r.db, &["metadata", "backup", bak.to_str().unwrap()]);
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     // 后来又搬回 d1，d2 上的删掉了。
     let file = |i: usize| {
         contents(&r.disk(i).join("object"))
@@ -402,27 +412,27 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
         } else {
             let o = r.recover(&[1, 2], &[]);
             assert!(o.status.success(), "{}", text(&o));
-            assert!(text(&o).contains("恢复保护"), "{}", text(&o));
+            assert!(text(&o).contains("恢复后保护"), "{}", text(&o));
         }
-        assert!(ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+        assert!(ok(&r.db, &["status"]).contains("恢复后保护"));
         // 不列出来问要不要现在就删：反正删不了。
         let now = fails(&r.db, &["maintain", "reclaim", "--now"]);
-        assert!(now.contains("恢复保护期间不删除任何文件"), "{now}");
+        assert!(now.contains("恢复后保护期间不删除任何文件"), "{now}");
         assert!(!now.contains("--yes"), "{now}");
         assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
         // 强制移除也一样，不列出来问。
         for args in [&["--force"][..], &["--force", "--yes"]] {
             let args = [&["location", "remove", "d1"], args].concat();
             let why = fails(&r.db, &args);
-            assert!(why.contains("恢复保护") && !why.contains("预览"), "{why}");
+            assert!(why.contains("恢复后保护") && !why.contains("预览"), "{why}");
         }
-        fails(&r.db, &["maintain", "lift-recovery-hold", "--yes"]);
+        fails(&r.db, &["maintain", "release-recovery-hold", "--yes"]);
         assert!(file(1).is_some());
-        let out = ok(&r.db, &["maintain", "check"]);
+        let out = ok(&r.db, &["check"]);
         assert!(out.contains("找回了 1 份"), "{out}");
-        assert!(out.contains("恢复保护解除"), "{out}");
+        assert!(out.contains("恢复后保护解除"), "{out}");
         assert_eq!(r.cat("/a.txt"), b"hello");
-        assert!(!ok(&r.db, &["maintain", "status"]).contains("恢复保护"));
+        assert!(!ok(&r.db, &["status"]).contains("恢复后保护"));
     }
 }
 
@@ -431,7 +441,7 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
 fn recovery_names_what_was_not_given_and_what_it_does_not_know() {
     let r = Rig::new(2);
     put(&r.db, "/a.txt", b"hello");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     std::fs::create_dir(r.disk(3)).unwrap();
     r.add(3);
     std::fs::create_dir(r.disk(4)).unwrap();
@@ -473,7 +483,7 @@ fn a_database_deleted_under_a_running_serve_is_saved_through_it() {
     // 转给它的照常能用。
     put(&r.db, "/b.txt", b"later");
     assert_eq!(r.cat("/b.txt"), b"later");
-    let out = ok(&r.db, &["metadata", "snapshot"]);
+    let out = ok(&r.db, &["metadata", "snapshot", "create"]);
     assert!(out.contains("放到了 1 个存储位置"), "{out}");
     // 相对路径按命令行这一侧的目录算。
     let o = filestore(&r.db)
@@ -489,7 +499,7 @@ fn a_database_deleted_under_a_running_serve_is_saved_through_it() {
     }
     ok(&r.db, &["metadata", "restore", bak.to_str().unwrap()]);
     assert_eq!(r.cat("/b.txt"), b"later");
-    ok(&r.db, &["maintain", "check"]);
+    ok(&r.db, &["check"]);
 }
 
 /// 从最难的情形恢复，一步步照 README 做：旧的 WAL 还在、副本在快照之后搬过家、快照里记着的待删除
@@ -498,15 +508,11 @@ fn a_database_deleted_under_a_running_serve_is_saved_through_it() {
 #[test]
 fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     let r = Rig::new(4);
-    let set = |i: usize, desired: &str| {
-        ok(
-            &r.db,
-            &["location", "set", &format!("d{i}"), "--desired", desired],
-        );
+    let set = |i: usize, to: &str| {
+        ok(&r.db, &["location", to, &format!("d{i}")]);
     };
     // 只让第 i 个接收新数据；`from` 给了时先排空它、搬过去。
-    let only =
-        |i: usize| (1..=4).for_each(|n| set(n, if n == i { "enabled" } else { "read-only" }));
+    let only = |i: usize| (1..=4).for_each(|n| set(n, if n == i { "enable" } else { "read-only" }));
     let object_in = |i: usize, data: &[u8]| {
         contents(&r.disk(i).join("object"))
             .into_iter()
@@ -515,7 +521,7 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     };
     let move_to = |from: usize, to: usize| {
         only(to);
-        set(from, "drained");
+        set(from, "drain");
         ok(&r.db, &["maintain", "reconcile"]);
         set(from, "read-only");
     };
@@ -527,7 +533,7 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     put(&r.db, "/moved.txt", b"moved");
     only(1);
     put(&r.db, "/stay.txt", b"stay");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     // 快照之后：back.txt 搬回 d1，moved.txt 搬到 d3，原来的文件都回收了；又写了一个新文件。
     move_to(2, 1);
     std::fs::remove_file(object_in(2, b"back").unwrap()).unwrap();
@@ -578,10 +584,10 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     assert_eq!(r.cat("/back.txt"), b"back");
     fails(&r.db, &["file", "cat", "/moved.txt"]);
     fails(&r.db, &["file", "cat", "/after.txt"]);
-    let tasks = ok(&r.db, &["maintain", "tasks"]);
+    let tasks = ok(&r.db, &["task", "list"]);
     assert!(tasks.contains("可能在没查到的存储位置上"), "{tasks}");
     assert!(
-        !tasks.contains("没有好副本，数据已丢失") && tasks.contains("恢复保护："),
+        !tasks.contains("没有好副本，数据已丢失") && tasks.contains("恢复后保护："),
         "{tasks}"
     );
     assert!(ok(&r.db, &["maintain", "reclaim"]).contains("没有回收"));
@@ -596,7 +602,7 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
     assert_eq!(r.cat("/moved.txt"), b"moved");
     assert_eq!(r.cat("/back.txt"), b"back");
     assert_eq!(r.cat("/stay.txt"), b"stay");
-    let out = ok(&r.db, &["maintain", "check"]);
+    let out = ok(&r.db, &["check"]);
     assert!(out.contains("数据已丢失的 object 0"), "{out}");
     s.interrupt();
 }
@@ -606,7 +612,7 @@ fn recovering_the_hard_way_keeps_everything_the_disks_still_have() {
 fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
     let r = Rig::new(2);
     put(&r.db, "/a.txt", b"hello");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     std::fs::rename(&r.db, r.dir.path().join("old.db")).unwrap();
     let away = r.dir.path().join("d2-away");
     std::fs::rename(r.disk(2), &away).unwrap();
@@ -615,9 +621,9 @@ fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
     s.wait_hold("第一次检查做完", |h| {
         h.contains("\"missing\":[\"d2\"]")
     });
-    let status = ok(&r.db, &["maintain", "status"]);
+    let status = ok(&r.db, &["status"]);
     assert!(
-        status.contains("恢复保护") && status.contains("上线之后会自己再检查一次"),
+        status.contains("恢复后保护") && status.contains("上线之后会自己再检查一次"),
         "{status}"
     );
     std::fs::rename(&away, r.disk(2)).unwrap();
@@ -626,30 +632,30 @@ fn a_location_brought_online_after_a_recovery_is_checked_without_a_restart() {
     s.stop();
 }
 
-/// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复保护。
+/// 有的存储位置再也接不上了：做完过一次检查之后，可以从网页明确解除恢复后保护。
 #[test]
 fn the_hold_is_lifted_from_the_web_only_after_a_check() {
     let r = Rig::new(2);
     put(&r.db, "/a.txt", b"hello");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     std::fs::rename(&r.db, r.dir.path().join("old.db")).unwrap();
     std::fs::rename(r.disk(2), r.dir.path().join("dead")).unwrap();
     assert!(r.recover(&[1], &[]).status.success());
     let s = Serve::start(&r.db);
     // 刚启动，检查还没做完：不能解除。
-    let (code, body) = s.http("POST", "/api/recovery-hold/lift");
+    let (code, body) = s.http("POST", "/api/recovery-hold/release");
     assert_eq!(code, 409, "{body}");
     s.wait_hold("检查做完", |h| h.contains("\"missing\":[\"d2\"]"));
-    assert_eq!(s.http("GET", "/api/recovery-hold/lift").0, 405);
-    assert!(fails(&r.db, &["maintain", "lift-recovery-hold"]).contains("--yes"));
-    let (code, body) = s.http("POST", "/api/recovery-hold/lift");
+    assert_eq!(s.http("GET", "/api/recovery-hold/release").0, 405);
+    assert!(fails(&r.db, &["maintain", "release-recovery-hold"]).contains("--yes"));
+    let (code, body) = s.http("POST", "/api/recovery-hold/release");
     assert_eq!(code, 200, "{body}");
     assert!(
         s.http("GET", "/api/status")
             .1
             .contains("\"recovery_hold\":null")
     );
-    assert_eq!(s.http("POST", "/api/recovery-hold/lift").0, 409);
+    assert_eq!(s.http("POST", "/api/recovery-hold/release").0, 409);
 }
 
 /// 用户自己起的名字（日期最常见）和程序的临时文件再像也不删：取快照、启动、从快照恢复、从备份恢复
@@ -669,12 +675,12 @@ fn files_the_user_named_are_never_cleaned_up() {
     };
     let left = |kind: &str| r.beside(&format!(".filestore-tmp-{kind}-{}", "0a".repeat(16)));
     std::fs::write(left("snapshot"), b"half").unwrap();
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     kept("metadata snapshot");
     assert!(!left("snapshot").exists(), "自己留下的要清掉");
     drop(Serve::start(&r.db));
     kept("serve");
-    ok(&r.db, &["maintain", "status"]);
+    ok(&r.db, &["status"]);
     let away = |n: usize| {
         for f in ["", "-wal", "-shm"] {
             let _ = std::fs::rename(r.beside(f), r.dir.path().join(format!("old{n}.db{f}")));
@@ -683,7 +689,7 @@ fn files_the_user_named_are_never_cleaned_up() {
     away(0);
     let o = r.recover(&[1], &[]);
     assert!(o.status.success(), "{}", text(&o));
-    kept("metadata recover");
+    kept("metadata snapshot restore");
     for (n, source) in [&mine[0], &mine[1], &left("recover")]
         .into_iter()
         .enumerate()
@@ -708,7 +714,7 @@ fn files_the_user_named_are_never_cleaned_up() {
 fn a_restored_or_verified_database_is_a_single_file() {
     let r = Rig::new(1);
     put(&r.db, "/a.txt", b"hello");
-    ok(&r.db, &["metadata", "snapshot"]);
+    ok(&r.db, &["metadata", "snapshot", "create"]);
     let bak = r.dir.path().join("fs.bak");
     let bak = bak.to_str().unwrap();
     ok(&r.db, &["metadata", "backup", bak]);
@@ -719,16 +725,16 @@ fn a_restored_or_verified_database_is_a_single_file() {
             }
         }
     };
-    ok(&r.db, &["metadata", "verify"]);
-    ok(&r.db, &["metadata", "verify", bak]);
-    alone("metadata verify");
+    ok(&r.db, &["metadata", "check"]);
+    ok(&r.db, &["metadata", "check", bak]);
+    alone("metadata check");
     std::fs::remove_file(&r.db).unwrap();
     ok(&r.db, &["metadata", "restore", bak]);
     alone("metadata restore");
     std::fs::rename(&r.db, r.dir.path().join("aside.db")).unwrap();
     let o = r.recover(&[1], &[]);
     assert!(o.status.success(), "{}", text(&o));
-    alone("metadata recover");
+    alone("metadata snapshot restore");
 }
 
 /// 从旧的备份恢复过之后元数据库又丢了：恢复之前那一段的快照序号更大，不能悄悄用它，请用户指定。
@@ -741,12 +747,12 @@ fn after_an_older_backup_was_restored_the_user_says_which_history_to_use() {
     for i in 0..3 {
         // 没有变化的不再放一份。
         put(&r.db, &format!("/{i}.txt"), b"x");
-        ok(&r.db, &["metadata", "snapshot"]);
+        ok(&r.db, &["metadata", "snapshot", "create"]);
     }
     std::fs::remove_file(&r.db).unwrap();
     ok(&r.db, &["metadata", "restore", bak.to_str().unwrap()]);
     put(&r.db, "/b.txt", b"later");
-    let out = ok(&r.db, &["metadata", "snapshot"]);
+    let out = ok(&r.db, &["metadata", "snapshot", "create"]);
     assert!(out.contains("序号更大的快照没有清理"), "{out}");
     let names = || -> Vec<String> {
         let dir = std::fs::read_dir(r.disk(1).join("metadata")).unwrap();
@@ -761,7 +767,7 @@ fn after_an_older_backup_was_restored_the_user_says_which_history_to_use() {
         .max_by_key(|n| n.split('-').nth(3).unwrap().to_string())
         .unwrap();
     std::fs::remove_file(&r.db).unwrap();
-    let out = text(&r.recover(&[1], &["--list"]));
+    let out = text(&r.list(&[1]));
     assert!(
         out.contains("两段历史") && out.matches(newest.as_str()).count() == 2,
         "{out}"

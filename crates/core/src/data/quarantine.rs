@@ -1,6 +1,6 @@
 //! 被隔离的副本。
 //!
-//! 隔离是副本记录上的一个状态：修复时给损坏或丢失的副本标上。被隔离的副本不满足预期位置的
+//! 隔离是副本记录上的一个状态：修复时给损坏或丢失的副本标上。被隔离的副本不满足持久副本要求的
 //! 条目、不算进保底份数、读取不用，记录和文件都留着，用户确认之后才删除。它的文件还占着
 //! 那个存储位置上这个 object 的名字，所以用户删掉它之前，那里不再放这个 object 的新副本。
 
@@ -331,7 +331,7 @@ impl DataLayer {
         which: &QuarantineSelection,
     ) -> Result<QuarantineDeleted, DataError> {
         crate::recovery::refuse_while_held(&self.meta)?;
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
             let targets: Vec<(ObjectId, LocationId)> = match which {

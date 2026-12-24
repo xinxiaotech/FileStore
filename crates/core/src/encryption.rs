@@ -197,7 +197,9 @@ fn room_for_overhead(
     let max = store.limits().max;
     if max < needed {
         return Err(KeyError::Other(format!(
-            "存储位置 {name} 的驱动一次最多存 {max} 字节，加密之后最大的一份要 {needed} 字节，放不下，不能启用加密"
+            "存储位置 {name} 的驱动一次最多存 {}，加密之后最大的一份要 {}，放不下，不能启用加密",
+            crate::reserve::size_text(max),
+            crate::reserve::size_text(needed)
         )));
     }
     Ok(())
@@ -239,7 +241,7 @@ fn uses_leaked_key(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, Da
              EXISTS (SELECT 1 FROM location l WHERE l.location_id=?1
                        AND (l.key_id=d.key_id OR l.key_file_stale=1))
              OR EXISTS (SELECT 1 FROM replica r WHERE r.location_id=?1 AND r.key_id=d.key_id)
-             OR EXISTS (SELECT 1 FROM gc_queue g WHERE g.location_id=?1 AND g.key_id=d.key_id)))",
+             OR EXISTS (SELECT 1 FROM reclaim_queue g WHERE g.location_id=?1 AND g.key_id=d.key_id)))",
         [loc.0.as_slice()],
         |r| r.get(0),
     )?)
@@ -780,7 +782,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
                 snapshots_newer,
                 waiting_deletion: meta.with(|c| {
                     let n: i64 = c.query_row(
-                        "SELECT COUNT(*) FROM gc_queue g JOIN data_key d ON d.key_id=g.key_id
+                        "SELECT COUNT(*) FROM reclaim_queue g JOIN data_key d ON d.key_id=g.key_id
                          WHERE d.leaked=1",
                         [],
                         |r| r.get(0),

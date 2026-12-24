@@ -72,7 +72,7 @@ export default {
     { id: 'dlg-key-start-over-elsewhere', title: '重新开始：别处都有好的', desc: '会照着重写。', bare: true, el: <StartOverDialog {...change} lost={lostElsewhere} /> },
     { id: 'dlg-encrypt-on', title: '启用加密', desc: '说清已有的怎么办、删掉的旧内容可能找得回来。', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={11_532} /> },
     { id: 'dlg-encrypt-first', title: '第一次启用加密，网盘', desc: '先备份主密钥；网盘上占流量。', bare: true, el: <SwitchEncryptionDialog {...sw} name="网盘" on network needsBackup objectCount={11_532} /> },
-    { id: 'dlg-encrypt-failed', title: '启用加密没有成功', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={0} error="没有启用：存储位置 移动盘 现在不在线：要先上线，把打开它要用的密钥存到它上面" /> },
+    { id: 'dlg-encrypt-failed', title: '启用加密失败', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on objectCount={0} error="没有启用：存储位置 移动盘 现在不在线：要先上线，把打开它要用的密钥存到它上面" /> },
     { id: 'dlg-encrypt-off', title: '停用加密', desc: '', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on={false} objectCount={640} /> },
     { id: 'dlg-encrypt-off-last', title: '停用最后一个加密的', desc: '元数据库快照之后也不加密，先说清。', bare: true, el: <SwitchEncryptionDialog {...sw} name="移动盘" on={false} last objectCount={640} /> },
   ],

@@ -80,8 +80,8 @@ impl Multi {
     }
 
     /// 指定登记的租约和回收的宽限期。
-    pub fn with_times(n: usize, policy: Policy, lease: Duration, gc_grace: Duration) -> Self {
-        Self::build(n, policy, lease, gc_grace, 64 << 20, 1)
+    pub fn with_times(n: usize, policy: Policy, lease: Duration, reclaim_grace: Duration) -> Self {
+        Self::build(n, policy, lease, reclaim_grace, 64 << 20, 1)
     }
 
     /// 同 [`Multi::new`]，tile 和 object 放大 `unit` 倍（见 [`super::stretch`]）。
@@ -106,7 +106,7 @@ impl Multi {
         n: usize,
         policy: Policy,
         lease: Duration,
-        gc_grace: Duration,
+        reclaim_grace: Duration,
         max_background_write_bytes: u64,
         unit: u64,
     ) -> Self {
@@ -141,7 +141,7 @@ impl Multi {
             max_dirty_per_blob: u64::MAX,
             max_dirty_total: u64::MAX,
             lease,
-            gc_grace,
+            reclaim_grace,
             max_background_write_bytes,
             // 模型按副本现在读不读得到判断，不让读过的留在内存里。
             memory_cache_bytes: 0,
@@ -432,7 +432,7 @@ impl Multi {
         }
         let queued: i64 = self
             .meta
-            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
             .unwrap();
         if queued != 0 {
             return Err(format!("待删除表还有 {queued} 条"));
@@ -557,7 +557,7 @@ fn a_location_that_cannot_be_written_does_not_lower_min_copies() {
 
 #[test]
 fn a_concurrent_count_above_the_planned_copies_means_all_but_min_copies_has_no_cap() {
-    // 预期位置永远只够 2 份（只有两个存储位置）：同时写 5 份等同于全部。
+    // 持久副本要求永远只够 2 份（只有两个存储位置）：同时写 5 份等同于全部。
     let mut p = copies(3);
     p.write.concurrent_copies = Count::N(5);
     let m = Multi::new(2, p.clone());
@@ -565,7 +565,7 @@ fn a_concurrent_count_above_the_planned_copies_means_all_but_min_copies_has_no_c
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
     assert!(m.replicas().values().all(|l| l.len() == 2));
-    // 保底份数不按预期位置凑得出的份数降低：要 3 份、只凑得出 2 份，写入失败。
+    // 保底份数不按持久副本要求凑得出的份数降低：要 3 份、只凑得出 2 份，写入失败。
     p.min_copies = MinCopies::of(3);
     m.set_policy(p);
     m.layer.write_at(id, 0, b"ABCDEF").unwrap();
@@ -575,7 +575,8 @@ fn a_concurrent_count_above_the_planned_copies_means_all_but_min_copies_has_no_c
             need: 3,
             reached: 2,
             no_space: false,
-            reason: "预期位置选得出的存储位置按计数键算只有这么多份；没有设置备用存储位置".into(),
+            reason: "持久副本要求选得出的存储位置按计数键算只有这么多份；没有设置备用存储位置"
+                .into(),
         })
     );
     // 排空中的存储位置不在规划里：保底 1 份时写到剩下的那个。
@@ -937,7 +938,7 @@ fn reclaim_leaves_a_file_alone_when_the_location_records_a_replica_of_the_object
         .with(|c| {
             for (loc, claimed) in [(lid(0), 0), (lid(1), 1)] {
                 c.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, ?3)",
+                    "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, ?3)",
                     rusqlite::params![object.0.as_slice(), loc.0.as_slice(), claimed],
                 )?;
             }
@@ -1251,7 +1252,7 @@ fn an_unsatisfiable_policy_is_reported_not_hidden() {
     let m = Multi::new(1, copies(2));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abc").unwrap();
-    // 只有一个存储位置：能放一份。保底一份已经达到，写入成功；调和器报告预期位置未满足。
+    // 只有一个存储位置：能放一份。保底一份已经达到，写入成功；调和器报告持久副本要求未达成。
     m.flush(id).unwrap();
     let r = m.layer.reconcile().unwrap();
     assert_eq!(r.unsatisfied, 1);
@@ -1274,7 +1275,7 @@ enum Step {
     /// 过两天之后手动整理全部。
     CompactAll,
     Truncate(usize, u64),
-    /// 默认的策略（文件系统级设置）换成第几种。
+    /// 默认策略换成第几种。
     Policy(usize),
     /// 按现在的设置调和到不再变化，预览默认的策略换成第几种，再照着换、调和一次：做的事和预览
     /// 说的一样。
@@ -1287,7 +1288,7 @@ enum Step {
     ReadOnly(usize),
     /// 第几个存储位置（上面没有副本时）换成待启用的，像刚添加的那样；之后启用它要先预览。
     Pending(usize),
-    /// 恢复保护开始或结束。
+    /// 恢复后保护开始或结束。
     RecoveryHold(bool),
     /// 把第几个存储位置上的一份副本记成暂缓修复的，或者全部清掉。
     Held(Option<usize>),
@@ -1342,7 +1343,7 @@ pub(super) fn policy_variant(k: usize) -> Policy {
             p.write.concurrent_copies = Count::N(1);
             p
         }
-        // 预期位置只有一份，保底两份：没有写缓存时凑不够。
+        // 持久副本要求只有一份，保底两份：没有写缓存时凑不够。
         7 => copies_min(1, 2),
         8 => cached(true, true),
         9 => {
@@ -1351,7 +1352,7 @@ pub(super) fn policy_variant(k: usize) -> Policy {
             p.min_copies = MinCopies::of(2);
             p
         }
-        // 预期位置两份，保底三份：只有备用存储位置能补上第三份。
+        // 持久副本要求两份，保底三份：只有备用存储位置能补上第三份。
         10 => copies_min(2, 3),
         // 点名：两份、三个里挑；每个各一份、其中一个已经移除；读缓存和写缓存点名。
         12 => Policy::new(vec![ReplicaRequirementClause::n_of(
@@ -1366,7 +1367,7 @@ pub(super) fn policy_variant(k: usize) -> Policy {
         14 => {
             let mut p = cached(true, true);
             let named = |i| vec![ReplicaRequirementClause::n_of(1, Selector::named([lid(i)]))];
-            p.expected_placement = named(2);
+            p.durable_requirement = named(2);
             p.read_cache.as_mut().unwrap().clauses = named(3);
             p.write.cache.as_mut().unwrap().clauses = named(0);
             p
@@ -1587,7 +1588,7 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
                 if !problems.is_empty() {
                     return Err(format!("{n} upkeep {problems:?}"));
                 }
-                // 恢复保护期间不重写。
+                // 恢复后保护期间不重写。
                 let r = m.layer.rewrite_copies_with(&mut |_, _| true);
                 if r.is_err() && m.layer.recovery_hold().unwrap().is_none() {
                     return Err(format!("{n} rewrite {r:?}"));
@@ -1730,7 +1731,7 @@ fn run_then_remove(steps: &[Step], remove: Option<usize>, unit: u64) -> Result<(
                     }
                 }
             }
-            // 恢复保护期间拒绝删除。
+            // 恢复后保护期间拒绝删除。
             Step::DeleteQuarantined if m.layer.recovery_hold().unwrap().is_some() => {}
             Step::DeleteQuarantined => {
                 m.layer
@@ -1922,7 +1923,7 @@ fn replica_rows(m: &Multi) -> ReplicaRows {
 
 /// 调和去掉了排空中的存储位置上的持久副本（移除或转成缓存副本）时：要么要求已经满足（它是
 /// 多余的），要么这次排空可以用备用存储位置、而且保底份数靠备用副本才够（备用副本接下了它）。
-/// 预期位置放不下、又没有备用副本接下的，排空不能去掉它。
+/// 别处放不下、又没有备用副本接下的，排空不能去掉它。
 fn check_drain_removals(
     m: &Multi,
     policies: &FilePolicies,
@@ -2078,7 +2079,7 @@ pub(super) fn preview_change_at(
         m.meta
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT (SELECT COUNT(*) FROM replica), (SELECT COUNT(*) FROM gc_queue),
+                    "SELECT (SELECT COUNT(*) FROM replica), (SELECT COUNT(*) FROM reclaim_queue),
                             total_changes()",
                     [],
                     |r| {
@@ -2457,7 +2458,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     assert_eq!(fixed.missing, vec![(*o1, a)]);
     assert_eq!(fixed.corrupt, vec![(*o2, b)]);
     assert!(fixed.lost.is_empty());
-    assert_eq!(fixed.repaired, 2);
+    assert_eq!(fixed.quarantined_count, 2);
     assert_eq!(
         m.quarantined(),
         BTreeMap::from([
@@ -2468,7 +2469,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     assert!(m.controls[b.0[0] as usize - 1].contains(*o2));
     let pending: i64 = m
         .meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(pending, 0);
     // 调和在第三个存储位置上补一份，不碰被隔离的那份。
@@ -2482,7 +2483,11 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     // 再检查：被隔离的照旧是坏的，不再报告；其余都好；修复是幂等的。
     let again = m.layer.check().unwrap();
     assert_eq!(
-        (again.missing.len(), again.corrupt.len(), again.repaired),
+        (
+            again.missing.len(),
+            again.corrupt.len(),
+            again.quarantined_count
+        ),
         (0, 0, 0)
     );
     assert_eq!(m.quarantined().len(), 2);
@@ -2499,7 +2504,7 @@ fn a_quarantined_file_in_the_way_stays_until_deleted_and_then_the_daemon_refills
     let (object, _) = m.replicas().into_iter().next().unwrap();
     m.controls[0].overwrite_directly(object, b"garbage".to_vec());
     // 修复把它隔离：不算数，文件留着。
-    assert_eq!(m.layer.check().unwrap().repaired, 1);
+    assert_eq!(m.layer.check().unwrap().quarantined_count, 1);
     assert_eq!(replica_sets(&m), vec![BTreeSet::from([1])]);
     // 按常驻进程的节奏过很久：调和不往那里放新副本，回收不删被隔离的文件。
     m.run_like_the_daemon(Duration::from_secs(60 * 60));
@@ -2535,7 +2540,7 @@ fn check_reports_lost_objects_and_leaves_their_records_alone() {
     assert!(m.controls[l.0[0] as usize - 1].remove_directly(o));
     let r = m.layer.check().unwrap();
     assert_eq!(r.lost, vec![o]);
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert_eq!(m.replicas()[&o].len(), 1);
     assert!(m.quarantined().is_empty());
     assert!(matches!(
@@ -2556,7 +2561,7 @@ fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
     let r = m.layer.check().unwrap();
     assert!(r.lost.is_empty());
     assert_eq!(
-        r.repaired, 0,
+        r.quarantined_count, 0,
         "唯一核对过的是坏的，另一份读不到，不能动记录"
     );
     assert!(r.unreachable >= 1);
@@ -2640,7 +2645,7 @@ pub(super) fn cached(read: bool, write: bool) -> Policy {
         ttl: Duration::from_secs(100),
     };
     Policy {
-        expected_placement: vec![ReplicaRequirementClause::n_of(
+        durable_requirement: vec![ReplicaRequirementClause::n_of(
             1,
             Selector::tag("disk", "b"),
         )],
@@ -2880,7 +2885,7 @@ fn a_preview_announces_no_loss_that_reconcile_will_not_cause() {
 }
 
 /// 目标还没触到保留空间、但放不下这么大的 object 时，调和不往那里放，多余的副本也留着：预览照样说，
-/// 并且说明空间不够。恢复保护期间什么都不移除，预览也不说会移除。
+/// 并且说明空间不够。恢复后保护期间什么都不移除，预览也不说会移除。
 #[test]
 fn a_preview_knows_about_room_and_the_recovery_hold() {
     let m = Multi::new(3, copies(1));
@@ -3009,7 +3014,7 @@ fn roles(m: &Multi) -> Vec<(usize, usize)> {
 
 #[test]
 fn an_expired_cache_replica_stays_while_min_copies_needs_it() {
-    // 预期位置一份（b 盘），写缓存一份（a 盘），保底 2 份：两份一起才够。
+    // 持久副本要求一份（b 盘），写缓存一份（a 盘），保底 2 份：两份一起才够。
     let mut p = cached(false, true);
     p.write.concurrent_copies = Count::All;
     p.min_copies = MinCopies::of(2);
@@ -3031,8 +3036,8 @@ fn an_expired_cache_replica_stays_while_min_copies_needs_it() {
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
     assert_eq!(roles(&m), vec![(1, 1)]);
-    // 别处补够了（这里是预期位置改成两份）之后照常淘汰。
-    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+    // 别处补够了（这里是持久副本要求改成两份）之后照常淘汰。
+    p.durable_requirement = vec![ReplicaRequirementClause::n_of(
         2,
         Selector::tag("disk", "b"),
     )];
@@ -3049,7 +3054,7 @@ fn eviction_counts_copies_by_the_count_key() {
     // 保底 2 份按盘计。持久副本在 b 盘两个存储位置上各一份，写缓存在 a 盘。
     let mut p = cached(false, true);
     p.write.concurrent_copies = Count::All;
-    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+    p.durable_requirement = vec![ReplicaRequirementClause::n_of(
         2,
         Selector::tag("disk", "b"),
     )];
@@ -3101,7 +3106,7 @@ fn of_several_expired_cache_replicas_only_as_many_go_as_min_copies_allows() {
 
 #[test]
 fn a_surplus_replica_that_min_copies_needs_is_kept_as_a_cache_replica() {
-    // 三份都写好之后，预期位置改成一份、保底 2 份：多出两份，只能移除一份。
+    // 三份都写好之后，持久副本要求改成一份、保底 2 份：多出两份，只能移除一份。
     let m = Multi::new(3, copies(3));
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
@@ -3119,7 +3124,7 @@ fn a_surplus_replica_that_min_copies_needs_is_kept_as_a_cache_replica() {
     assert!(r.protected_note().is_empty());
     assert_eq!(roles(&m), vec![(1, 1)]);
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
-    // 预期位置又要两份：持久副本补够两份之后，留下的那份不再受保护，到期淘汰。
+    // 持久副本要求又要两份：持久副本补够两份之后，留下的那份不再受保护，到期淘汰。
     m.set_policy(copies_min(2, 2));
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed, r.protected), (1, 0, 0));
@@ -3142,7 +3147,7 @@ fn draining_does_not_take_the_copies_below_min_copies() {
     let id = m.layer.create().unwrap();
     m.layer.write_at(id, 0, b"abcdef").unwrap();
     m.flush(id).unwrap();
-    // 预期位置一份、保底 2 份，排空其中一个存储位置：别处凑不出第二份，它上面那份留着。
+    // 持久副本要求一份、保底 2 份，排空其中一个存储位置：别处凑不出第二份，它上面那份留着。
     m.set_policy(copies_min(1, 2));
     m.edit_location(0, |l| l.desired = DesiredState::Drained);
     let r = m.layer.reconcile().unwrap();
@@ -3452,7 +3457,7 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
             s.protected_cache_object_count,
         )
     };
-    // 预期位置一份（b 盘）、写缓存一份（a 盘）一起写，保底 2 份。
+    // 持久副本要求一份（b 盘）、写缓存一份（a 盘）一起写，保底 2 份。
     let mut p = cached(false, true);
     p.write.concurrent_copies = Count::All;
     p.min_copies = MinCopies::of(2);
@@ -3481,8 +3486,8 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     assert_eq!(floor(&m, id), (3, 2, 1, 1));
     assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
 
-    // 按盘计、预期位置两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
-    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+    // 按盘计、持久副本要求两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
+    p.durable_requirement = vec![ReplicaRequirementClause::n_of(
         2,
         Selector::tag("disk", "b"),
     )];
@@ -3697,7 +3702,7 @@ fn verifying_tells_repairable_waiting_and_lost_apart_and_repairs_what_it_can() {
         [((a, lid(0)), crate::data::QuarantineReason::Missing)]
     );
 
-    // loc1 接入不上时再核对：c 剩下的那份没法确认，不能说丢失；被隔离的那份 a 不再核对。
+    // loc1 读不到时再核对：c 剩下的那份没法确认，不能说丢失；被隔离的那份 a 不再核对。
     m.set_offline(1, true);
     run_verify(&m, &runs, id);
     let r = runs.report(&m.layer, id).unwrap();
@@ -3816,7 +3821,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert_eq!(r.checked, 3);
     // 只看了一部分，不能说哪个 object 丢了，也不修复。
     assert!(r.lost.is_empty());
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert_eq!(m.replicas(), before);
     assert!(m.quarantined().is_empty());
     // 没做完的检查不算“上次检查”。
@@ -3827,7 +3832,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert!(!r.cancelled);
     assert_eq!((r.checked, r.good, r.corrupt.len()), (8, 5, 3));
     assert_eq!(r.lost, vec![a]);
-    assert_eq!(r.repaired, 1);
+    assert_eq!(r.quarantined_count, 1);
     // 丢失的那个 object 两份都不动；另一个的坏副本被隔离。
     assert_eq!(
         m.quarantined(),
@@ -3839,14 +3844,14 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
         (last.good, last.corrupt, last.missing, last.unreachable),
         (5, 3, 0, 0)
     );
-    assert_eq!((last.lost, last.repaired), (1, 1));
+    assert_eq!((last.lost, last.quarantined_count), (1, 1));
     assert!(last.unreachable_at.is_empty());
 }
 
 /// 待删除表里的记录数。
 fn queued(m: &Multi) -> i64 {
     m.meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
         .unwrap()
 }
 
@@ -3949,11 +3954,11 @@ fn a_cancelled_reclaim_leaves_the_rest_of_the_records_for_next_time() {
     let claimed: i64 = m
         .meta
         .with(|c| {
-            Ok(
-                c.query_row("SELECT COUNT(*) FROM gc_queue WHERE claimed=1", [], |r| {
-                    r.get(0)
-                })?,
-            )
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM reclaim_queue WHERE claimed=1",
+                [],
+                |r| r.get(0),
+            )?)
         })
         .unwrap();
     assert_eq!(claimed, 0);

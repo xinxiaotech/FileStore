@@ -129,7 +129,7 @@ pub struct TileDetail {
     pub objects: Vec<ObjectDetail>,
 }
 
-/// 预期位置里一个条目的达成情况。blob 有多个 object 时按最差的一个算。
+/// 持久副本要求里一个条目的达成情况。blob 有多个 object 时按最差的一个算。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClauseStatus {
     pub clause: ReplicaRequirementClause,
@@ -222,12 +222,12 @@ pub struct PlacementStatus {
 /// 副本为什么放在备用存储位置上。显示时按现在的策略和存储位置算，不是放下时记的。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FallbackReason {
-    /// 按配置，预期位置和写缓存就凑不够保底份数：这些副本会一直留在那里。
+    /// 按配置，持久副本要求和写缓存就凑不够保底份数：这些副本会一直留在那里。
     ByConfiguration,
-    /// 预期位置和写缓存里，还缺副本的 object 本来可以放、现在放不下新副本的存储位置（离线、
+    /// 持久副本要求和写缓存里，还缺副本的 object 本来可以放、现在放不下新副本的存储位置（离线、
     /// 只读、下线、写满或触到保留空间、没有接入，或者那里有它被隔离的副本）。
     Unavailable(Vec<LocationId>),
-    /// 预期位置已经补上：备用副本不再需要，等下一次淘汰。
+    /// 持久副本已经补齐：备用副本不再需要，等下一次淘汰。
     Settled,
 }
 
@@ -542,7 +542,7 @@ impl DataLayer {
         })
     }
 
-    /// blob 的放置状态：预期位置的每个条目达成了没有、副本在哪些存储位置上、读不读得到。
+    /// blob 的放置状态：持久副本要求的每个条目达成了没有、副本在哪些存储位置上、读不读得到。
     pub fn placement_status(&self, id: BlobId) -> Result<PlacementStatus, DataError> {
         let replicas = self.blob_replicas(id, true)?;
         // 有被隔离的副本的存储位置上不能再放那个 object 的副本，规划时要知道。
@@ -565,7 +565,7 @@ impl DataLayer {
                 let have_available = c.have - c.have_unavailable.min(c.have);
                 if first {
                     clauses.push(ClauseStatus {
-                        clause: policy.expected_placement[i].clone(),
+                        clause: policy.durable_requirement[i].clone(),
                         needed: c.needed,
                         have: c.have,
                         available: have_available,
@@ -692,7 +692,7 @@ impl DataLayer {
         })
     }
 
-    /// 为什么有副本放在备用存储位置上：按配置凑不够；或者列出预期位置和写缓存里现在
+    /// 为什么有副本放在备用存储位置上：按配置凑不够；或者列出持久副本要求和写缓存里现在
     /// 放不下新副本、而还缺副本的 object 本来可以放过去的存储位置；都不是时备用副本等着淘汰。
     ///
     /// `short` 是去掉备用副本就不够保底份数的 object，各带已有副本的存储位置和有被隔离的
@@ -718,7 +718,7 @@ impl DataLayer {
             .filter(|l| {
                 l.participates()
                     && policy
-                        .expected_placement
+                        .durable_requirement
                         .iter()
                         .chain(cache)
                         .any(|c| c.selector.matches(l))

@@ -404,7 +404,7 @@ fn a_location_that_was_not_checked_is_only_removed_by_force() {
     std::fs::rename(w.location_dir("a"), &away).unwrap();
     w.start();
     w.r().layer.check().unwrap();
-    crate::recovery::lift(&w.r().meta).unwrap();
+    crate::recovery::release(&w.r().meta).unwrap();
     let meta = &w.r().meta;
     crate::locations::set_desired(meta, "a", crate::placement::DesiredState::Offline).unwrap();
     let e = crate::locations::remove(meta, "a", false).unwrap_err();
@@ -505,8 +505,8 @@ fn when_the_old_master_key_is_said_to_go_the_new_one_opens_everything() {
             dir: None,
             given: vec![s.clone()],
         };
-        assert!(snapshot::verify_backup(&sealed, &sealed, &with(&new)).is_err());
-        snapshot::verify_backup(&sealed, &sealed, &with(&old)).unwrap();
+        assert!(snapshot::check_backup(&sealed, &sealed, &with(&new)).is_err());
+        snapshot::check_backup(&sealed, &sealed, &with(&old)).unwrap();
         for name in ["a", "b"] {
             let target = w.dir.path().join("from-snapshot.db");
             let from = super::encryption::sources(&[w.location_dir(name)]);
@@ -874,7 +874,7 @@ fn a_location_away_during_the_leak_gets_a_new_key_after_a_restore_too() {
     let s = encryption::status(&w.r().meta).unwrap();
     assert!(s.leak.is_some());
     w.r().layer.check().unwrap();
-    crate::recovery::lift(&w.r().meta).unwrap();
+    crate::recovery::release(&w.r().meta).unwrap();
     put_back(&mut w, "b");
     w.start();
     assert_attached(&w);
@@ -1080,7 +1080,7 @@ fn a_quarantined_copy_under_a_leaked_key_is_named_and_deleting_it_ends_the_leak(
     w.add("b", true);
     let all: Files = vec![w.write(1, 3000)];
     std::fs::write(&w.object_files("a")[0], b"bad").unwrap();
-    assert_eq!(w.r().layer.check().unwrap().repaired, 1);
+    assert_eq!(w.r().layer.check().unwrap().quarantined_count, 1);
     change(&w, true);
     for _ in 0..3 {
         settle(&w);
@@ -1166,7 +1166,7 @@ fn a_master_key_opened_along_the_way_is_kept_when_the_restored_database_uses_it(
     take(&w);
     change(&w, false);
     w.r().layer.check().unwrap();
-    crate::recovery::lift(&w.r().meta).unwrap();
+    crate::recovery::release(&w.r().meta).unwrap();
     encryption::set_encrypted(&w.r().layer, "b", true).unwrap();
 }
 
@@ -1370,7 +1370,7 @@ fn a_leak_is_refused_while_a_location_can_take_no_new_key() {
     encryption::change_master(&w.r().layer, false).unwrap();
 }
 
-/// 有一把打不开的密钥，但它的名字下没有文件：删掉了的副本就是丢失，不说接入不上。
+/// 有一把打不开的密钥，但它的名字下没有文件：删掉了的副本就是丢失，不说读不到。
 #[test]
 fn a_key_that_does_not_open_does_not_hide_a_missing_copy() {
     let (mut w, _) = one(true);
@@ -1433,7 +1433,11 @@ fn a_damaged_copy_beside_one_whose_key_does_not_open_is_damaged_and_not_lost() {
         assert_eq!((r.corrupt.len(), r.unreachable), (damaged, 0), "{r:?}");
         assert!(r.lost.is_empty(), "{r:?}");
         if good_elsewhere {
-            assert_eq!((r.repaired, r.unopened.len()), (damaged, 0), "{r:?}");
+            assert_eq!(
+                (r.quarantined_count, r.unopened.len()),
+                (damaged, 0),
+                "{r:?}"
+            );
             w.assert_reads(&all);
             continue;
         }
@@ -1443,7 +1447,11 @@ fn a_damaged_copy_beside_one_whose_key_does_not_open_is_damaged_and_not_lost() {
             .with(|c| Ok(c.query_row("SELECT COUNT(verified_at) FROM replica", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(verified, 0, "坏了的不能再靠它");
-        assert_eq!((r.repaired, r.unopened.len()), (0, locked.len()), "{r:?}");
+        assert_eq!(
+            (r.quarantined_count, r.unopened.len()),
+            (0, locked.len()),
+            "{r:?}"
+        );
         let id = master.master_id().short();
         assert!(r.unopened[0].1.contains(&id), "{r:?}");
         let runs = crate::data::VerifyRuns::default();

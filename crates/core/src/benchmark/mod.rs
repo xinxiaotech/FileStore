@@ -120,7 +120,7 @@ impl Speeds {
 
 /// 一次存储位置测速的结果。
 #[derive(Clone, Debug, PartialEq)]
-pub struct SpeedResult {
+pub struct BenchmarkResult {
     /// 测完的时间（毫秒）。
     pub at_ms: u64,
     /// 测完了几轮。
@@ -136,7 +136,7 @@ pub struct SpeedResult {
     pub stopped: Option<String>,
 }
 
-impl SpeedResult {
+impl BenchmarkResult {
     /// 看数字时要知道的事，一句一条。
     pub fn notes(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -172,7 +172,7 @@ impl SpeedResult {
         out
     }
 
-    fn decode(s: &str) -> Option<SpeedResult> {
+    fn decode(s: &str) -> Option<BenchmarkResult> {
         let (head, stopped) = match s.split_once('\n') {
             Some((h, why)) => (h, Some(why.to_string())),
             None => (s, None),
@@ -191,7 +191,7 @@ impl SpeedResult {
                 hi: n()?,
             })
         };
-        Some(SpeedResult {
+        Some(BenchmarkResult {
             at_ms,
             rounds,
             large_size,
@@ -210,13 +210,13 @@ impl SpeedResult {
 
 /// 一次存储位置测速做完（或取消）时的报告。
 #[derive(Clone, Debug)]
-pub struct SpeedReport {
+pub struct BenchmarkReport {
     pub location: String,
     /// 取消时没有。
-    pub result: Option<SpeedResult>,
+    pub result: Option<BenchmarkResult>,
 }
 
-impl SpeedReport {
+impl BenchmarkReport {
     pub fn message(&self) -> String {
         let Some(r) = &self.result else {
             return "已取消，测速用的数据已经清理".into();
@@ -233,14 +233,14 @@ impl SpeedReport {
 // ---- 记下的结果 ----
 
 fn key(id: LocationId) -> String {
-    format!("speed_test.{id}")
+    format!("benchmark.{id}")
 }
 
 /// 一个存储位置上次测速的结果。
-pub fn last(meta: &Meta, id: LocationId) -> Result<Option<SpeedResult>, DataError> {
+pub fn last(meta: &Meta, id: LocationId) -> Result<Option<BenchmarkResult>, DataError> {
     Ok(meta
         .get_param(&key(id))?
-        .and_then(|s| SpeedResult::decode(&s)))
+        .and_then(|s| BenchmarkResult::decode(&s)))
 }
 
 /// 存储位置移除时去掉它的结果。
@@ -472,7 +472,7 @@ pub fn test_location(
     opts: &Options,
     copying: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, usize) -> bool,
-) -> Result<SpeedReport, DataError> {
+) -> Result<BenchmarkReport, DataError> {
     let refuse = |why: String| DataError::NotNow(format!("没有测成：{why}"));
     // 探测到的空间可能旧了（刚接入、刚删了东西），先查一次。
     let store = live.managed_of(id);
@@ -523,7 +523,7 @@ pub fn test_location(
     target.others();
     let stopped = match &m.stopped {
         Some(Stop::Cancelled) => {
-            return Ok(SpeedReport {
+            return Ok(BenchmarkReport {
                 location,
                 result: None,
             });
@@ -534,7 +534,7 @@ pub fn test_location(
     let Some(speeds) = Speeds::of(&m) else {
         return Err(refuse(stopped.unwrap_or_default()));
     };
-    let result = SpeedResult {
+    let result = BenchmarkResult {
         at_ms: crate::util::now_ms(),
         rounds: m.rounds.len(),
         large_size: m.large_size,
@@ -552,7 +552,7 @@ pub fn test_location(
         )?;
         Ok(())
     })?;
-    Ok(SpeedReport {
+    Ok(BenchmarkReport {
         location,
         result: Some(result),
     })
@@ -560,7 +560,7 @@ pub fn test_location(
 
 /// 正在复制副本，或者为删副本读出别的副本核对：调和、淘汰缓存、不等了直接删。
 pub fn copying(tasks: &Tasks) -> bool {
-    let kinds = [Kind::Reconcile, Kind::Evict, Kind::DropWaiting];
+    let kinds = [Kind::Reconcile, Kind::Evict, Kind::DeleteWaiting];
     tasks
         .running()
         .iter()
@@ -588,8 +588,8 @@ pub fn submit(
         )));
     }
     let (all, layer, live) = (tasks.clone(), layer.clone(), live.clone());
-    Ok(tasks.start(events, Kind::SpeedTest, Some(name), move |p| {
+    Ok(tasks.start(events, Kind::Benchmark, Some(name), move |p| {
         let copying = || copying(&all);
-        test_location(&layer, &live, id, &Options::default(), &copying, p).map(Report::SpeedTest)
+        test_location(&layer, &live, id, &Options::default(), &copying, p).map(Report::Benchmark)
     }))
 }

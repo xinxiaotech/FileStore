@@ -10,7 +10,7 @@
 //! 排空中的存储位置上要搬走的副本这时不算：它们之后会被移除或淘汰。这次排空不用备用存储
 //! 位置时它们照旧算，要别处放得下才移除。备用副本不再需要时由淘汰去掉，不另做搬回。
 //!
-//! 排空中的存储位置上的副本，要求都满足了才按多余的移除；要求没有满足（预期位置放不下）时
+//! 排空中的存储位置上的副本，要求都满足了才按多余的移除；要求没有满足（别处放不下）时
 //! 留着，只有一种例外：这次排空可以用备用存储位置，而且去掉它之后保底份数靠备用副本才够，
 //! 即它的角色已经由备用副本接下。
 
@@ -44,7 +44,7 @@ pub struct ReconcileReport {
     pub unsatisfied: usize,
     /// 复制或检查时出错、留待下次重试的 object 数。
     pub failed: usize,
-    /// 恢复保护期间（见 [`crate::recovery`]）没有移除的多余副本数。
+    /// 恢复后保护期间（见 [`crate::recovery`]）没有移除的多余副本数。
     pub held: usize,
     /// 多余、但剩下的副本现在确认不了完好，要等存储位置上线的副本数。
     pub waiting: usize,
@@ -73,7 +73,7 @@ impl ReconcileReport {
             );
         }
         if self.held > 0 {
-            out += &format!("；{} 份多余的副本没有移除：恢复保护期间不移除", self.held);
+            out += &format!("；{} 份多余的副本没有移除：恢复后保护期间不移除", self.held);
         }
         out
     }
@@ -82,7 +82,7 @@ impl ReconcileReport {
 /// `param` 里全量调和的请求：值是一个计数，每次请求加一。
 const REQUEST_KEY: &str = "reconcile_requested";
 
-/// 记下需要一次全量调和：绑定、副本要求、文件系统级设置改了时调用，和改动在同一个事务里。
+/// 记下需要一次全量调和：绑定、副本要求、默认策略改了时调用，和改动在同一个事务里。
 /// 记在元数据库里，别的进程（命令行改的设置）和重启之后也看得到；常驻进程的维护循环看到
 /// 就尽快调和一次，开始之后没有新的请求、调和又做完了才清掉。
 pub fn request_full_reconcile(c: &rusqlite::Connection) -> Result<(), DataError> {
@@ -326,7 +326,7 @@ impl DataLayer {
                 Err(_) => all_added = false,
             }
         }
-        // 恢复保护：副本表是旧的，它说多余的那份可能已经是最后一份好的。只补，不移除。
+        // 恢复后保护：副本表是旧的，它说多余的那份可能已经是最后一份好的。只补，不移除。
         if !p.surplus.is_empty() && self.recovery_hold()?.is_some() {
             report.held = p.surplus.len();
         } else if all_added && !pending {
@@ -528,14 +528,14 @@ impl DataLayer {
             // 原来就有登记时记下它的期限：这次复制放弃时要放回去。
             let previous: Option<i64> = tx
                 .query_row(
-                    "SELECT due_at FROM gc_queue
+                    "SELECT due_at FROM reclaim_queue
                      WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
                     |r| r.get(0),
                 )
                 .optional()?;
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
                  VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)
                  ON CONFLICT(object_id, location_id, key_id)
                  DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
@@ -561,7 +561,7 @@ impl DataLayer {
             if let Some(previous) = previous {
                 let _ = self.meta.with(|c| {
                     c.execute(
-                        "UPDATE gc_queue SET due_at=?3, lease=0
+                        "UPDATE reclaim_queue SET due_at=?3, lease=0
                          WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4
                            AND key_id=?5",
                         params![
@@ -611,7 +611,7 @@ impl DataLayer {
                 return Ok(false);
             }
             let n = tx.execute(
-                "DELETE FROM gc_queue
+                "DELETE FROM reclaim_queue
                  WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
             )?;
@@ -667,7 +667,7 @@ impl DataLayer {
     ) -> Result<Fate, DataError> {
         let (object, trust) = (of.object, of.trust);
         let now = ts(self.clock.now());
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         let fate = self.with_notes(|c, notes| {
             let tx = c.transaction()?;
             let replicas = replicas_of(&tx, object)?.with_sure(sure);

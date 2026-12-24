@@ -33,7 +33,7 @@ impl Rig {
             said: Arc::default(),
         };
         r.ok(&["fs", "create"]);
-        r.ok(&["fs", "reserve", "0"]);
+        r.ok(&["fs", "set", "--reserve", "0"]);
         r
     }
 
@@ -180,7 +180,7 @@ impl Rig {
     }
 
     fn put(&self, name: &str, data: &[u8]) {
-        let (ok, text) = self.with_input(&["file", "put", name], data);
+        let (ok, text) = self.with_input(&["file", "put", "-", name], data);
         assert!(ok, "{text}");
     }
 
@@ -322,12 +322,12 @@ fn encryption_is_set_up_used_and_survives_the_loss_of_the_machine() {
     let master = r.back_up_master(&[]);
     r.add("a", &["--encrypt"]);
     r.add("b", &[]);
-    r.ok(&["fs", "policy", "--copies", "2"]);
+    r.ok(&["policy", "set", "--copies", "2"]);
     r.start();
     r.put(&format!("/{FILE_NAME}"), content(1).as_bytes());
     assert_eq!(r.cat(&format!("/{FILE_NAME}")), content(1));
     // 没有加密的 b 上的快照也加密：里面有全部文件名。
-    r.ok(&["metadata", "snapshot"]);
+    r.ok(&["metadata", "snapshot", "create"]);
     for at in ["a", "b"] {
         assert!(!found_in(&r.at(at), FILE_NAME), "{at}");
     }
@@ -347,7 +347,7 @@ fn encryption_is_set_up_used_and_survives_the_loss_of_the_machine() {
         }
     }
     let from = r.at("a").display().to_string();
-    let recover = ["metadata", "recover", "--from", &from];
+    let recover = ["metadata", "snapshot", "restore", "--from", &from];
     let e = r.fails(&recover);
     assert!(e.contains("主密钥"), "{e}");
     let mut wrong = master.clone();
@@ -462,9 +462,9 @@ fn backups_are_encrypted_unless_asked_and_need_the_master_key() {
     assert!(!contains(&sealed, FILE_NAME.as_bytes()));
     assert!(contains(&plain, FILE_NAME.as_bytes()));
     // 这台机器上有主密钥：不用给。
-    r.ok(&["metadata", "verify", sealed.to_str().unwrap()]);
+    r.ok(&["metadata", "check", sealed.to_str().unwrap()]);
     std::fs::remove_dir_all(r.at("config")).unwrap();
-    r.fails(&["metadata", "verify", sealed.to_str().unwrap()]);
+    r.fails(&["metadata", "check", sealed.to_str().unwrap()]);
     let _ = std::fs::remove_file(r.at("fs.db"));
     r.ok(&[
         "metadata",
@@ -485,7 +485,7 @@ fn the_old_master_key_can_go_only_when_nothing_needs_it() {
     r.add("a", &["--encrypt"]);
     r.add("b", &[]);
     r.put("/x", b"x");
-    r.ok(&["metadata", "snapshot"]);
+    r.ok(&["metadata", "snapshot", "create"]);
     let kept = r.at("by-hand");
     r.ok(&["metadata", "backup", kept.to_str().unwrap()]);
     // 没有加密的 b 离线：上面的快照也是旧主密钥锁着的。
@@ -498,7 +498,7 @@ fn the_old_master_key_can_go_only_when_nothing_needs_it() {
         "{said}"
     );
     std::fs::rename(r.at("b-away"), r.at("b")).unwrap();
-    r.ok(&["metadata", "snapshot"]);
+    r.ok(&["metadata", "snapshot", "create"]);
     let s = r.ok(&["key", "status"]);
     assert!(!s.contains("b：不加密，") && s.contains("by-hand"), "{s}");
     r.ok(&["metadata", "backup", r.at("again").to_str().unwrap()]);
@@ -506,7 +506,7 @@ fn the_old_master_key_can_go_only_when_nothing_needs_it() {
     let s = r.ok(&["key", "status"]);
     assert!(s.contains("1 份") && s.contains("by-hand"), "{s}");
     r.back_up_master(&["--new"]);
-    r.ok(&["metadata", "snapshot"]);
+    r.ok(&["metadata", "snapshot", "create"]);
     r.assert_nothing_leaked(&[&first]);
 }
 
@@ -592,7 +592,7 @@ fn an_external_driver_only_ever_sees_encrypted_content() {
         "{s}"
     );
     r.put(&format!("/{FILE_NAME}"), content(1).as_bytes());
-    r.ok(&["metadata", "snapshot"]);
+    r.ok(&["metadata", "snapshot", "create"]);
     r.ok(&["location", "encrypt", "net", "renew"]);
     r.ok(&["maintain", "rewrite"]);
     assert_eq!(r.cat(&format!("/{FILE_NAME}")), content(1));

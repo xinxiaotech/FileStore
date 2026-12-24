@@ -1175,7 +1175,7 @@ fn run_umount(path: &Path, args: &[String], limit: Duration) -> std::io::Result<
             return if st.success() {
                 Ok(())
             } else {
-                Err(std::io::Error::other(format!("{PROG} 没有成功：{st}")))
+                Err(std::io::Error::other(format!("{PROG} 失败：{st}")))
             };
         }
         if std::time::Instant::now() >= deadline {

@@ -4,7 +4,7 @@
 //! 都要把同一份坏的再读一遍，永远读不完。所以记下来，一段时间里不再为确认去读它，当作现在读不到：读
 //! 出错的（超时、盘上那一块坏了、没有权限）可能是一时的，一小时；丢了、内容坏了的不会自己好，一天。
 //! 每份副本各记各的时间。副本记录、策略、副本所在的存储位置上线，有一样变了就不算数了，马上再试。只
-//! 记在内存里：重启之后也再试。用户做的检查、照常修复照样读，读出来是好的就忘掉。
+//! 记在内存里：重启之后也再试。用户做的检查、继续修复照样读，读出来是好的就忘掉。
 //!
 //! 因此没有删的既不是在等哪个存储位置上线，也没有确认，要让用户看到：[`DataLayer::unconfirmed`]。
 
@@ -131,7 +131,7 @@ impl Unreadable {
             self.times_online(r.loc).hash(&mut h);
         }
         (&replicas.quarantined, replicas.any_held).hash(&mut h);
-        let asked = (&policy.expected_placement, &policy.min_copies);
+        let asked = (&policy.durable_requirement, &policy.min_copies);
         format!("{asked:?}").hash(&mut h);
         h.finish()
     }

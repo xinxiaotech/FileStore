@@ -6,7 +6,7 @@ use super::encryption::World;
 use super::kept_keys::{move_away, put_back, readable};
 use super::multi_location::{Multi, lid};
 use super::recovered_keys::Files;
-use crate::data::{BlobId, DropWaiting};
+use crate::data::{BlobId, DeleteWaiting};
 use crate::placement::{DesiredState, Policy, ReplicaRequirementClause, Selector};
 use crate::storage::{ObjectId, StorageError};
 
@@ -30,7 +30,7 @@ fn drained() -> (World, Files) {
     w.r().layer.wait_background_writes();
     w.r().layer.reconcile().unwrap();
     w.r().layer.flush_verified();
-    assert_eq!((count(&w, "replica"), count(&w, "gc_queue")), (3, 3));
+    assert_eq!((count(&w, "replica"), count(&w, "reclaim_queue")), (3, 3));
     (w, all)
 }
 
@@ -70,7 +70,7 @@ fn files_moved_away_become_replicas_again_when_the_other_location_is_removed() {
     assert_eq!(readable(&w, &all), 0);
     assert_eq!(w.reclaim(), 0);
     assert_eq!(readable(&w, &all), 3);
-    assert_eq!((count(&w, "replica"), count(&w, "gc_queue")), (3, 0));
+    assert_eq!((count(&w, "replica"), count(&w, "reclaim_queue")), (3, 0));
     w.assert_check_is_clean();
 }
 
@@ -89,7 +89,7 @@ fn a_bad_or_unused_file_goes_even_when_no_other_copy_is_recorded() {
     assert!((1..=2).contains(&left), "坏的那个可能就是删掉的文件的");
     assert_eq!(w.object_files("a").len(), left);
     assert_eq!(
-        (count(&w, "replica"), count(&w, "gc_queue")),
+        (count(&w, "replica"), count(&w, "reclaim_queue")),
         (left as i64, 0)
     );
 }
@@ -124,13 +124,16 @@ fn not_waited() -> (Multi, BlobId, ObjectId) {
     m.set_offline(1, true);
     m.set_policy(named(&[1]));
     let w = m.layer.waits().unwrap();
-    let what = DropWaiting {
+    let what = DeleteWaiting {
         location: lid(1),
         cache: false,
         surplus: true,
         confirm: w.at[&lid(1)].batch.confirm(false, true),
     };
-    let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    let r = m
+        .layer
+        .delete_waiting_with(&what, &mut |_, _| true)
+        .unwrap();
     assert_eq!((r.surplus.0, r.kept), (1, 0));
     m.clock.advance(Duration::from_secs(3600));
     (m, id, object)

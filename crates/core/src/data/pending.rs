@@ -9,9 +9,9 @@ use super::replica_stream::id_at;
 use super::{DataError, DataLayer, ts};
 use crate::storage::LocationId;
 
-/// 恢复保护期间要“现在就删”时的回答。
+/// 恢复后保护期间要“现在就删”时的回答。
 pub const NOTHING_DELETED_WHILE_HELD: &str =
-    "恢复保护期间不删除任何文件：检查做完、保护解除之后再删";
+    "恢复后保护期间不删除任何文件：检查做完、保护解除之后再删";
 
 /// 一个存储位置上等着删除的文件。进行中的写入和复制的登记不算：它们做成了就是副本，不会删。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,8 +28,8 @@ pub struct PendingDeletes {
 
 impl DataLayer {
     /// 不再用的数据留多久才删（宽限期），让正在读它们的读完。
-    pub fn gc_grace(&self) -> Duration {
-        self.options.gc_grace
+    pub fn reclaim_grace(&self) -> Duration {
+        self.options.reclaim_grace
     }
 
     /// 各存储位置上等着删除的文件；没有的不在里面。
@@ -38,7 +38,7 @@ impl DataLayer {
             let mut stmt = c.prepare(
                 "SELECT g.location_id, COUNT(*), COALESCE(SUM(g.file_size), 0),
                         SUM(g.file_size IS NULL), MIN(g.due_at), MAX(g.due_at)
-                 FROM gc_queue g WHERE g.lease = 0 GROUP BY g.location_id",
+                 FROM reclaim_queue g WHERE g.lease = 0 GROUP BY g.location_id",
             )?;
             let mut rows = stmt.query([])?;
             let mut out = BTreeMap::new();
@@ -63,7 +63,7 @@ impl DataLayer {
     /// 它们的程序会读到错误。`only`：只改这个存储位置上的。`until`：只改到期不晚于这个时间（毫秒）
     /// 的，也就是调用方列出来过的那些（给列出时最晚的 [`PendingDeletes::last_due_ms`]），之后才删掉的
     /// 照常留够宽限期；不给就是现在等着的全部。进行中的写入和复制的登记不动；读不到的存储位置上的也
-    /// 不动，删不了。恢复保护期间一个文件也不能删，拒绝。
+    /// 不动，删不了。恢复后保护期间一个文件也不能删，拒绝。
     pub fn end_grace_now(
         &self,
         only: Option<LocationId>,
@@ -95,7 +95,7 @@ impl DataLayer {
             let mut changed = 0;
             for l in at {
                 changed += tx.execute(
-                    "UPDATE gc_queue SET due_at=?2
+                    "UPDATE reclaim_queue SET due_at=?2
                      WHERE location_id=?1 AND lease=0 AND claimed=0 AND due_at > ?2 AND due_at <= ?3",
                     params![l.0.as_slice(), now, until],
                 )?;

@@ -49,9 +49,9 @@ export const detailOk: FullDetail = {
     { key: '来源', value: '扫描仪', byRule: true, ruleDeleted: true, sourceName: '/扫描', entry: '', time: Date.UTC(2026, 9, 4), note: '' },
   ],
   policy: [
-    { part: '预期位置', value: '异地', from: '绑定 2：重要度=高' },
+    { part: '持久副本要求', value: '异地', from: '绑定 2：重要度=高' },
     { part: '保底份数', value: '2 份，按 disk 计', from: '绑定 2：重要度=高' },
-    { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
+    { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '默认策略' },
     { part: '写策略', value: '同时写全部', from: '内置默认' },
     { part: '存储形态', value: 'object 最大 8 MiB', from: '内置默认' },
   ],
@@ -60,7 +60,7 @@ export const detailOk: FullDetail = {
 }
 
 /**
- * 设置了备用存储位置（media=ssd）时，外置盘 WD-8T 离线期间写入的文件：预期位置的第二份放不下，
+ * 设置了备用存储位置（media=ssd）时，外置盘 WD-8T 离线期间写入的文件：第二份持久副本放不下，
  * 保底份数缺的那份临时放在内置 SSD 上，WD-8T 回来、补上第二份之后淘汰。
  */
 export const detailFallback: FullDetail = {
@@ -75,7 +75,7 @@ export const detailFallback: FullDetail = {
     need: 2,
     have: 2,
     cached: 1,
-    fallbackNote: '有副本临时放在备用存储位置上：预期位置和写缓存要用的存储位置里，外置盘 WD-8T 现在放不下新副本，补上之后备用副本会淘汰。',
+    fallbackNote: '有副本临时放在备用存储位置上：持久副本要求和写缓存要用的存储位置里，外置盘 WD-8T 现在放不下新副本，补上之后备用副本会淘汰。',
   },
   replicas: [
     { location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' },
@@ -83,9 +83,9 @@ export const detailFallback: FullDetail = {
   ],
   fileTags: [{ key: '重要度', value: '高', byRule: true, sourceName: '/照片', entry: '', time: Date.UTC(2026, 11, 12), note: '' }],
   policy: [
-    { part: '预期位置', value: '保留', from: '文件系统级设置' },
+    { part: '持久副本要求', value: '保留', from: '默认策略' },
     { part: '保底份数', value: '2 份，按 disk 计', from: '绑定 2：重要度=高' },
-    { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
+    { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '默认策略' },
     { part: '写策略', value: '同时写全部', from: '内置默认' },
     { part: '存储形态', value: 'object 最大 8 MiB', from: '内置默认' },
   ],
@@ -93,7 +93,7 @@ export const detailFallback: FullDetail = {
   mode: '0644',
 }
 
-/** 预期位置点名了两个存储位置、只要一份，其中一个后来被强制移除：剩下的那个上有，已达成，另外提示去掉或换掉它。 */
+/** 持久副本要求点名了两个存储位置、只要一份，其中一个后来被强制移除：剩下的那个上有，已达成，另外提示去掉或换掉它。 */
 export const detailNamesRemoved: FullDetail = {
   ...detailFallback,
   name: '扫描件.pdf',
@@ -103,7 +103,7 @@ export const detailNamesRemoved: FullDetail = {
   minCopies: { text: '1 份', need: 1, have: 1, cached: 0 },
   replicas: [{ location: '外置盘 Seagate-4T', role: 'persistent', status: 'online', note: '持久' }],
   fileTags: [],
-  policy: detailFallback.policy?.map((r) => (r.part === '预期位置' ? { ...r, value: '归档一份' } : r)),
+  policy: detailFallback.policy?.map((r) => (r.part === '持久副本要求' ? { ...r, value: '归档一份' } : r)),
 }
 
 /** 只有上面那个文件的列表。 */

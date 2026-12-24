@@ -419,8 +419,8 @@ impl SnapshotReport {
             format!("{cancelled}元数据库快照一份也没有放成")
         } else {
             format!(
-                "{cancelled}元数据库快照（{} 字节）放到了 {} 个存储位置：{}",
-                self.size,
+                "{cancelled}元数据库快照（{}）放到了 {} 个存储位置：{}",
+                crate::reserve::size_text(self.size),
                 self.written.len(),
                 self.written.join("、")
             )
@@ -779,7 +779,7 @@ fn content_digest(path: &Path) -> Result<String, DataError> {
     let tables: Vec<String> = c
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='table'
-               AND name NOT IN ('task_record', 'event', 'gc_queue') AND name NOT LIKE 'sqlite_%'
+               AND name NOT IN ('task_record', 'event', 'reclaim_queue') AND name NOT LIKE 'sqlite_%'
              ORDER BY name",
         )?
         .query_map([], |r| r.get(0))?
@@ -1172,10 +1172,6 @@ pub fn wanted(view: &dyn crate::placement::Locations) -> bool {
 /// 这个存储位置不能放 `size` 字节的快照的原因；能放是 `None`。
 fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String> {
     let why = match (l.desired, l.observed) {
-        (DesiredState::Pending, _) => "待启用",
-        (DesiredState::ReadOnly, _) => "只读",
-        (DesiredState::Offline, _) => "下线",
-        (DesiredState::Drained, _) => "排空中",
         (DesiredState::Enabled, ObservedState::Online) if layer.store_of(l.id).is_none() => {
             "没有接入"
         }
@@ -1190,6 +1186,7 @@ fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String>
             _ => return None,
         },
         (DesiredState::Enabled, _) => "离线，或正在确认是不是离线",
+        (desired, _) => desired.label(),
     };
     Some(why.into())
 }
@@ -1659,7 +1656,7 @@ fn open_backup(
         OpenError::Write(e) => RecoverError::Other(format!("{}：{e}", tmp.0.display())),
         e => RecoverError::Other(at(&e)),
     })?;
-    Meta::verify(&tmp.0).map_err(|e| at(&e))?;
+    Meta::check(&tmp.0).map_err(|e| at(&e))?;
     Ok((tmp, opened, fs_id))
 }
 
@@ -1679,9 +1676,9 @@ pub fn restore_backup(source: &Path, target: &Path, unlock: &Unlock) -> Result<(
 }
 
 /// 核对一份备份能不能用；加密的要主密钥，解开的临时文件放在 `beside` 旁边，用完就删。
-pub fn verify_backup(source: &Path, beside: &Path, unlock: &Unlock) -> Result<(), RecoverError> {
+pub fn check_backup(source: &Path, beside: &Path, unlock: &Unlock) -> Result<(), RecoverError> {
     if !is_encrypted_backup(source).map_err(|e| format!("{}：{e}", source.display()))? {
-        return Meta::verify(source).map_err(|e| format!("{}：{e}", source.display()).into());
+        return Meta::check(source).map_err(|e| format!("{}：{e}", source.display()).into());
     }
     open_backup(source, beside, unlock).map(drop)
 }

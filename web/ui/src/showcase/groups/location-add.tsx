@@ -27,6 +27,6 @@ export default {
     { id: 'dlg-enable-tags-failed', title: '添加存储位置：标签没有设上', desc: '预览是按没有标签算的，建议先不启用。', bare: true, el: <EnablePreviewDialog name={fresh.name} adding warning="标签没有设上：元数据库正忙。最好先不启用，在它的详情里重新编辑标签。" preview={ready(previewNothing)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-enable-later', title: '启用（待启用的存储位置）', desc: '从详情里点“启用”。来源很多时只列最大的几条。', bare: true, el: <EnablePreviewDialog name={fresh.name} preview={ready(enableManyRoutes)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
     { id: 'dlg-enable-cannot-write', title: '启用：现在还放不了新副本', desc: '说明原因，仍可以启用。', bare: true, el: <EnablePreviewDialog name={fresh.name} preview={ready(enableCannotWrite)} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
-    { id: 'dlg-enable-failed', title: '启用：没算出来、也没启用成', desc: '两件事分开说。', bare: true, el: <EnablePreviewDialog name={fresh.name} error="连不上常驻进程" preview={failed} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-enable-failed', title: '启用：没算出来、也没启用成', desc: '两件事分开说。', bare: true, el: <EnablePreviewDialog name={fresh.name} error="连不上服务" preview={failed} onAgain={noop} onStop={noop} onCancel={noop} onConfirm={noop} /> },
   ],
 } satisfies StoryGroup

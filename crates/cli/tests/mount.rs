@@ -29,11 +29,11 @@ fn cli(db: &Path, args: &[&str]) {
     );
 }
 
-/// 创建文件系统，并把文件系统级的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
+/// 创建文件系统，并把整个文件系统的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
 /// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
 fn create_fs(db: &Path, args: &[&str]) {
     cli(db, &[&["fs", "create"], args].concat());
-    cli(db, &["fs", "reserve", "0"]);
+    cli(db, &["fs", "set", "--reserve", "0"]);
 }
 
 /// 前台运行一个 mount，等它挂上。没挂上时把它的输出打出来。
@@ -195,7 +195,7 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
             ],
         );
     }
-    cli(&db, &["fs", "policy", "--copies", "2"]);
+    cli(&db, &["policy", "set", "--copies", "2"]);
 
     let child = mount(&db, &mnt);
     let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
@@ -279,13 +279,13 @@ fn a_mounted_filesystem_behaves_like_one_and_keeps_data_across_remounts() {
     unmount(&mnt, child);
     let packed = stored() - before;
     assert!(packed > 0 && packed < 100_000, "{packed}");
-    cli(&db, &["fs", "compression", "off"]);
+    cli(&db, &["fs", "set", "--compression", "off"]);
     let child = mount(&db, &mnt);
     std::fs::write(mnt.join("plain"), &payload).unwrap();
     assert_eq!(std::fs::read(mnt.join("packed")).unwrap(), payload);
     unmount(&mnt, child);
     assert!(stored() - before - packed >= payload.len() as u64);
-    cli(&db, &["fs", "compression", "--builtin"]);
+    cli(&db, &["fs", "set", "--compression", "default"]);
     let child = mount(&db, &mnt);
     for f in ["packed", "plain"] {
         assert_eq!(std::fs::read(mnt.join(f)).unwrap(), payload);
@@ -476,13 +476,13 @@ fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
     assert!(host_total.abs_diff(total) < 1 << 20, "{host_total} {total}");
     assert!(host_free.abs_diff(free) < 256 << 20, "{host_free} {free}");
     // 整个盘都保留：可用空间是 0，总空间照算。保留空间的设置一秒之内生效。
-    cli(&db, &["fs", "reserve", "100%"]);
+    cli(&db, &["fs", "set", "--reserve", "100%"]);
     wait_until("可用空间变成 0", || bytes(statfs(&mnt)).1 == 0);
     assert!(host_total.abs_diff(bytes(statfs(&mnt)).0) < 1 << 20);
     // 只读、排空的不算。
-    cli(&db, &["fs", "reserve", "0"]);
-    cli(&db, &["location", "set", "d1", "--desired", "read-only"]);
-    cli(&db, &["location", "set", "d2", "--desired", "drained"]);
+    cli(&db, &["fs", "set", "--reserve", "0"]);
+    cli(&db, &["location", "read-only", "d1"]);
+    cli(&db, &["location", "drain", "d2"]);
     wait_until("总空间变成 0", || bytes(statfs(&mnt)) == (0, 0));
     unmount(&mnt, child);
 }
@@ -560,7 +560,7 @@ fn one_running_service_hosts_several_mounts_at_once() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"))
             .arg("--db")
             .arg(&db)
-            .args(["file", "put", path])
+            .args(["file", "put", "-", path])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -1429,10 +1429,10 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&s(&m3)));
     assert!(is_mounted(&m3), "取消自动挂载不卸载");
     // 命令行也能改：m2 勾上再取消。
-    let (ok, text) = run(&["mounts", "auto", &s(&m2)]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "on"]);
     assert!(ok, "{text}");
     assert!(line(&m2).contains("自动挂载"));
-    let (ok, text) = run(&["mounts", "auto", &s(&m2), "--off"]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "off"]);
     assert!(ok, "{text}");
     assert!(!line(&m2).contains("自动挂载"));
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&s(&m2)));
@@ -1460,10 +1460,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
     stop(serve);
 
     // 再启动：按记录挂上，还是原来的子目录、只读。
-    cli(
-        &db,
-        &["file", "put", "/a/x.txt", "--file", file.to_str().unwrap()],
-    );
+    cli(&db, &["file", "put", file.to_str().unwrap(), "/a/x.txt"]);
     let (serve, _) = start(&conf);
     // 自动挂载在网页开好之后才做，要等一会儿。
     wait_until("按记录挂上 m1", || line(&m1).contains("已挂载"));
@@ -1573,7 +1570,7 @@ fn auto_mounts_are_recorded_on_this_machine_and_mounted_when_the_service_starts(
 
 /// 前台运行的 mount 在命令行上给的挂载只在这次运行里有效：命令行和网页都不能给它勾自动挂载。
 /// 它的挂载点有一条自动挂载的记录时：记录挂上了、选项也相同，照常运行；不同的，什么也不挂，
-/// 说明怎么办（没有常驻进程时 `mounts auto <目录> --off` 直接去掉本机配置里的记录）。
+/// 说明怎么办（没有常驻进程时 `mounts auto <目录> off` 直接去掉本机配置里的记录）。
 #[test]
 fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpoint() {
     use std::io::{BufRead, BufReader};
@@ -1681,7 +1678,7 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
     };
 
     // 命令行给的挂载：不能勾自动挂载，命令行和网页都拒绝；列表和网页接口里标着只在这次运行里有效。
-    let (fg, said) = foreground(&[&s(&m1), "--web", "127.0.0.1:0"]);
+    let (fg, said) = foreground(&[&s(&m1), "--listen", "127.0.0.1:0"]);
     let web = said
         .lines()
         .find_map(|l| l.strip_prefix("网页界面：http://"))
@@ -1689,7 +1686,7 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
         .trim()
         .trim_end_matches('/')
         .to_string();
-    let (ok, text) = run(&["mounts", "auto", &s(&m1)]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m1), "on"]);
     assert!(!ok && text.contains("只在这次运行里有效"), "{text}");
     assert!(
         line(&m1).contains("只在这次运行里有效") && !line(&m1).contains("自动挂载"),
@@ -1745,17 +1742,17 @@ fn a_foreground_mount_is_for_this_run_only_and_respects_a_record_for_its_mountpo
     assert!(!is_mounted(&m1) && !is_mounted(&m2));
     assert!(recorded().contains(&s(&m2)));
     // 照说明做：没有常驻进程时也能取消勾选；之后再运行就能挂上。
-    let (ok, text) = run(&["mounts", "auto", &s(&m2), "--off"]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "off"]);
     assert!(ok, "{text}");
     assert!(!recorded().contains(&s(&m2)) && recorded().contains(&s(&m1)));
-    let (ok, text) = run(&["mounts", "auto", &s(&m2), "--off"]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m2), "off"]);
     assert!(!ok && text.contains("没有"), "没有这条记录时说明：{text}");
     let (fg, _) = foreground(&[&s(&m2)]);
     assert!(is_mounted(&m1) && is_mounted(&m2));
     stop(fg);
 }
 
-/// 没有常驻进程时，`mounts auto <目录> --off` 直接去掉本机配置里的记录；没有这条记录时说明。
+/// 没有常驻进程时，`mounts auto <目录> off` 直接去掉本机配置里的记录；没有这条记录时说明。
 #[test]
 fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
     use std::io::{BufRead, BufReader};
@@ -1836,20 +1833,20 @@ fn without_a_daemon_turning_auto_mount_off_drops_the_record() {
     );
     assert!(serve.0.wait().unwrap().success());
 
-    let (ok, text) = run(&["mounts", "auto", &s(&m1), "--off"]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m1), "off"]);
     assert!(ok && text.contains("不再自动挂载"), "{text}");
     let (ok, text) = run(&["mounts"]);
     assert!(
         ok && !text.contains(&s(&m1)) && text.contains(&s(&m2)),
         "{text}"
     );
-    let (ok, text) = run(&["mounts", "auto", &s(&m1), "--off"]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m1), "off"]);
     assert!(
         !ok && text.contains("没有") && text.contains(&s(&m1)),
         "{text}"
     );
     // 勾上要有常驻进程：没有列表，不知道照什么选项挂。
-    let (ok, text) = run(&["mounts", "auto", &s(&m1)]);
+    let (ok, text) = run(&["mounts", "auto", &s(&m1), "on"]);
     assert!(!ok && text.contains("没有运行中的"), "{text}");
 }
 
@@ -2847,12 +2844,7 @@ fn contents_changed_elsewhere_are_read_through_a_file_that_stays_open() {
 
     let local = dir.path().join("local");
     std::fs::write(&local, vec![b'2'; size]).unwrap();
-    let put = || {
-        cli(
-            &db,
-            &["file", "put", "/f", "--file", local.to_str().unwrap()],
-        )
-    };
+    let put = || cli(&db, &["file", "put", local.to_str().unwrap(), "/f"]);
     changed("用命令行换掉", &put, &vec![b'2'; size]);
 
     // 在“内容保持最新”的挂载上用内存映射改第一页，不写出去；别处改第三页。

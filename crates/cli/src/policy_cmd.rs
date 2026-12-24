@@ -1,5 +1,5 @@
-//! 放置设置的命令：文件系统级设置（`fs policy`）、起了名字的副本要求（`fs requirement`）、
-//! 绑定（`fs binding`）。改动先给出预览；带 `--dry-run` 时只预览。设置只改元数据库，常驻进程
+//! 放置策略的命令（`policy`）：默认策略、起了名字的副本要求（`policy requirement`）、
+//! 绑定（`policy binding`）。改动先给出预览；带 `--dry-run` 时只预览。设置只改元数据库，常驻进程
 //! 在运行时照样可以改，它看到设置变了会尽快做一次全量调和。
 
 use std::collections::BTreeMap;
@@ -20,14 +20,14 @@ use filestore_core::policy_store::{
 
 use crate::cli::Failure;
 
-/// 策略几个部分的修改：没给的不动。绑定和文件系统级设置共用。
+/// 策略几个部分的修改：没给的不动。绑定和默认策略共用。
 #[derive(Args, Default, Debug)]
 pub struct PartArgs {
-    /// 预期位置：引用哪个副本要求（写名字）
+    /// 持久副本要求：引用哪个副本要求（写名字）
     #[arg(long, value_name = "副本要求")]
-    pub placement: Option<String>,
-    /// 预期位置的简写：任意存储位置上存几份持久副本（引用自动生成的副本要求）
-    #[arg(long, conflicts_with = "placement")]
+    pub durable: Option<String>,
+    /// 持久副本要求的简写：任意存储位置上存几份持久副本（引用自动生成的副本要求）
+    #[arg(long, conflicts_with = "durable")]
     pub copies: Option<usize>,
     /// 和 --copies 一起用：分散条件，标签取值相同的存储位置至多放一份，例如 disk
     #[arg(long, requires = "copies")]
@@ -68,15 +68,15 @@ pub struct PartArgs {
     /// 已经设置了的读缓存、写缓存的有效期一起改（秒）
     #[arg(long)]
     pub cache_ttl: Option<u64>,
-    /// 去掉这一部分，改由后面的绑定、文件系统级设置或内置默认给出：
-    /// expected_placement、min_copies、read 或 write，可重复
+    /// 去掉这一部分，改由后面的绑定、默认策略或内置默认给出：
+    /// durable、min-copies、read 或 write，可重复
     #[arg(long, value_name = "部分", value_parser = parse_part)]
     pub unset: Vec<Part>,
 }
 
 impl PartArgs {
     fn is_empty(&self) -> bool {
-        self.placement.is_none()
+        self.durable.is_none()
             && self.copies.is_none()
             && self.min_copies.is_none()
             && self.count_by.is_none()
@@ -97,14 +97,56 @@ fn parse_concurrent_copies(s: &str) -> Result<Count, String> {
 }
 
 fn parse_part(s: &str) -> Result<Part, String> {
-    Part::parse(s)
-        .or_else(|| Part::ALL.into_iter().find(|p| p.label() == s))
-        .ok_or_else(|| "部分要写成 expected_placement、min_copies、read 或 write".to_string())
+    match s {
+        "durable" => Ok(Part::DurableRequirement),
+        "min-copies" => Ok(Part::MinCopies),
+        "read" => Ok(Part::Read),
+        "write" => Ok(Part::Write),
+        _ => Err("部分要写成 durable、min-copies、read 或 write".to_string()),
+    }
+}
+
+#[derive(Subcommand)]
+pub enum PolicyCommand {
+    /// 查看默认策略和备用存储位置
+    ///
+    /// 默认策略是没有绑定给出某一部分时，这一部分用的值；没设置的部分写明用的是内置默认。
+    Show,
+    /// 修改默认策略和备用存储位置
+    ///
+    /// 只改给出的部分。先给出预览：影响多少文件，要复制多少数据。
+    Set {
+        #[command(flatten)]
+        parts: Box<PartArgs>,
+        /// 备用存储位置：凑不够保底份数时临时放副本的存储位置，写成 标签=值；空串表示不用（默认）
+        ///
+        /// 持久副本要求和写缓存凑不够时（存储位置离线、写满，或按配置就不够）用它，持久副本补齐之后那里
+        /// 的副本会淘汰；不用的话，凑不够时写入失败。几个条件用逗号分隔，全部符合才算。
+        #[arg(long, value_name = "标签=值")]
+        fallback: Option<String>,
+        /// 备用存储位置直接点名：写名字，可重复。记的是存储位置本身，之后改名不受影响
+        #[arg(long, value_name = "存储位置", conflicts_with = "fallback")]
+        fallback_at: Vec<String>,
+        /// 只预览，不保存
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 起了名字的副本要求：几份、放在哪些存储位置
+    ///
+    /// 被持久副本要求、读缓存、写缓存引用。
+    #[command(subcommand)]
+    Requirement(RequirementCommand),
+    /// 绑定：带着某些文件标签的文件用哪些策略部分
+    ///
+    /// 按顺序，各部分取第一条命中并给出了它的。
+    #[command(subcommand)]
+    Binding(BindingCommand),
 }
 
 #[derive(Subcommand)]
 pub enum RequirementCommand {
     /// 列出副本要求，以及各自被哪里引用
+    #[command(alias = "ls")]
     List,
     /// 新建副本要求
     Add {
@@ -119,6 +161,7 @@ pub enum RequirementCommand {
         /// 三个里挑两个各放一份。记的是存储位置本身，之后改名不受影响
         #[arg(long, value_name = "序号=存储位置")]
         at: Vec<String>,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
@@ -133,12 +176,15 @@ pub enum RequirementCommand {
         /// 让第几个 --clause 只放在点名的存储位置上，写法同 add
         #[arg(long, value_name = "序号=存储位置", requires = "clauses")]
         at: Vec<String>,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
-    /// 删除副本要求（还被引用时不能删）
-    Rm {
+    /// 去掉副本要求（还被引用时不能去掉）
+    #[command(alias = "rm")]
+    Remove {
         name: String,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
@@ -147,6 +193,7 @@ pub enum RequirementCommand {
 #[derive(Subcommand)]
 pub enum BindingCommand {
     /// 按顺序列出绑定：条件、命中多少文件、给出的部分
+    #[command(alias = "ls")]
     List,
     /// 加一条绑定，排在最后
     Add {
@@ -154,6 +201,7 @@ pub enum BindingCommand {
         condition: String,
         #[command(flatten)]
         parts: Box<PartArgs>,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
@@ -165,19 +213,23 @@ pub enum BindingCommand {
         condition: Option<String>,
         #[command(flatten)]
         parts: Box<PartArgs>,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
     /// 把第几条绑定挪到第几位
-    Mv {
+    Move {
         number: usize,
         to: usize,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
-    /// 删除第几条绑定
-    Rm {
+    /// 去掉第几条绑定
+    #[command(alias = "rm")]
+    Remove {
         number: usize,
+        /// 只预览，不保存
         #[arg(long)]
         dry_run: bool,
     },
@@ -255,17 +307,17 @@ fn edit_parts(
 ) -> Result<(), Failure> {
     for p in &a.unset {
         match p {
-            Part::ExpectedPlacement => parts.expected_placement = None,
+            Part::DurableRequirement => parts.durable_requirement = None,
             Part::MinCopies => parts.min_copies = None,
             Part::Read => parts.read = None,
             Part::Write => parts.write = None,
         }
     }
-    if let Some(name) = &a.placement {
+    if let Some(name) = &a.durable {
         let r = config
             .requirement_named(name)
             .ok_or_else(|| format!("没有名为 {name} 的副本要求"))?;
-        parts.expected_placement = Some(r.id);
+        parts.durable_requirement = Some(r.id);
     }
     if let Some(n) = a.copies {
         if n == 0 {
@@ -273,7 +325,7 @@ fn edit_parts(
         }
         let mut clause = ReplicaRequirementClause::n_of(n, Selector::any());
         clause.spread_by = a.spread_by.clone().filter(|s| !s.is_empty());
-        parts.expected_placement = Some(config.auto_requirement(&[clause]));
+        parts.durable_requirement = Some(config.auto_requirement(&[clause]));
     }
     if a.min_copies.is_some() || a.count_by.is_some() {
         let m = parts.min_copies.get_or_insert(MinCopies::of(1));
@@ -351,11 +403,11 @@ fn edit_parts(
     Ok(())
 }
 
-/// 文件系统级设置，没设置的部分写出内置默认。
-fn print_fs_level(config: &PolicyConfig, fallback: Option<&Selector>, names: &LocationNames) {
-    println!("文件系统级设置：");
+/// 默认策略，没设置的部分写出内置默认。
+fn print_default_policy(config: &PolicyConfig, fallback: Option<&Selector>, names: &LocationNames) {
+    println!("默认策略：");
     for part in Part::ALL {
-        match policy_store::part_text(config, &config.fs_level, part, names) {
+        match policy_store::part_text(config, &config.default_policy, part, names) {
             Some(t) => println!("  {}：{t}", part.label()),
             None => println!(
                 "  {}：{}（内置默认）",
@@ -445,7 +497,7 @@ fn preview_and_commit_with(
         if dry_run {
             "预览（没有保存）"
         } else {
-            "预览"
+            "这次改动会引起"
         }
     );
     for line in shown.lines() {
@@ -480,28 +532,51 @@ fn preview_and_commit_with(
         return Ok(None);
     }
     let saved = policy_store::commit(meta, version, after, new_fallback).map_err(err)?;
-    println!("已保存；常驻进程在运行时会尽快按新的设置调和，没有时下次启动后调和。");
+    println!("已保存；serve 或 mount 在运行时会尽快按新的设置调和，没有时下次启动后调和。");
     Ok(Some(saved))
 }
 
-pub(crate) fn policy(
+pub(crate) fn policy(meta: &Arc<Meta>, cmd: PolicyCommand) -> Result<(), Failure> {
+    match cmd {
+        PolicyCommand::Show => {
+            let (_, config) = policy_store::snapshot(meta).map_err(err)?;
+            show_default_policy(meta, &config)
+        }
+        PolicyCommand::Set {
+            parts,
+            fallback,
+            fallback_at,
+            dry_run,
+        } => set_default_policy(meta, *parts, fallback, fallback_at, dry_run),
+        PolicyCommand::Requirement(cmd) => requirement(meta, cmd),
+        PolicyCommand::Binding(cmd) => binding(meta, cmd),
+    }
+}
+
+/// 默认策略和备用存储位置。
+fn show_default_policy(meta: &Meta, config: &PolicyConfig) -> Result<(), Failure> {
+    let names = locations::names(meta).map_err(err)?;
+    let fallback = policy_store::fallback(meta).map_err(err)?;
+    print_default_policy(config, fallback.as_ref(), &names);
+    Ok(())
+}
+
+fn set_default_policy(
     meta: &Arc<Meta>,
     parts: PartArgs,
     fallback: Option<String>,
     fallback_at: Vec<String>,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let (version, before) = policy_store::snapshot(meta).map_err(err)?;
-    let names = locations::names(meta).map_err(err)?;
-    let current = policy_store::fallback(meta).map_err(err)?;
     if parts.is_empty() && fallback.is_none() && fallback_at.is_empty() {
-        print_fs_level(&before, current.as_ref(), &names);
-        return Ok(());
+        return Err("没有给出要改的部分，见 policy set --help；现在的值看 policy show".into());
     }
+    let (version, before) = policy_store::snapshot(meta).map_err(err)?;
+    let current = policy_store::fallback(meta).map_err(err)?;
     let mut after = before.clone();
-    let mut fs_level = after.fs_level.clone();
-    edit_parts(meta, &mut after, &mut fs_level, &parts)?;
-    after.fs_level = fs_level;
+    let mut default_policy = after.default_policy.clone();
+    edit_parts(meta, &mut after, &mut default_policy, &parts)?;
+    after.default_policy = default_policy;
     let fallback = if fallback_at.is_empty() {
         fallback
             .map(|v| match v.trim() {
@@ -530,9 +605,7 @@ pub(crate) fn policy(
         return Ok(());
     }
     let (_, now) = policy_store::snapshot(meta).map_err(err)?;
-    let fb = policy_store::fallback(meta).map_err(err)?;
-    print_fs_level(&now, fb.as_ref(), &names);
-    Ok(())
+    show_default_policy(meta, &now)
 }
 
 /// 第 `number` 个 `--clause`。
@@ -611,7 +684,7 @@ fn requirement_id(config: &PolicyConfig, name: &str) -> Result<RequirementId, Fa
         .id)
 }
 
-pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(), Failure> {
+fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(), Failure> {
     let names = locations::names(meta).map_err(err)?;
     let (version, before) = policy_store::snapshot(meta).map_err(err)?;
     let (change, dry_run) = match cmd {
@@ -669,7 +742,7 @@ pub(crate) fn requirement(meta: &Arc<Meta>, cmd: RequirementCommand) -> Result<(
                 dry_run,
             )
         }
-        RequirementCommand::Rm { name, dry_run } => (
+        RequirementCommand::Remove { name, dry_run } => (
             ConfigChange::DeleteRequirement(requirement_id(&before, &name)?),
             dry_run,
         ),
@@ -691,19 +764,19 @@ fn binding_at(config: &PolicyConfig, number: usize) -> Result<&Binding, Failure>
         })
 }
 
-pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failure> {
+fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failure> {
     let names = locations::names(meta).map_err(err)?;
     let (version, before) = policy_store::snapshot(meta).map_err(err)?;
     let (after, dry_run) = match cmd {
         BindingCommand::List => {
             if before.bindings.is_empty() {
-                println!("还没有绑定：所有文件都用文件系统级设置");
+                println!("还没有绑定：所有文件都用默认策略");
             }
             let (hits, unmatched) = policy_preview::binding_hits(meta, &before).map_err(err)?;
             for (i, b) in before.bindings.iter().enumerate() {
                 print_binding(&before, i, b, hits.get(i).copied(), &names);
             }
-            println!("一条都没命中、全部用文件系统级设置的文件：{unmatched} 个");
+            println!("一条都没命中、全部用默认策略的文件：{unmatched} 个");
             return Ok(());
         }
         BindingCommand::Add {
@@ -746,7 +819,7 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
                 .map_err(err)?;
             (after, dry_run)
         }
-        BindingCommand::Mv {
+        BindingCommand::Move {
             number,
             to,
             dry_run,
@@ -761,7 +834,7 @@ pub(crate) fn binding(meta: &Arc<Meta>, cmd: BindingCommand) -> Result<(), Failu
                 .map_err(err)?;
             (after, dry_run)
         }
-        BindingCommand::Rm { number, dry_run } => {
+        BindingCommand::Remove { number, dry_run } => {
             let id = binding_at(&before, number)?.id;
             let after = before
                 .apply(&ConfigChange::DeleteBinding(id))

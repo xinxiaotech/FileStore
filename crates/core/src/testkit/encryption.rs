@@ -86,7 +86,7 @@ impl World {
         let options = Options {
             max_object_size: 4096,
             memory_cache_bytes: 0,
-            gc_grace: Duration::from_secs(60),
+            reclaim_grace: Duration::from_secs(60),
             ..Options::default()
         };
         let layer = DataLayer::new(
@@ -492,7 +492,7 @@ fn without_the_master_key_a_location_waits_and_nothing_is_called_damaged() {
         r.missing.is_empty() && r.corrupt.is_empty() && r.lost.is_empty(),
         "{r:?}"
     );
-    assert!(r.unreachable > 0 && r.repaired == 0);
+    assert!(r.unreachable > 0 && r.quarantined_count == 0);
     // 另一份没有加密的照样读得到。
     w.assert_reads(&all);
     let id = w.r().meta.wanted_masters();
@@ -531,7 +531,7 @@ fn swapped_changed_and_foreign_files_are_damaged_copies_and_get_repaired() {
     w.assert_reads(&all);
     let r = w.r().layer.check().unwrap();
     assert_eq!((r.corrupt.len(), r.lost.len()), (4, 0), "{r:?}");
-    assert_eq!(r.repaired, 4);
+    assert_eq!(r.quarantined_count, 4);
 }
 
 /// 旧的元数据库（启用加密之前、换密钥之前的）说的名字下已经没有文件了：靠存储位置上的密钥文件和别的
@@ -565,7 +565,7 @@ fn an_old_database_finds_copies_that_were_rewritten_after_it() {
         w.assert_reads(&all);
         let r = w.r().layer.check().unwrap();
         assert!(
-            r.missing.is_empty() && r.lost.is_empty() && r.repaired == 0,
+            r.missing.is_empty() && r.lost.is_empty() && r.quarantined_count == 0,
             "{r:?}"
         );
         assert!(w.r().layer.recovery_hold().unwrap().is_none());
@@ -755,7 +755,7 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     let mut w = World::new(1);
     let at = |n: &str| w.dir.path().join(n);
     assert!(!snapshot::backup(&w.r().meta, &at("before.db"), false).unwrap());
-    Meta::verify(&at("before.db")).unwrap();
+    Meta::check(&at("before.db")).unwrap();
     let master = w.master();
     w.add("a", true);
     let all = vec![w.write(1, 5000)];
@@ -763,7 +763,7 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     assert!(snapshot::backup(&w.r().meta, &at("sealed"), false).unwrap());
     assert!(!snapshot::backup(&w.r().meta, &at("plain.db"), true).unwrap());
     assert!(snapshot::backup(&w.r().meta, &at("sealed"), false).is_err());
-    Meta::verify(&at("plain.db")).unwrap();
+    Meta::check(&at("plain.db")).unwrap();
     assert!(snapshot::is_encrypted_backup(&at("sealed")).unwrap());
     let none = Unlock::default();
     let mine = Unlock {
@@ -772,7 +772,7 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     };
     let e = snapshot::restore_backup(&at("sealed"), &at("r.db"), &none).unwrap_err();
     assert!(matches!(e, RecoverError::NeedsMaster(..)), "{e}");
-    snapshot::verify_backup(&at("sealed"), &at("sealed"), &mine).unwrap();
+    snapshot::check_backup(&at("sealed"), &at("sealed"), &mine).unwrap();
     // 现在的元数据库是别的版本的程序的：不用它，也不动它，还没写回的 WAL 也留着。
     let version = |v: i64| {
         let set = format!("PRAGMA user_version={v}");
@@ -786,14 +786,14 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     version(crate::meta::SCHEMA_VERSION);
     let read = || old.clone().map(|f| std::fs::read(f).ok());
     let before = read();
-    snapshot::verify_backup(&at("sealed"), &old[0], &mine).unwrap();
+    snapshot::check_backup(&at("sealed"), &old[0], &mine).unwrap();
     assert!(read() == before);
     // 改过一个字节就不能用。
     let mut bytes = std::fs::read(at("sealed")).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 1;
     std::fs::write(at("bad"), bytes).unwrap();
-    let e = snapshot::verify_backup(&at("bad"), &at("bad"), &mine).unwrap_err();
+    let e = snapshot::check_backup(&at("bad"), &at("bad"), &mine).unwrap_err();
     assert!(matches!(e, RecoverError::Other(_)), "{e}");
     snapshot::restore_backup(&at("sealed"), &w.dir.path().join("fs2.db"), &mine).unwrap();
     w.stop();

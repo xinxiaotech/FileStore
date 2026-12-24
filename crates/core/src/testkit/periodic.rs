@@ -1,5 +1,5 @@
 //! 定期检查：每轮只读最后核对时间早于周期的副本（从来没核对过的也算），最久没核对的先查；
-//! 周期按存储位置、文件系统级、内置默认逐层取；离线的存储位置这一轮跳过；只看了一部分，
+//! 周期按存储位置、整个文件系统、内置默认逐层取；离线的存储位置这一轮跳过；只看了一部分，
 //! 只让存储位置暂停、不解除；被取消时不修复。
 
 use std::collections::BTreeSet;
@@ -129,13 +129,13 @@ fn the_period_comes_from_the_location_then_the_file_system_then_the_default() {
     set_verified(&m, o, b, ten_days_ago);
     // 内置默认 30 天：都没到期。
     assert_eq!(round(&m).1, BTreeSet::new());
-    // 文件系统级 7 天：都到期。
+    // 整个文件系统 7 天：都到期。
     periodic::set_global(&m.meta, Some(CheckEvery::Every(7 * DAY))).unwrap();
     assert_eq!(m.layer.periodic_due().unwrap().count, 2);
     // A 自己不定期检查：只查 B。
     crate::locations::set_check_every(&m.meta, "loc0", Some(CheckEvery::Off)).unwrap();
     assert_eq!(round(&m).1, BTreeSet::from([(o, b)]));
-    // 文件系统级不定期检查、A 自己 7 天：只查 A。
+    // 整个文件系统不定期检查、A 自己 7 天：只查 A。
     periodic::set_global(&m.meta, Some(CheckEvery::Off)).unwrap();
     crate::locations::set_check_every(&m.meta, "loc0", Some(CheckEvery::Every(7 * DAY))).unwrap();
     assert_eq!(round(&m).1, BTreeSet::from([(o, a)]));
@@ -156,7 +156,7 @@ fn offline_locations_are_skipped_and_checked_after_they_come_back() {
     assert_eq!((due.count, due.offline_count), (2, 2));
     let (r, read) = round(&m);
     assert_eq!(read, objs.iter().map(|o| (*o, a)).collect());
-    assert_eq!(r.unreachable, 0, "离线的不读，也不算接入不上");
+    assert_eq!(r.unreachable, 0, "离线的不读，也不算读不到");
     m.set_offline(1, false);
     assert_eq!(round(&m).1, objs.iter().map(|o| (*o, b)).collect());
 }
@@ -175,10 +175,10 @@ fn a_round_repairs_like_a_check_but_not_when_cancelled() {
         .layer
         .periodic_check_with(&mut |done, total| done + 1 < total)
         .unwrap();
-    assert!(r.cancelled && r.repaired == 0);
+    assert!(r.cancelled && r.quarantined_count == 0);
     assert!(m.quarantined().is_empty());
     let (r, _) = round(&m);
-    assert_eq!((r.corrupt.len(), r.repaired), (1, 1));
+    assert_eq!((r.corrupt.len(), r.quarantined_count), (1, 1));
     assert_eq!(
         m.quarantined().into_iter().collect::<Vec<_>>(),
         [((o, bad), QuarantineReason::Corrupt)]
@@ -205,7 +205,10 @@ fn a_round_can_pause_repair_but_never_lifts_a_pause() {
         .collect();
     // 一轮里 A 上 12 份都丢失：暂停，一份也不隔离。
     let (r, _) = round(&m);
-    assert_eq!((r.missing.len(), r.repaired, r.paused), (12, 0, vec![a]));
+    assert_eq!(
+        (r.missing.len(), r.quarantined_count, r.paused),
+        (12, 0, vec![a])
+    );
     assert!(m.layer.repair_paused_at(a).unwrap());
     // 文件放回去之后的一轮都通过了，也不解除暂停：它只看了一部分（这里是全部，规则一样）。
     for (o, d) in files {
@@ -238,7 +241,7 @@ fn a_bad_due_replica_is_judged_on_all_replicas_of_its_object() {
     let (r, read) = round(&m);
     // B 也读了：object 没有丢失，A 被隔离。
     assert!(r.lost.is_empty(), "{r:?}");
-    assert_eq!((r.corrupt.len(), r.repaired, r.good), (1, 1, 1));
+    assert_eq!((r.corrupt.len(), r.quarantined_count, r.good), (1, 1, 1));
     // A 的核对时间也变了：清空了。
     assert_eq!(read, BTreeSet::from([(o, a), (o, b)]));
     assert_eq!(m.verified_times()[&(o, a)], None);

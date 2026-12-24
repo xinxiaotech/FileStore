@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::measure::{MIB, Stop, Target, measure};
-use super::{Limits, Options, Range, SpeedReport, Speeds, plan, test_location};
+use super::{BenchmarkReport, Limits, Options, Range, Speeds, plan, test_location};
 use crate::data::DataError;
 use crate::locations::{LiveLocations, LocationRecord, list};
 use crate::meta::Meta;
@@ -18,10 +18,10 @@ use crate::reserve::size_text;
 use crate::storage::LocationId;
 
 /// 临时子目录名字的开头。
-const PREFIX: &str = ".filestore-speed-test-";
+const PREFIX: &str = ".filestore-benchmark-";
 /// 正在用的（或崩溃后留下的）临时子目录：上级目录的 inode 编号和名字。
-const LEFT_KEY: &str = "speed_test_dir";
-const COMMIT_KEY: &str = "speed_test_commit";
+const LEFT_KEY: &str = "benchmark_dir";
+const COMMIT_KEY: &str = "benchmark_commit";
 
 /// 一次目录测速只能有一个在做：留下的子目录只记得住一个。
 static ONE: Mutex<()> = Mutex::new(());
@@ -189,7 +189,7 @@ pub struct DirReport {
     pub cached: bool,
     pub stopped: Option<String>,
     /// 放了副本的各个存储位置：名字，直接测的结果或没测成的原因。
-    pub locations: Vec<(String, Result<SpeedReport, String>)>,
+    pub locations: Vec<(String, Result<BenchmarkReport, String>)>,
     /// 元数据库落盘一次几毫秒（取中间值）。
     pub commit_ms: Range,
 }
@@ -208,7 +208,7 @@ impl DirReport {
         for (name, r) in &self.locations {
             out.push(format!("直接在存储位置 {name} 上："));
             match r {
-                Ok(SpeedReport {
+                Ok(BenchmarkReport {
                     result: Some(r), ..
                 }) => {
                     out.extend(r.speeds.lines().iter().map(indent));
@@ -478,7 +478,7 @@ pub fn test_os_dir(
     if m.cached {
         out.push("  读的速度可能来自系统缓存，比盘实际的快".into());
     } else {
-        out.push("  挂载点里的目录，读的数据可能还在常驻进程那一边的系统缓存里".into());
+        out.push("  挂载点里的目录，读的数据可能还在服务那一边的系统缓存里".into());
     }
     if let Some(why) = stopped {
         out.push(format!("  只测完 {} 轮就停下了：{why}", m.rounds.len()));

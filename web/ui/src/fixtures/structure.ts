@@ -132,7 +132,7 @@ const file = (b: BlobFixture, mtime: number): FileEntry => ({ name: b.detail.nam
 const T = Date.UTC(2024, 9, 3)
 
 /**
- * 有存储结构的示意文件：没有文件标签，策略全部来自文件系统级设置（预期位置“保留”：两块机械硬盘各一份）。
+ * 有存储结构的示意文件：没有文件标签，策略全部来自默认策略（持久副本要求“保留”：两块机械硬盘各一份）。
  * /照片 下的两个是从别的目录移进来的：新文件规则只在创建时生效，所以没有 /照片 给的“重要度=高”。
  * 副本只在外置盘 Seagate-4T 和外置盘 WD-8T（离线）上。放置状态和文件的状态按最差的 object 算。
  */
@@ -147,9 +147,9 @@ function make(name: string, path: string, size: number, cond: Spec['cond'], rati
     structure: b.structure,
     fileTags: [],
     policy: [
-      { part: '预期位置', value: '保留', from: '文件系统级设置' },
+      { part: '持久副本要求', value: '保留', from: '默认策略' },
       { part: '保底份数', value: '1 份', from: '内置默认' },
-      { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '文件系统级设置' },
+      { part: '读策略', value: '读缓存 SSD 一份 · 7 天', from: '默认策略' },
       { part: '写策略', value: '同时写全部', from: '内置默认' },
       { part: '存储形态', value: 'object 最大 8 MiB', from: '内置默认' },
     ],

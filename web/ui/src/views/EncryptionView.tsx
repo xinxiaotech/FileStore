@@ -44,7 +44,7 @@ export function EncryptionView(p: EncryptionViewProps) {
             <div className="stack" style={{ gap: 12 }}>
               <span>需要两样：<b>主密钥的备份</b>，和放着数据的盘。</span>
               <span className="muted">在新机器上运行，按提示输入主密钥：</span>
-              <span className="mono" style={{ overflowWrap: 'anywhere' }}>filestore metadata recover --from 存储位置的目录</span>
+              <span className="mono" style={{ overflowWrap: 'anywhere' }}>filestore metadata snapshot restore --from 存储位置的目录</span>
               <span className="muted">元数据库还在、只是这台机器上没有主密钥的，在这一页导入就行。</span>
             </div>
           </Card>

@@ -35,10 +35,10 @@ impl Refound {
     }
 }
 
-/// 这些结论里没有好副本、也没有接入不上的副本的 object：再找不到就要判为丢失的。
+/// 这些结论里没有好副本、也没有读不到的副本的 object：再找不到就要判为丢失的。
 ///
-/// 恢复保护期间（`stale`）副本表是旧的，找得更宽：有一份副本丢失的（多半是搬走了），和没有一份当下
-/// 通过的（哪怕有接入不上的）都找。
+/// 恢复后保护期间（`stale`）副本表是旧的，找得更宽：有一份副本丢失的（多半是搬走了），和没有一份当下
+/// 通过的（哪怕有读不到的）都找。
 fn wanted(found: &[Found], stale: bool) -> Vec<(ObjectId, u64, Checksum)> {
     let mut settled: BTreeSet<ObjectId> = BTreeSet::new();
     let mut missing: BTreeSet<ObjectId> = BTreeSet::new();
@@ -51,7 +51,7 @@ fn wanted(found: &[Found], stale: bool) -> Vec<(ObjectId, u64, Checksum)> {
                 missing.insert(f.object);
             }
             ReplicaCheck::Corrupt => {}
-            // 接入不上：平常不下结论，也就不用找。
+            // 读不到：平常不下结论，也就不用找。
             _ if !stale => {
                 settled.insert(f.object);
             }
@@ -74,7 +74,7 @@ impl DataLayer {
     /// 核对通过的结论加进 `found`。每找一个 object 之前调用 `progress(已找的个数, 要找的个数)`，
     /// 它返回假就停下。
     ///
-    /// 待启用的存储位置不找：启用之前什么都不用它。那里有没有不知道，按没找过算，恢复保护因此等到
+    /// 待启用的存储位置不找：启用之前什么都不用它。那里有没有不知道，按没找过算，恢复后保护因此等到
     /// 它启用（或用户解除）。
     pub(super) fn find_elsewhere(
         &self,
@@ -158,7 +158,7 @@ impl DataLayer {
             )?;
             let claimed: Option<bool> = tx
                 .query_row(
-                    "SELECT claimed FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    "SELECT claimed FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     file,
                     |r| r.get(0),
                 )
@@ -167,7 +167,7 @@ impl DataLayer {
                 return Ok(false);
             }
             tx.execute(
-                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                 file,
             )?;
             tx.execute(

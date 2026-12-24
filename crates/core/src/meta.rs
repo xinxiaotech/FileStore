@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本，记在 `user_version` 里。改了表结构、或者里面存的内容的写法就加一，从不减小。
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// 写在文件开头的 `application_id`：是 FileStore 的元数据库。别的程序的库版本号可能碰巧一样。
 const APPLICATION_ID: i64 = i64::from_be_bytes(*b"\0\0\0\0FSMD");
@@ -197,7 +197,7 @@ CREATE TABLE binding(
     binding_id INTEGER PRIMARY KEY AUTOINCREMENT,
     position INTEGER NOT NULL,
     condition TEXT NOT NULL,
-    expected_placement INTEGER,
+    durable_requirement INTEGER,
     min_copies INTEGER,
     count_by TEXT,
     read_set INTEGER NOT NULL DEFAULT 0,
@@ -208,9 +208,9 @@ CREATE TABLE binding(
     write_cache INTEGER,
     write_ttl INTEGER
 );
-CREATE TABLE fs_level_settings(
+CREATE TABLE default_policy(
     id INTEGER PRIMARY KEY CHECK(id = 1),
-    expected_placement INTEGER,
+    durable_requirement INTEGER,
     min_copies INTEGER,
     count_by TEXT,
     read_set INTEGER NOT NULL DEFAULT 0,
@@ -221,7 +221,7 @@ CREATE TABLE fs_level_settings(
     write_cache INTEGER,
     write_ttl INTEGER
 );
-CREATE TABLE gc_queue(
+CREATE TABLE reclaim_queue(
     object_id BLOB NOT NULL,
     location_id BLOB NOT NULL,
     due_at INTEGER NOT NULL,
@@ -329,7 +329,7 @@ pub(crate) fn copy_database(c: &Connection, dest: &Path) -> Result<(), DataError
 /// 创建文件系统时不指定 tile 大小用的。
 pub const DEFAULT_TILE_SIZE: u64 = 64 * 1024 * 1024;
 
-/// 读 `param` 表里的一项（文件系统级的设置、记着的时间等）。
+/// 读 `param` 表里的一项（整个文件系统的设置、记着的时间等）。
 pub(crate) fn param(c: &Connection, key: &str) -> Result<Option<String>, DataError> {
     Ok(c.prepare_cached("SELECT value FROM param WHERE key=?1")?
         .query_row([key], |r| r.get(0))
@@ -608,11 +608,11 @@ impl Meta {
 
     /// 检查 `path` 是不是一个完整的元数据库：这个程序打得开、通过完整性检查、已经创建过文件系统。不改动它
     /// 和它的 WAL（有 WAL 时 SQLite 可能在旁边建一个 -shm）。
-    pub fn verify(path: &Path) -> Result<(), DataError> {
+    pub fn check(path: &Path) -> Result<(), DataError> {
         Self::check_connection(&crate::recovery::open_untouched(path)?)
     }
 
-    /// 同 [`Meta::verify`]，用已经打开的连接。
+    /// 同 [`Meta::check`]，用已经打开的连接。
     pub(crate) fn check_connection(c: &Connection) -> Result<(), DataError> {
         usable_version(c)?;
         let check: String = c
@@ -938,7 +938,7 @@ mod tests {
             let target = dir.path().join("restored.db");
             for e in [
                 Meta::open(&path).map(drop).unwrap_err().to_string(),
-                Meta::verify(&path).unwrap_err().to_string(),
+                Meta::check(&path).unwrap_err().to_string(),
                 crate::recovery::restore(&path, &target).unwrap_err(),
             ] {
                 assert!(e.contains(says), "{version}：{e}");
@@ -963,7 +963,7 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             for e in [
                 Meta::open(&path).map(drop).unwrap_err().to_string(),
-                Meta::verify(&path).unwrap_err().to_string(),
+                Meta::check(&path).unwrap_err().to_string(),
             ] {
                 assert!(e.contains("不是 FileStore 的元数据库"), "{version}：{e}");
             }

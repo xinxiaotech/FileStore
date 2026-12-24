@@ -327,11 +327,11 @@ pub fn call(
 ) -> Result<(), String> {
     let stream = TcpStream::connect(&ep.addr).map_err(|e| {
         format!(
-            "常驻进程在运行，但连不上它（{}）：{e}。它可能刚退出，稍后再试",
+            "服务（serve 或 mount）在运行，但连不上它（{}）：{e}。它可能刚退出，稍后再试",
             ep.addr
         )
     })?;
-    let io_err = |e: io::Error| format!("和常驻进程通信失败：{e}");
+    let io_err = |e: io::Error| format!("和运行中的服务通信失败：{e}");
     {
         let mut w = BufWriter::new(&stream);
         writeln!(w, "{MAGIC} {}", ep.token).map_err(io_err)?;
@@ -375,7 +375,7 @@ pub fn call(
                     Err(message)
                 };
             }
-            _ => return Err("常驻进程的回应无法理解".into()),
+            _ => return Err("服务的回应无法理解".into()),
         }
     }
 }

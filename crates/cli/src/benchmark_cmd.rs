@@ -1,4 +1,4 @@
-//! 测速的命令：`location speed-test`（直接测一个存储位置）和 `file speed-test`（经过整个文件系统，
+//! 测速的命令：`location benchmark`（直接测一个存储位置）和 `file benchmark`（经过整个文件系统，
 //! 或者测这台机器上的一个普通目录）。
 
 use std::io::Write;
@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use filestore_core::benchmark::{self, BenchmarkReport, BenchmarkResult, Options, dir};
 use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::DataLayer;
 use filestore_core::events::Events;
 use filestore_core::locations::{self, LiveLocations};
 use filestore_core::meta::Meta;
 use filestore_core::naming::Fs;
-use filestore_core::speed::{self, Options, SpeedReport, SpeedResult, dir};
 use filestore_core::storage::LocationId;
 use filestore_core::tasks::{Kind, Tasks};
 
@@ -45,7 +45,7 @@ fn interrupted() -> Result<Arc<AtomicBool>, Failure> {
 }
 
 /// 一次有结果的测速，写成几行。
-fn write_result(r: &SpeedResult, out: &mut dyn Write) -> std::io::Result<()> {
+fn write_result(r: &BenchmarkResult, out: &mut dyn Write) -> std::io::Result<()> {
     for line in r.speeds.lines() {
         writeln!(out, "{line}")?;
     }
@@ -78,12 +78,12 @@ pub(crate) fn location_in_daemon(
     wait: NoWait,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    if !yes && let Some(q) = speed::question(live, name) {
+    if !yes && let Some(q) = benchmark::question(live, name) {
         return Err(ask(&q));
     }
-    let s = speed::submit(tasks, layer, live, events, name, yes).map_err(|e| e.to_string())?;
-    if follow(tasks, s, Kind::SpeedTest, wait.no_wait, out)?.is_some()
-        && let Some(r) = speed::last(meta, id_of(meta, name)?).map_err(|e| e.to_string())?
+    let s = benchmark::submit(tasks, layer, live, events, name, yes).map_err(|e| e.to_string())?;
+    if follow(tasks, s, Kind::Benchmark, wait.no_wait, out)?.is_some()
+        && let Some(r) = benchmark::last(meta, id_of(meta, name)?).map_err(|e| e.to_string())?
     {
         write_result(&r, out).map_err(|e| e.to_string())?;
     }
@@ -93,14 +93,14 @@ pub(crate) fn location_in_daemon(
 /// `--last`：只看记下的，不接入存储位置。
 pub(crate) fn print_last(db: &Option<PathBuf>, name: &str) -> Result<(), Failure> {
     let meta = open_meta(db, true)?;
-    match speed::last(&meta, id_of(&meta, name)?).map_err(|e| e.to_string())? {
+    match benchmark::last(&meta, id_of(&meta, name)?).map_err(|e| e.to_string())? {
         Some(r) => {
             let ago = crate::commands::ago(SystemClock.now().0, r.at_ms);
             println!("上次测速（{ago}）：");
             write_result(&r, &mut std::io::stdout().lock()).map_err(|e| e.to_string())
         }
         None => {
-            println!("{name} 还没有测过速：filestore location speed-test {name}");
+            println!("{name} 还没有测过速：filestore location benchmark {name}");
             Ok(())
         }
     }
@@ -110,13 +110,13 @@ pub(crate) fn print_last(db: &Option<PathBuf>, name: &str) -> Result<(), Failure
 pub(crate) fn location_here(db: &Option<PathBuf>, name: &str, yes: bool) -> Result<(), Failure> {
     let o = open_all(db, Need::Data)?;
     let id = id_of(&o.meta, name)?;
-    if !yes && let Some(q) = speed::question(&o.live, name) {
+    if !yes && let Some(q) = benchmark::question(&o.live, name) {
         return Err(ask(&q));
     }
     let stop = interrupted()?;
     eprintln!("正在测 {name}，一般不到一分钟。按 Ctrl-C 停下并清理");
     let mut told = told(|line| eprintln!("  {line}"));
-    let r = speed::test_location(
+    let r = benchmark::test_location(
         &o.layer,
         &o.live,
         id,
@@ -129,7 +129,7 @@ pub(crate) fn location_here(db: &Option<PathBuf>, name: &str, yes: bool) -> Resu
     )
     .map_err(|e| e.to_string())?;
     match r {
-        SpeedReport {
+        BenchmarkReport {
             result: Some(r), ..
         } => write_result(&r, &mut std::io::stdout().lock()).map_err(|e| e.to_string()),
         r => Err(r.message()),
@@ -179,7 +179,7 @@ pub(crate) fn dir_in_daemon(
         live,
         dir,
         yes,
-        &|| speed::copying(tasks),
+        &|| benchmark::copying(tasks),
         out,
         &mut |what, done, total| {
             told(what, done, total);

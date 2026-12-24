@@ -126,7 +126,7 @@ export function AddLocationFlow({ onAdded, onClose }: { onAdded: (id?: string) =
     } catch (e) {
       setBusy(false)
       setError(errorText(e))
-      if (!open.current) notify('bad', failText(`添加“${name}”没有成功`, e))
+      if (!open.current) notify('bad', failText(`添加“${name}”失败`, e))
       return
     }
     // 标签另外设置：添加已经成功，设不上也不算添加失败。还没有启用，所以不会先按没有标签的放数据。

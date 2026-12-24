@@ -2,7 +2,7 @@ import { size } from '../format'
 import type { Tag } from './tag'
 import type { Duration, SizeValue } from './units'
 
-/** 放置策略页的数据形状：绑定、副本要求、文件系统级设置、新文件规则。 */
+/** 放置策略页的数据形状：绑定、副本要求、默认策略、新文件规则。 */
 
 /** 份数：一个数字，或“全部”（all）。“全部”在副本要求条目里是符合条件的每个存储位置各一份，在保底份数、同时写几份持久副本里是能达到的上限。 */
 export type Count = number | 'all'
@@ -35,21 +35,21 @@ export interface ReplicaRequirementClause {
 /** 条目本身：份数、选择器、分散键，不带“现在匹配到谁”。 */
 export type Clause = Pick<ReplicaRequirementClause, 'n' | 'selector' | 'named' | 'spreadBy'>
 
-/** 起了名字的一组条目，被预期位置、读缓存、写缓存引用。 */
+/** 起了名字的一组条目，被持久副本要求、读缓存、写缓存引用。 */
 export interface ReplicaRequirement {
   name: string
   clauses: ReplicaRequirementClause[]
-  /** 被哪些地方引用，例如“第 2 条 · 预期位置”“文件系统级设置 · 读缓存”。 */
+  /** 被哪些地方引用，例如“第 2 条 · 持久副本要求”“默认策略 · 读缓存”。 */
   usedBy: string[]
 }
 
 /**
  * 策略的五个部分，每部分是放在表格一格里的短摘要（十来个字，例如“只写写缓存 SSD 一份”），完整设置在编辑区里看。
- * 绑定里没有给出的部分是 undefined，由排在后面的绑定或文件系统级设置决定。
+ * 绑定里没有给出的部分是 undefined，由排在后面的绑定或默认策略决定。
  */
 export interface PolicyParts {
-  /** 预期位置：副本要求的名字；副本要求还不能起名字时是它的短摘要，例如“2 份，按 disk 分散”。 */
-  placement?: string
+  /** 持久副本要求：副本要求的名字；副本要求还不能起名字时是它的短摘要，例如“2 份，按 disk 分散”。 */
+  durable?: string
   /** 保底份数的短摘要，例如“2 份，按 disk 计”。 */
   minCopies?: string
   /** 读策略的短摘要。 */
@@ -68,26 +68,26 @@ export interface BindingRow {
   /** 带着符合条件的标签的文件数。 */
   fileCount: number
   /**
-   * 预期位置是否达成；这条绑定没有设置预期位置时为 null。
+   * 持久副本要求是否达成；这条绑定没有设置持久副本要求时为 null。
    * 副本在离线或需要处理的存储位置上仍算达成，但单独标为“部分暂不可用”。后端还没有时不给。
    */
   placement?: null | { state: 'met' } | { state: 'met-unavailable'; files: number } | { state: 'unmet'; files: number }
 }
 
-/** 文件系统级设置的五部分：都有值，只有存储形态在后端还没有时不给。 */
-export type FsLevelParts = Required<Omit<PolicyParts, 'form'>> & Pick<PolicyParts, 'form'>
+/** 默认策略的五部分：都有值，只有存储形态在后端还没有时不给。 */
+export type DefaultPolicyParts = Required<Omit<PolicyParts, 'form'>> & Pick<PolicyParts, 'form'>
 
-/** 文件系统级设置。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
-export interface FsLevelSettings {
-  parts: FsLevelParts
+/** 默认策略。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
+export interface DefaultPolicy {
+  parts: DefaultPolicyParts
   fromBuiltin: (keyof PolicyParts)[]
-  /** 内置默认的值：文件系统级设置不设置某一部分时用它。 */
-  builtin: FsLevelParts
+  /** 内置默认的值：默认策略不设置某一部分时用它。 */
+  builtin: DefaultPolicyParts
   /** 五部分都来自这里的文件数（没有任何绑定命中）；后端还没有时不给。 */
   fileCount?: number
   /** 这个和各条绑定的文件数是多久以前数的，例如“3 分钟前”；现数的不给。 */
   filesAgo?: string | null
-  /** 备用存储位置：预期位置和写缓存凑不够保底份数时临时放副本的地方。selector 空、也没有 named 表示不用；named 是点名的；matched 是它现在匹配到的存储位置。后端还没有时不给。 */
+  /** 备用存储位置：持久副本要求和写缓存凑不够保底份数时临时放副本的地方。selector 空、也没有 named 表示不用；named 是点名的；matched 是它现在匹配到的存储位置。后端还没有时不给。 */
   fallback?: { selector: string; named?: NamedLocation[]; matched: string[] }
   /** 现在放在备用存储位置上的副本：object 数和字节数；没有时为 null。 */
   onFallback: { objectCount: number; bytes: number; ago?: string | null } | null
@@ -113,9 +113,9 @@ export interface NewFileRules {
 /** 正在编辑的绑定。五个部分各有一个开关：关着表示这条绑定不管这一部分。 */
 export interface BindingDraft {
   condition: Tag[]
-  setPlacement: boolean
-  /** 预期位置用的副本要求的名字。 */
-  placement: string
+  setDurable: boolean
+  /** 持久副本要求用的副本要求的名字。 */
+  durable: string
   setMinCopies: boolean
   /** 保底份数，至少 1，没有“全部”。持久副本和缓存副本都算。 */
   minCopies: number
@@ -135,7 +135,7 @@ export interface BindingDraft {
   writeTtl: Duration
   setForm: boolean
   objectMax: SizeValue
-  /** 备用存储位置的选择器，只在编辑文件系统级设置时用；空、也没有点名表示不用。 */
+  /** 备用存储位置的选择器，只在编辑默认策略时用；空、也没有点名表示不用。 */
   fallback: string
   /** 备用存储位置点名的存储位置；不给就是按标签。空的是还没有选，不能保存。 */
   fallbackNamed?: NamedLocation[]
@@ -162,7 +162,7 @@ export interface PolicyPreview {
   later?: string
   /** 复制的目标空间够不够；不用复制时为 null。 */
   space: { ok: boolean; text: string } | null
-  /** 保存时能看出的矛盾，例如保底份数多于预期位置能凑出的份数；没有就是空。 */
+  /** 保存时能看出的矛盾，例如保底份数多于持久副本要求能凑出的份数；没有就是空。 */
   conflict?: string
 }
 
@@ -178,8 +178,8 @@ export interface PendingChange {
   error?: string
 }
 
-/** 现在先留着、以后才会回收的多余副本：在等哪些存储位置上线，是不是在等恢复保护结束。 */
+/** 现在先留着、以后才会回收的多余副本：在等哪些存储位置上线，是不是在等恢复后保护结束。 */
 export function laterText(l: { bytes: number; waiting: string[]; onHold: boolean }): string {
-  const until = [...(l.waiting.length > 0 ? [`${l.waiting.join('、')} 上线、每份副本都读得到`] : []), ...(l.onHold ? ['恢复保护结束'] : [])]
-  return `多余的副本里有 ${size(l.bytes)} 现在先留着，等${until.join('、')}之后才会回收。`
+  const until = [...(l.waiting.length > 0 ? [`${l.waiting.join('、')} 上线、每份副本都读得到`] : []), ...(l.onHold ? ['恢复后保护结束'] : [])]
+  return `多余的副本里有 ${size(l.bytes)} 现在先留着，等${until.join('、')}之后才移除。`
 }

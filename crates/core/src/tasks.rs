@@ -17,7 +17,7 @@ use std::time::Duration;
 use rusqlite::params;
 
 use crate::data::{
-    CheckReport, CompactReport, DataError, DataLayer, DropWaiting, DroppedReport, EvictReport,
+    CheckReport, CompactReport, DataError, DataLayer, DeleteWaiting, DroppedReport, EvictReport,
     HoldOutcome, ReclaimReport, ReconcileReport, ResumeReport,
 };
 use crate::events::Events;
@@ -36,7 +36,7 @@ pub enum Kind {
     Reclaim,
     Evict,
     Check,
-    /// 照常修复一个暂停了自动修复的存储位置。要指定存储位置，不经 [`execute`] 执行。
+    /// 继续修复一个暂停了自动修复的存储位置。要指定存储位置，不经 [`execute`] 执行。
     ResumeRepair,
     /// 读到损坏之后的核对：常驻进程核对读取时读到损坏的副本的那些 object，按检查的规则修复。
     Recheck,
@@ -51,9 +51,9 @@ pub enum Kind {
     Snapshot,
     /// 不等了，直接删：把等一个存储位置上线、好确认完好的副本不等就删。只由用户开始，要带上看过的是
     /// 哪一批，不经 [`execute`] 执行。
-    DropWaiting,
-    /// 存储位置测速（见 [`crate::speed`]）。只由用户开始，要指定存储位置，不经 [`execute`] 执行。
-    SpeedTest,
+    DeleteWaiting,
+    /// 存储位置测速（见 [`crate::benchmark`]）。只由用户开始，要指定存储位置，不经 [`execute`] 执行。
+    Benchmark,
     /// 重写副本：启用、停用加密或换了密钥之后，把已有的副本换成现在的方式。
     Rewrite,
 }
@@ -71,8 +71,8 @@ impl Kind {
             "compact" => Kind::Compact,
             "apply-rules" => Kind::ApplyRules,
             "snapshot" => Kind::Snapshot,
-            "drop-waiting" => Kind::DropWaiting,
-            "speed-test" => Kind::SpeedTest,
+            "delete-waiting" => Kind::DeleteWaiting,
+            "benchmark" => Kind::Benchmark,
             "rewrite" => Kind::Rewrite,
             _ => return None,
         })
@@ -90,42 +90,41 @@ impl Kind {
             Kind::Compact => "compact",
             Kind::ApplyRules => "apply-rules",
             Kind::Snapshot => "snapshot",
-            Kind::DropWaiting => "drop-waiting",
-            Kind::SpeedTest => "speed-test",
+            Kind::DeleteWaiting => "delete-waiting",
+            Kind::Benchmark => "benchmark",
             Kind::Rewrite => "rewrite",
         }
     }
 
-    /// 给人看的名字。常驻进程发起的调和叫“调和”，手动开始的叫“重新规划”。
-    pub fn label(self, origin: Origin) -> &'static str {
-        match (self, origin) {
-            (Kind::Reconcile, Origin::Manual) => "重新规划",
-            (Kind::Reconcile, Origin::Auto) => "调和",
-            (Kind::Reclaim, _) => "回收",
-            (Kind::Evict, _) => "淘汰缓存",
-            (Kind::Check, _) => "完整性检查",
-            (Kind::ResumeRepair, _) => "照常修复",
-            (Kind::Recheck, _) => "读到损坏之后的核对",
-            (Kind::PeriodicCheck, _) => "定期检查",
-            (Kind::Compact, _) => "整理",
-            (Kind::ApplyRules, _) => "对已有文件应用新文件规则",
-            (Kind::Snapshot, _) => "元数据库快照",
-            (Kind::DropWaiting, _) => "不等了，直接删",
-            (Kind::SpeedTest, _) => "测速",
-            (Kind::Rewrite, _) => "重写副本",
+    /// 给人看的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Reconcile => "调和",
+            Kind::Reclaim => "回收",
+            Kind::Evict => "淘汰缓存",
+            Kind::Check => "完整性检查",
+            Kind::ResumeRepair => "继续修复",
+            Kind::Recheck => "读到损坏之后的核对",
+            Kind::PeriodicCheck => "定期检查",
+            Kind::Compact => "整理",
+            Kind::ApplyRules => "对已有文件应用新文件规则",
+            Kind::Snapshot => "元数据库快照",
+            Kind::DeleteWaiting => "不等了，直接删",
+            Kind::Benchmark => "测速",
+            Kind::Rewrite => "重写副本",
         }
     }
 
     /// 能限速的任务：读写数据的（调和复制副本，检查类的读出副本，调和和淘汰缓存在删之前读出剩下的
     /// 副本核对）。回收只删东西，不限速；测速限了速就测不出来。
     pub fn limitable(self) -> bool {
-        !matches!(self, Kind::Reclaim | Kind::ApplyRules | Kind::SpeedTest)
+        !matches!(self, Kind::Reclaim | Kind::ApplyRules | Kind::Benchmark)
     }
 
     /// 不能限速的说明。
     fn not_limitable(self) -> DataError {
-        let label = self.label(Origin::Manual);
-        DataError::Invalid(if self == Kind::SpeedTest {
+        let label = self.label();
+        DataError::Invalid(if self == Kind::Benchmark {
             format!("{label}要量出能有多快，不能限速")
         } else {
             format!("{label}只删除东西，不读写数据，不能限速")
@@ -135,10 +134,10 @@ impl Kind {
     /// 排着的同一种任务能不能并成一次：对已有文件应用新文件规则每次带着用户挑选的改动，不等了直接删
     /// 带着看过的那一批，不能并。
     fn mergeable(self) -> bool {
-        !matches!(self, Kind::ApplyRules | Kind::DropWaiting)
+        !matches!(self, Kind::ApplyRules | Kind::DeleteWaiting)
     }
 
-    /// 同一组的任务不同时跑：检查、定期检查、照常修复和读到损坏之后的核对都会隔离副本、改暂停
+    /// 同一组的任务不同时跑：检查、定期检查、继续修复和读到损坏之后的核对都会隔离副本、改暂停
     /// 的状态，算一组。
     fn group(self) -> u8 {
         match self {
@@ -149,9 +148,9 @@ impl Kind {
             Kind::Compact => 4,
             Kind::ApplyRules => 5,
             Kind::Snapshot => 6,
-            Kind::DropWaiting => 7,
+            Kind::DeleteWaiting => 7,
             // 同时只测一个：两个一起测会互相影响。
-            Kind::SpeedTest => 8,
+            Kind::Benchmark => 8,
             Kind::Rewrite => 9,
         }
     }
@@ -190,7 +189,7 @@ pub struct Task {
     pub id: u64,
     pub kind: Kind,
     pub origin: Origin,
-    /// 同种任务里它针对什么（照常修复、不等了直接删的存储位置名）；没有是 `None`。
+    /// 同种任务里它针对什么（继续修复、不等了直接删的存储位置名）；没有是 `None`。
     pub target: Option<String>,
     /// 开始的时间（毫秒）。
     pub started_at_ms: u64,
@@ -447,7 +446,7 @@ pub struct Busy {
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}正在进行，等它结束", self.kind.label(self.origin))
+        write!(f, "{}正在进行，等它结束", self.kind.label())
     }
 }
 
@@ -471,8 +470,8 @@ pub enum Report {
     Compact(CompactReport),
     ApplyRules(crate::naming::ApplyReport),
     Snapshot(crate::snapshot::SnapshotReport),
-    DropWaiting(DroppedReport),
-    SpeedTest(crate::speed::SpeedReport),
+    DeleteWaiting(DroppedReport),
+    Benchmark(crate::benchmark::BenchmarkReport),
     Rewrite(crate::data::RewriteReport),
 }
 
@@ -488,8 +487,8 @@ impl Report {
             Report::Compact(r) => r.cancelled,
             Report::ApplyRules(r) => r.cancelled,
             Report::Snapshot(r) => r.cancelled,
-            Report::DropWaiting(r) => r.cancelled,
-            Report::SpeedTest(r) => r.result.is_none(),
+            Report::DeleteWaiting(r) => r.cancelled,
+            Report::Benchmark(r) => r.result.is_none(),
             Report::Rewrite(r) => r.cancelled,
         }
     }
@@ -523,7 +522,7 @@ impl Report {
             Report::Compact(r) => r.compacted + r.compressed + r.failed > 0,
             Report::ApplyRules(r) => r.applied > 0,
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
-            Report::Snapshot(_) | Report::DropWaiting(_) | Report::SpeedTest(_) => true,
+            Report::Snapshot(_) | Report::DeleteWaiting(_) | Report::Benchmark(_) => true,
             Report::Rewrite(r) => r.rewritten + r.damaged + r.failed > 0,
         }
     }
@@ -546,11 +545,11 @@ impl Report {
         match self {
             Report::ApplyRules(r) => r.message(),
             Report::Snapshot(r) => r.message(),
-            Report::DropWaiting(r) => format!("{cancelled}{}", r.message()),
-            Report::SpeedTest(r) => r.message(),
+            Report::DeleteWaiting(r) => format!("{cancelled}{}", r.message()),
+            Report::Benchmark(r) => r.message(),
             Report::Rewrite(r) => format!("{cancelled}{}", r.message()),
             Report::Reconcile(r) => format!(
-                "{cancelled}调和：检查 {}，复制 {}，移除 {}，未满足 {}，出错 {}{}",
+                "{cancelled}调和：看了 {} 个 object，复制 {}，移除 {}，未达成 {}，出错 {}{}",
                 r.checked,
                 r.copied,
                 r.removed,
@@ -562,13 +561,13 @@ impl Report {
             Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
-                "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}{}",
+                "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}{}",
                 r.checked,
                 r.earlier_note(),
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
-                r.repaired,
+                r.quarantined_count,
                 if r.restored > 0 {
                     format!("，{} 份被隔离的副本又通过核对，已恢复", r.restored)
                 } else {
@@ -579,23 +578,23 @@ impl Report {
                 paused_note(r)
             ),
             Report::Recheck(r) => format!(
-                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
+                "{cancelled}读到损坏之后核对 {} 份副本：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
-                r.repaired,
+                r.quarantined_count,
                 refound_note(r),
                 undecodable_note(r) + &lost_note(r),
                 paused_note(r)
             ),
             Report::PeriodicCheck(r) => format!(
-                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，接入不上 {}，隔离 {}{}{}{}",
+                "{cancelled}定期检查核对 {} 份副本：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}",
                 r.checked,
                 r.missing.len(),
                 r.corrupt.len(),
                 r.unreachable,
-                r.repaired,
+                r.quarantined_count,
                 refound_note(r),
                 undecodable_note(r) + &lost_note(r),
                 paused_note(r)
@@ -616,8 +615,8 @@ impl Report {
                 compressed_note(r)
             ),
             Report::ResumeRepair(r) => format!(
-                "{cancelled}照常修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
-                r.checked, r.repaired, r.fine, r.unrepairable, r.unreachable
+                "{cancelled}继续修复：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，读不到 {}",
+                r.checked, r.quarantined_count, r.fine, r.unrepairable, r.unreachable
             ),
         }
     }
@@ -681,9 +680,12 @@ fn lost_note(r: &CheckReport) -> String {
         );
     }
     match &r.hold {
-        Some(HoldOutcome::Lifted) => out += "；恢复之后的检查查过了全部存储位置，恢复保护解除",
+        Some(HoldOutcome::Released) => out += "；恢复之后的检查查过了全部存储位置，恢复后保护解除",
         Some(HoldOutcome::Waiting(names)) => {
-            out += &format!("；这些存储位置没有查全：{}，恢复保护还在", names.join("、"));
+            out += &format!(
+                "；这些存储位置没有查全：{}，恢复后保护还在",
+                names.join("、")
+            );
         }
         None => {}
     }
@@ -830,7 +832,7 @@ fn finish(
             interrupted,
             lost,
             message: if interrupted {
-                format!("常驻进程停止，被中断（{message}）")
+                format!("服务停止，被中断（{message}）")
             } else {
                 message
             },
@@ -986,7 +988,7 @@ fn load(meta: &Meta, mark: bool) -> Result<(u64, VecDeque<Finished>), DataError>
 }
 
 /// 常驻进程上次没有正常停止、任务没来得及记下结果时的说法。
-pub const INTERRUPTED_UNCLEAN: &str = "常驻进程没有正常停止，被中断";
+pub const INTERRUPTED_UNCLEAN: &str = "服务没有正常停止，被中断";
 
 fn record(st: &mut State, f: Finished) {
     st.finished.push_back(f);
@@ -1135,10 +1137,10 @@ impl Tasks {
         let (events, about) = (events.clone(), target.map(String::from));
         let job = move |task: &Task| {
             let result = work(&mut |done, total| task.progress(done, total));
-            let label = kind.label(Origin::Manual);
+            let label = kind.label();
             events.push(match (&result, &about) {
                 // 测速的结果里没有说是在测速。
-                (Ok(r @ Report::SpeedTest(_)), Some(t)) => format!("测速 {t}：{}", r.message()),
+                (Ok(r @ Report::Benchmark(_)), Some(t)) => format!("测速 {t}：{}", r.message()),
                 (Ok(r), Some(t)) => format!("{t}：{}", r.message()),
                 (Ok(r), None) => r.message(),
                 (Err(e), Some(t)) => format!("{label} {t} 失败：{e}"),
@@ -1165,7 +1167,7 @@ impl Tasks {
         self.start(events, kind, None, move |p| execute(&layer, kind, p))
     }
 
-    /// 照常修复一个存储位置：它没有暂停自动修复时拒绝。
+    /// 继续修复一个存储位置：它没有暂停自动修复时拒绝。
     pub fn start_resume_repair(
         &self,
         layer: &Arc<DataLayer>,
@@ -1182,16 +1184,18 @@ impl Tasks {
     }
 
     /// 不等存储位置 `name` 上线，直接删 `what` 说的那一批。
-    pub fn start_drop_waiting(
+    pub fn start_delete_waiting(
         &self,
         layer: &Arc<DataLayer>,
         events: &Arc<Events>,
         name: &str,
-        what: DropWaiting,
+        what: DeleteWaiting,
     ) -> Submitted {
         let layer = layer.clone();
-        self.start(events, Kind::DropWaiting, Some(name), move |p| {
-            layer.drop_waiting_with(&what, p).map(Report::DropWaiting)
+        self.start(events, Kind::DeleteWaiting, Some(name), move |p| {
+            layer
+                .delete_waiting_with(&what, p)
+                .map(Report::DeleteWaiting)
         })
     }
 
@@ -1303,7 +1307,7 @@ impl Tasks {
                 ok: true,
                 cancelled: true,
                 interrupted: true,
-                message: "排着时常驻进程停止，被中断，没有开始".into(),
+                message: "排着时服务停止，被中断，没有开始".into(),
                 lost: 0,
             };
             record(&mut st, f.clone());
@@ -1527,14 +1531,14 @@ pub fn execute(
             Report::Rewrite(layer.rewrite_copies_with(&mut track)?)
         }
         Kind::ResumeRepair => {
-            return Err(DataError::Invalid("照常修复要指定存储位置".into()));
+            return Err(DataError::Invalid("继续修复要指定存储位置".into()));
         }
-        Kind::DropWaiting => {
+        Kind::DeleteWaiting => {
             return Err(DataError::Invalid(
                 "不等了直接删要先给用户看过是哪一批".into(),
             ));
         }
-        Kind::SpeedTest => {
+        Kind::Benchmark => {
             return Err(DataError::Invalid("测速要指定存储位置".into()));
         }
         Kind::ApplyRules => {
@@ -1666,11 +1670,11 @@ mod tests {
         t.end(&Err(DataError::NoLocation));
         assert_eq!(tasks.finished().len(), 4);
         // 读到损坏之后的核对：核对了，但什么也没改的不留。
-        let recheck = |repaired, held| {
+        let recheck = |quarantined_count, held| {
             Ok(Report::Recheck(CheckReport {
                 checked: 2,
                 good: 1,
-                repaired,
+                quarantined_count,
                 held,
                 ..Default::default()
             }))
@@ -1678,9 +1682,9 @@ mod tests {
         let t = tasks.begin(Kind::Recheck, Origin::Auto).unwrap();
         t.end(&recheck(0, 0));
         assert_eq!(tasks.finished().len(), 4);
-        for (repaired, held) in [(1, 0), (0, 1)] {
+        for (quarantined_count, held) in [(1, 0), (0, 1)] {
             let t = tasks.begin(Kind::Recheck, Origin::Auto).unwrap();
-            t.end(&recheck(repaired, held));
+            t.end(&recheck(quarantined_count, held));
         }
         assert_eq!(tasks.finished().len(), 6);
     }
@@ -1690,9 +1694,9 @@ mod tests {
         let tasks = Tasks::default();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
-        let check = |repaired, cancelled| {
+        let check = |quarantined_count, cancelled| {
             Ok(Report::Check(CheckReport {
-                repaired,
+                quarantined_count,
                 cancelled,
                 ..Default::default()
             }))
@@ -1719,11 +1723,11 @@ mod tests {
             .unwrap()
             .end(&check(2, false));
         assert_eq!(*asked.lock().unwrap(), [Kind::Reconcile]);
-        // 照常修复隔离了副本的（取消之前隔离的也算）也要马上调和。
-        let resume = |repaired, cancelled| {
+        // 继续修复隔离了副本的（取消之前隔离的也算）也要马上调和。
+        let resume = |quarantined_count, cancelled| {
             Ok(Report::ResumeRepair(ResumeReport {
                 checked: 3,
-                repaired,
+                quarantined_count,
                 cancelled,
                 ..Default::default()
             }))
@@ -1761,7 +1765,7 @@ mod tests {
         let auto = tasks.begin(Kind::Check, Origin::Auto).unwrap();
         let a = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 1));
         assert!(a.queued && !a.merged);
-        // 一模一样的并进排着的那一次；针对别的存储位置的照常修复不合并。
+        // 一模一样的并进排着的那一次；针对别的存储位置的继续修复不合并。
         let b = tasks.submit(Kind::Check, Origin::Manual, None, job(&ran, 2));
         assert_eq!(
             b,
@@ -1956,7 +1960,7 @@ mod tests {
         let q = f.iter().find(|f| f.id == queued.id).unwrap();
         assert!(q.interrupted && q.message.contains("没有开始"));
         let r = f.iter().find(|f| f.id != queued.id).unwrap();
-        assert!(r.interrupted && r.message.starts_with("常驻进程停止，被中断"));
+        assert!(r.interrupted && r.message.starts_with("服务停止，被中断"));
         assert!(ran.lock().unwrap().is_empty());
     }
 

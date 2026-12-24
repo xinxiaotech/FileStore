@@ -49,7 +49,7 @@ impl Rig {
         std::fs::copy(source.join("driver.py"), own.join("driver.py")).unwrap();
         let r = Self { dir, serve: None };
         r.ok(&["fs", "create"]);
-        r.ok(&["fs", "reserve", "0"]);
+        r.ok(&["fs", "set", "--reserve", "0"]);
         r
     }
 
@@ -113,7 +113,7 @@ impl Rig {
     fn write_file(&self, name: &str, data: &[u8]) {
         let from = self.dir.path().join("in");
         std::fs::write(&from, data).unwrap();
-        self.ok(&["file", "put", name, "--file", from.to_str().unwrap()]);
+        self.ok(&["file", "put", from.to_str().unwrap(), name]);
     }
 }
 
@@ -201,7 +201,7 @@ fn a_driver_is_enabled_tested_used_and_disabled_from_the_command_line() {
 
     let e = r.fails(&["driver", "disable", "example-dir"]);
     assert!(e.contains("ext"), "{e}");
-    r.ok(&["location", "set", "ext", "--desired", "offline"]);
+    r.ok(&["location", "offline", "ext"]);
     r.ok(&["driver", "disable", "example-dir"]);
     let e = r.fails(&["location", "online", "ext"]);
     assert!(e.contains("没有启用"), "{e}");
@@ -270,7 +270,7 @@ fn a_running_service_takes_up_a_driver_enabled_later_and_only_from_this_machine(
     assert_eq!(http(&addr, "POST", disable, &[]).0, 409);
     let begun = Instant::now();
     while !r.ok(&["location", "status"]).contains("ext  在线") {
-        assert!(begun.elapsed() < Duration::from_secs(90), "没有自动恢复");
+        assert!(begun.elapsed() < Duration::from_secs(90), "没有自动上线");
         std::thread::sleep(Duration::from_millis(300));
     }
     r.write_file("/b", b"after the update");

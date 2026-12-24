@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::check_valid_for::Recent;
 use crate::clock::{Clock, Timestamp};
-use crate::confirm_window::Recent;
 use crate::keys::{KeyId, key_at};
 use crate::meta::Meta;
 use crate::placement::{
@@ -85,7 +85,7 @@ pub use unreadable::Unconfirmed;
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
-pub use waits::{Batch, CHANGED, DropWaiting, DroppedReport, WaitKind, WaitingAt, Waits};
+pub use waits::{Batch, CHANGED, DeleteWaiting, DroppedReport, WaitKind, WaitingAt, Waits};
 pub(crate) use writes::Written;
 use writes::{Background, Committing, ObjectWrites, WriteJob};
 
@@ -123,7 +123,7 @@ pub struct Options {
     /// 待删除表里的登记，从登记起多久后才允许被回收（写入的租约）。
     pub lease: Duration,
     /// 不再被引用的 object，多久后才物理删除（给正在读的人留的宽限期）。
-    pub gc_grace: Duration,
+    pub reclaim_grace: Duration,
     /// 一个 tile 内的 slice 数达到这个值就值得整理。
     pub compact_slice_threshold: usize,
     /// 一个 tile 内被遮蔽或截掉的字节占比达到这个值就值得整理。
@@ -145,7 +145,7 @@ impl Default for Options {
         Self {
             max_object_size: 8 * 1024 * 1024,
             lease: Duration::from_secs(10 * 60),
-            gc_grace: Duration::from_secs(5 * 60),
+            reclaim_grace: Duration::from_secs(5 * 60),
             compact_slice_threshold: 16,
             compact_garbage_ratio: 0.5,
             max_dirty_per_blob: 32 << 20,
@@ -190,7 +190,7 @@ impl BlobState {
         self.dirty.bytes() + self.flushing.as_ref().map_or(0, |f| f.bytes())
     }
 
-    /// 刷出没有成功：刷出中的数据退回脏缓冲，它在下，期间新写的在上。删除已经把两样都丢掉了。
+    /// 刷出失败：刷出中的数据退回脏缓冲，它在下，期间新写的在上。删除已经把两样都丢掉了。
     fn take_back_flushing(&mut self) {
         let Some(taken) = self.flushing.take() else {
             return;
@@ -218,7 +218,7 @@ pub struct DataLayer {
     meta: Arc<Meta>,
     stores: std::sync::RwLock<Vec<(LocationId, Arc<dyn ObjectStore>)>>,
     policy: Arc<dyn PolicyProvider>,
-    /// 备用存储位置的设置（文件系统级，不属于策略）。
+    /// 备用存储位置的设置（整个文件系统的，不属于策略）。
     fallback: Arc<dyn FallbackProvider>,
     view: Arc<dyn Locations>,
     clock: Arc<dyn Clock>,
@@ -253,8 +253,8 @@ pub struct DataLayer {
     cache_jobs: Mutex<cache::Jobs>,
     /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
     pub(crate) suspects: Mutex<BTreeSet<ObjectId>>,
-    /// 修复（核对之后下结论、照常修复）一次只做一个：它们都按暂停的状态决定隔离还是暂缓，
-    /// 又会改暂停的状态。检查、照常修复和读到损坏之后的核对在任务登记处里已经互斥，检查
+    /// 修复（核对之后下结论、继续修复）一次只做一个：它们都按暂停的状态决定隔离还是暂缓，
+    /// 又会改暂停的状态。检查、继续修复和读到损坏之后的核对在任务登记处里已经互斥，检查
     /// 单个文件不在那里，靠这把锁和它们错开。
     repair_lock: Mutex<()>,
     /// 写入回报之后还在后台写的副本。
@@ -551,7 +551,7 @@ impl DataLayer {
             self.account(&mut st);
         }
         let now = self.clock.now();
-        let grace = self.options.gc_grace;
+        let grace = self.options.reclaim_grace;
         let result = self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
@@ -777,7 +777,7 @@ impl DataLayer {
             return Err(DataError::BlobNotFound);
         }
         let now = self.clock.now();
-        let grace = self.options.gc_grace;
+        let grace = self.options.reclaim_grace;
         let tile_size = self.tile_size;
         self.meta.with(|c| {
             let tx = c.transaction()?;
@@ -1014,7 +1014,9 @@ impl DataLayer {
     /// 待删除表里的记录数：到期和没到期的都算。
     pub fn pending_delete_count(&self) -> Result<u64, DataError> {
         self.meta.with(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get::<_, i64>(0))? as u64)
+            Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
         })
     }
 
@@ -1038,7 +1040,7 @@ impl DataLayer {
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<ReclaimReport, DataError> {
-        // 恢复保护期间一个文件也不删：记录留着，解除之后照常回收。
+        // 恢复后保护期间一个文件也不删：记录留着，解除之后照常回收。
         if self.recovery_hold()?.is_some() {
             return Ok(ReclaimReport {
                 held: true,
@@ -1048,7 +1050,7 @@ impl DataLayer {
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId, KeyId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT object_id, location_id, key_id FROM gc_queue WHERE due_at <= ?1
+                "SELECT object_id, location_id, key_id FROM reclaim_queue WHERE due_at <= ?1
                  ORDER BY due_at, object_id, location_id, key_id",
             )?;
             // 还没有查过的存储位置上一个文件也不删：记录说多余的那份可能是最后一份好的。
@@ -1106,14 +1108,14 @@ impl DataLayer {
                     .optional()?;
                 let n = if recorded.is_some() {
                     tx.execute(
-                        "DELETE FROM gc_queue
+                        "DELETE FROM reclaim_queue
                          WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
                         key,
                     )?;
                     0
                 } else {
                     tx.execute(
-                        "UPDATE gc_queue SET claimed=1
+                        "UPDATE reclaim_queue SET claimed=1
                          WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
                         key,
                     )?
@@ -1130,7 +1132,7 @@ impl DataLayer {
             }
             self.meta.with(|c| {
                 c.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()],
                 )?;
                 Ok(())
@@ -1140,7 +1142,7 @@ impl DataLayer {
         Ok(report)
     }
 
-    /// 元数据库是恢复出来的、恢复之后还没有查完全部存储位置时的恢复保护（见 [`crate::recovery`]）。
+    /// 元数据库是恢复出来的、恢复之后还没有查完全部存储位置时的恢复后保护（见 [`crate::recovery`]）。
     pub fn recovery_hold(&self) -> Result<Option<crate::recovery::RecoveryHold>, DataError> {
         crate::recovery::hold(&self.meta)
     }
@@ -1355,7 +1357,7 @@ impl DataLayer {
     /// 发起的都结束了还达不到保底份数时，换规划里别的可写存储位置补写，补到够为止；
     /// 规划里的不够时再用备用存储位置。确定达不到则失败，已经写下的文件由登记兜底回收。
     ///
-    /// 规划时就知道预期位置和写缓存凑不够时，缺的那几份和规划里的同时写到备用存储位置：
+    /// 规划时就知道持久副本要求和写缓存凑不够时，缺的那几份和规划里的同时写到备用存储位置：
     /// 它们反正都要写，等规划里的写完再写只会更慢。
     fn upload(
         &self,
@@ -1403,7 +1405,7 @@ impl DataLayer {
                 }
             }
         }
-        // 预期位置和写缓存凑不够：缺的同时写到备用存储位置，加上它们也不够就一份都不写。
+        // 持久副本要求和写缓存凑不够：缺的同时写到备用存储位置，加上它们也不够就一份都不写。
         let mut spare: Vec<LocationId> = Vec::new();
         if targets.reachable < need {
             let planned: Vec<LocationId> = targets
@@ -1522,7 +1524,7 @@ impl DataLayer {
                 }
                 w.key = crate::keys::write_key(&tx, w.loc)?;
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                    "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
                      VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)",
                     params![
                         object_id.0.as_slice(),
@@ -1540,7 +1542,7 @@ impl DataLayer {
 
     /// 凑不够保底份数的错误：要几份、凑出了几份、缺在哪里。
     ///
-    /// `failed` 是这次写失败的存储位置。另外列出预期位置、写缓存和备用存储位置本来会用到、
+    /// `failed` 是这次写失败的存储位置。另外列出持久副本要求、写缓存和备用存储位置本来会用到、
     /// 现在不能写的存储位置（没有接入、下线、离线、只读、没有空间、触到保留空间），并说明
     /// 备用存储位置的情况：没有设置，或者没有存储位置符合。`sized` 是这次写入用的视图
     /// （见 [`DataLayer::room_for`]），按它判断有没有空间。
@@ -1582,7 +1584,7 @@ impl DataLayer {
         let fallback = self.fallback_selector();
         for l in &all {
             let wanted = policy
-                .expected_placement
+                .durable_requirement
                 .iter()
                 .chain(cache)
                 .any(|clause| clause.selector.matches(l))
@@ -1641,7 +1643,7 @@ impl DataLayer {
         }
         if reasons.is_empty() {
             reasons.push(format!(
-                "预期位置{}{}选得出的存储位置按计数键算只有这么多份",
+                "持久副本要求{}{}选得出的存储位置按计数键算只有这么多份",
                 if policy.write.cache.is_some() {
                     "和写缓存"
                 } else {
@@ -2112,7 +2114,7 @@ fn still_recordable(tx: &Transaction<'_>, written: &[Written]) -> Result<Vec<Wri
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
     for w in written {
         let n = tx.execute(
-            "DELETE FROM gc_queue
+            "DELETE FROM reclaim_queue
              WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
             params![
                 u.object_id.0.as_slice(),
@@ -2245,7 +2247,7 @@ pub struct ReclaimReport {
     pub removed: usize,
     /// 中途被取消：没处理的到期记录留在待删除表里。
     pub cancelled: bool,
-    /// 恢复保护期间（见 [`crate::recovery`]），一个也没删。
+    /// 恢复后保护期间（见 [`crate::recovery`]），一个也没删。
     pub held: bool,
 }
 
@@ -2256,10 +2258,10 @@ pub(crate) struct Replica {
     pub cache: bool,
     /// 备用副本（总是缓存副本）。
     pub fallback: bool,
-    /// 暂缓修复的（检查发现有问题、因为存储位置暂停了自动修复而没有隔离），或者照常修复之后
+    /// 暂缓修复的（检查发现有问题、因为存储位置暂停了自动修复而没有隔离），或者继续修复之后
     /// 确认丢失的：多半是坏的。
     pub held: bool,
-    /// 最近（确认有效期之内）核对过是好的，删别的副本之前不用再读。只在读的时候问了
+    /// 最近（核对有效期之内）核对过是好的，删别的副本之前不用再读。只在读的时候问了
     /// （见 [`replicas_judged`]）才有，平常是假。
     pub recent: bool,
     /// 用哪把数据密钥加密的。
@@ -2268,7 +2270,7 @@ pub(crate) struct Replica {
 
 /// 一个 object 的副本记录，分成算数的和被隔离的。
 ///
-/// 被隔离的副本不满足预期位置的条目、不算进保底份数、读取不用；但它的文件还占着那个存储
+/// 被隔离的副本不满足持久副本要求的条目、不算进保底份数、读取不用；但它的文件还占着那个存储
 /// 位置上这个 object 的名字，所以那里不能再放一份，直到用户删掉它。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct ObjectReplicas {
@@ -2374,7 +2376,7 @@ fn queue_delete(
     trusted: Option<LocationId>,
 ) -> Result<(), DataError> {
     tx.execute(
-        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size,
+        "INSERT OR REPLACE INTO reclaim_queue(object_id, location_id, due_at, claimed, key_id, file_size,
                                          trusted)
          VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
         params![
@@ -2408,7 +2410,7 @@ fn release_unreferenced(
             continue;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size)
+            "INSERT OR REPLACE INTO reclaim_queue(object_id, location_id, due_at, claimed, key_id, file_size)
              SELECT r.object_id, r.location_id, ?2, 0, r.key_id,
                     o.stored_size + CASE WHEN r.key_id=?3 THEN 0 ELSE ?4 END
              FROM replica r LEFT JOIN object o ON o.object_id = r.object_id

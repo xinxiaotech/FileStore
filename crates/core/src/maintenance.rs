@@ -211,8 +211,8 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         | Kind::PeriodicCheck
         | Kind::Compact
         | Kind::ApplyRules
-        | Kind::DropWaiting
-        | Kind::SpeedTest => None,
+        | Kind::DeleteWaiting
+        | Kind::Benchmark => None,
     }
 }
 
@@ -238,7 +238,7 @@ const UPKEEP_EVERY: Duration = Duration::from_secs(60);
 /// 恢复之后的检查被取消或者没做成，过多久自己再试。
 const RECOVERY_CHECK_RETRY: Duration = Duration::from_secs(3600);
 
-/// 恢复保护（见 [`crate::recovery`]）期间，看着什么时候该再做一次整体检查。
+/// 恢复后保护（见 [`crate::recovery`]）期间，看着什么时候该再做一次整体检查。
 #[derive(Default)]
 struct RecoveryWatch {
     /// 现在在线的存储位置，和看到它上线的时间（毫秒；启动时已经接上的，是启动后第一次看的时间）。
@@ -438,7 +438,7 @@ impl Maintainer {
                         if layer.wants_rewrite() && !rewrite_resting(&shared, &layer) {
                             due.insert(Kind::Rewrite);
                         }
-                        // 元数据库是恢复出来的：自己做整体检查，查全之后恢复保护才解除。
+                        // 元数据库是恢复出来的：自己做整体检查，查全之后恢复后保护才解除。
                         if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
                             due.insert(Kind::Check);
                         }
@@ -521,7 +521,7 @@ impl Maintainer {
             );
             let probe_every = opts.probe_every;
             std::thread::spawn(move || {
-                let what = kind.label(Origin::Auto);
+                let what = kind.label();
                 keep_going(what, &shared, probe_every, &*on_event, || {
                     auto_worker(kind, &shared, &layer, &tasks, probe_every, &*on_event)
                 })
@@ -722,7 +722,7 @@ fn auto_worker(
                 st.rewrite_rest = rest.map(|d| (Instant::now() + d, keys));
             }
         }
-        let what = kind.label(Origin::Auto);
+        let what = kind.label();
         let Ok(result) = result else {
             on_event(Event::Crashed(format!("{what}：{}", crate::tasks::ABORTED)));
             continue;
@@ -740,8 +740,8 @@ fn auto_worker(
                 | Report::PeriodicCheck(_)
                 | Report::Compact(_)
                 | Report::ApplyRules(_)
-                | Report::DropWaiting(_)
-                | Report::SpeedTest(_),
+                | Report::DeleteWaiting(_)
+                | Report::Benchmark(_),
             ) => {
                 unreachable!("执行线程不做这些")
             }
@@ -820,7 +820,7 @@ fn snapshot_due(layer: &DataLayer, tasks: &Tasks, any: bool) -> bool {
 
 /// 定期检查的线程：每隔 `periodic_poll` 看一次在线的存储位置上有没有到期的副本，有、并且离
 /// 上一轮结束已经过了 `periodic_gap`，就做一轮（常驻进程发起的后台任务）。同组的任务（检查、
-/// 照常修复、读到损坏之后的核对）正在进行时这次不做，下次再看。也在登记处记下下一轮的时间。
+/// 继续修复、读到损坏之后的核对）正在进行时这次不做，下次再看。也在登记处记下下一轮的时间。
 fn periodic_checks(
     shared: &Shared,
     layer: &DataLayer,
@@ -1035,7 +1035,7 @@ mod tests {
         layer.write_at(id, 0, b"0123456789").unwrap();
         layer.flush(id).unwrap();
         // 策略提高到三份：只能放两份，等第三个存储位置。
-        policy.lock().unwrap().expected_placement =
+        policy.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(3, Selector::any())];
 
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -1110,7 +1110,7 @@ mod tests {
             move |e| log.lock().unwrap().push(e),
         );
         std::thread::sleep(Duration::from_millis(200));
-        policy.lock().unwrap().expected_placement =
+        policy.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(2, Selector::any())];
         wait_for("崩溃之后的调和补上第二份", || {
             controls.iter().all(|c| c.object_count() == 1)
@@ -1139,7 +1139,7 @@ mod tests {
             .meta()
             .with(|c| {
                 c.execute(
-                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
+                    "INSERT OR REPLACE INTO reclaim_queue(object_id, location_id, due_at, claimed)
                      VALUES(x'00112233445566778899aabbccddeeff', ?1, 0, 0)",
                     rusqlite::params![[1u8; 16].as_slice()],
                 )?;
@@ -1224,7 +1224,7 @@ mod tests {
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"0123456789abcdefghij").unwrap();
         layer.flush(id).unwrap();
-        policy.lock().unwrap().expected_placement =
+        policy.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(3, Selector::any())];
         id
     }
@@ -1648,7 +1648,7 @@ mod tests {
             .run(&layer, Kind::Check, Origin::Manual)
             .unwrap()
             .unwrap();
-        assert!(matches!(&r, Report::Check(c) if c.repaired == 1));
+        assert!(matches!(&r, Report::Check(c) if c.quarantined_count == 1));
         wait_for("检查之后马上调和", || {
             tasks
                 .finished()
@@ -1720,11 +1720,9 @@ mod tests {
         let recheck = f.iter().find(|f| f.kind == Kind::Recheck).unwrap();
         assert_eq!(recheck.origin, Origin::Auto);
         assert!(recheck.message.contains("隔离 1"), "{}", recheck.message);
-        assert!(
-            events.lock().unwrap().iter().any(
-                |e| matches!(e, Event::Rechecked(r) if r.repaired == 1 && r.corrupt.len() == 1)
-            )
-        );
+        assert!(events.lock().unwrap().iter().any(
+            |e| matches!(e, Event::Rechecked(r) if r.quarantined_count == 1 && r.corrupt.len() == 1)
+        ));
         let now = layer.tile_detail(id, 0).unwrap().objects[0].clone();
         assert_eq!(now.replicas.len(), 2);
         assert!(now.replicas.iter().all(|r| r.location != bad));

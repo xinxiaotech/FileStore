@@ -256,7 +256,7 @@ FileStore 重启了而 NFS 没有重启、客户端一直报错时，在服务�
 
 ## 恢复旧的元数据库之后
 
-用 `metadata restore` 或 `metadata recover` 恢复的，不用动客户端：备份之前就有的文件接着能读写；备份之后才有的已经不在元数据库里，正开着它的程序会收到“过期的文件句柄”（`Stale file handle`）。先 `systemctl stop filestore`，把 `/data/fs.db` 和旁边 `fs.db` 开头的文件挪到别处，恢复，再 `systemctl start filestore`（`metadata restore` 试过，`metadata recover` 没有经 NFS 试过）。
+用 `metadata restore` 或 `metadata snapshot restore` 恢复的，不用动客户端：备份之前就有的文件接着能读写；备份之后才有的已经不在元数据库里，正开着它的程序会收到“过期的文件句柄”（`Stale file handle`）。先 `systemctl stop filestore`，把 `/data/fs.db` 和旁边 `fs.db` 开头的文件挪到别处，恢复，再 `systemctl start filestore`（`metadata restore` 试过，`metadata snapshot restore` 没有经 NFS 试过）。
 
 **直接把以前拷出来的 `fs.db` 拷回去，或者把整台虚拟机、整块盘回滚到以前的快照**，FileStore 不知道，会把用过的编号再分给新的文件，客户端手里的旧编号可能指到另一个文件，读错、写坏（试过：客户端上开着的程序把内容写进了别人后来新建的文件）。所以：
 

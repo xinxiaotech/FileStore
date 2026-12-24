@@ -88,7 +88,7 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
             .success()
     );
     // 存储位置在临时目录里：不保留空间，测试不取决于机器上还剩多少空间。
-    assert!(cli(&db, &["fs", "reserve", "0"]).status.success());
+    assert!(cli(&db, &["fs", "set", "--reserve", "0"]).status.success());
     for d in ["d1", "d2"] {
         let p = format!("path={}", dir.path().join(d).display());
         assert!(
@@ -110,7 +110,7 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
         );
     }
     assert!(
-        cli(&db, &["fs", "policy", "--copies", "2"])
+        cli(&db, &["policy", "set", "--copies", "2"])
             .status
             .success()
     );
@@ -151,7 +151,7 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
         }
         child.kill().unwrap();
         child.wait().unwrap();
-        let out = cli(&db, &["maintain", "check"]);
+        let out = cli(&db, &["check"]);
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(out.status.success(), "{text}");
         assert!(text.contains("丢失 0，损坏 0"), "{text}");
@@ -163,14 +163,14 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
     let out = cli(&db, &["maintain", "reconcile"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("未满足 0，出错 0"), "{text}");
+    assert!(text.contains("未达成 0，出错 0"), "{text}");
     let out = cli(&db, &["maintain", "reconcile"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
-        text.contains("复制 0，移除多余 0，未满足 0，出错 0"),
+        text.contains("复制 0，移除多余 0，未达成 0，出错 0"),
         "{text}"
     );
-    let out = cli(&db, &["maintain", "check"]);
+    let out = cli(&db, &["check"]);
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{text}");
     assert!(text.contains("丢失 0，损坏 0"), "{text}");

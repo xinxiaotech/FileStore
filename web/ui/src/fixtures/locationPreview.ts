@@ -67,7 +67,7 @@ export const drainNoFallback: LocationPreview = {
 /** 有设置点名旧盘：点名的里面没有别的可选。 */
 export const drainNamed: LocationPreview = {
   ...drainPartly,
-  stuck: [{ why: 'named', text: '点名它的设置（副本要求 归档（第 3 条 · 预期位置））没有别的存储位置可选，换成或加上别的存储位置之后才放得到别处', at: [], count: 2_140, bytes: 15 * GiB }],
+  stuck: [{ why: 'named', text: '点名它的设置（副本要求 归档（第 3 条 · 持久副本要求））没有别的存储位置可选，换成或加上别的存储位置之后才放得到别处', at: [], count: 2_140, bytes: 15 * GiB }],
 }
 
 /** 旧盘离线着：只有它有的搬不出来。 */

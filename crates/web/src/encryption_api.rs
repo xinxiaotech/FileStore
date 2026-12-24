@@ -175,7 +175,7 @@ pub(crate) fn status(svc: &Services) -> R {
                             ])
                         }),
                     ),
-                    // 恢复保护期间不重写。
+                    // 恢复后保护期间不重写。
                     ("held", hold.is_some().to_string()),
                 ]),
             ),

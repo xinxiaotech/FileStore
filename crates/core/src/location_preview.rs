@@ -15,7 +15,7 @@ use std::sync::{Condvar, Mutex};
 
 use rusqlite::Connection;
 
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 use crate::data::forecast::{Forecast, forecast};
 use crate::data::replica_stream::{ReplicaStream, id_at};
 use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica};
@@ -97,7 +97,7 @@ pub enum Obstacle {
     Unreachable,
     /// 有检查发现有问题、暂缓修复的副本：处理完之前不移除别的。
     Held,
-    /// 恢复保护期间不移除副本。
+    /// 恢复后保护期间不移除副本。
     RecoveryHold,
     /// 去掉这份缓存副本就不够保底份数，别处又放不下。
     MinCopies,
@@ -163,7 +163,7 @@ pub struct LocationPreview {
     /// 会移除的副本，和在哪里。
     pub reclaim: Amount,
     pub reclaim_from: Vec<(String, Amount)>,
-    /// 现在留着、等存储位置上线或恢复保护结束之后才移除的多余副本。排空的存储位置上的不在这里，在
+    /// 现在留着、等存储位置上线或恢复后保护结束之后才移除的多余副本。排空的存储位置上的不在这里，在
     /// `stuck` 里。
     pub later: Option<Later>,
     /// 排空时：搬不走、留在这里的副本。别的改动：因此缺着、现在补不上的。
@@ -226,7 +226,7 @@ impl Stuck {
             Obstacle::Held => {
                 format!("它们在 {at} 上有检查发现有问题、暂缓修复的副本：处理完之前不移除别的副本")
             }
-            Obstacle::RecoveryHold => "恢复保护期间不移除副本，结束之后接着搬".into(),
+            Obstacle::RecoveryHold => "恢复后保护期间不移除副本，结束之后接着搬".into(),
             Obstacle::MinCopies => "保底份数还要它们，别处放不下，也没有能放的备用存储位置".into(),
         }
     }
@@ -560,9 +560,9 @@ impl Policies {
             })
     }
 
-    /// 带着文件标签的文件按标签求出策略；别的文件和没有文件的 blob 都用文件系统级设置。
+    /// 带着文件标签的文件按标签求出策略；别的文件和没有文件的 blob 都用默认策略。
     fn load(c: &Connection, config: &policy_store::PolicyConfig) -> Result<Self, DataError> {
-        let mut out = Self::new(config.fs_level_policy()?);
+        let mut out = Self::new(config.resolved_default_policy()?);
         if config.bindings.is_empty() {
             return Ok(out);
         }
@@ -771,7 +771,7 @@ struct Delta {
     copied: Vec<LocationId>,
     to_fallback: usize,
     removed: Vec<LocationId>,
-    /// 等存储位置上线或恢复保护结束之后才移除的份数，和在等哪些。
+    /// 等存储位置上线或恢复后保护结束之后才移除的份数，和在等哪些。
     later: usize,
     waiting: Vec<LocationId>,
     remain: (usize, usize),
@@ -815,7 +815,7 @@ impl Compare<'_> {
         let views = [self.input.before, &self.after_view];
         let here = views.iter().flat_map(|v| v.iter());
         here.filter(|l| l.id == self.input.loc).any(|l| {
-            let clauses = &policy.expected_placement;
+            let clauses = &policy.durable_requirement;
             clauses.iter().any(|c| c.selector.matches(l)) || self.spare(l)
         })
     }
@@ -847,7 +847,7 @@ impl Compare<'_> {
         let ideal = forecast(policy, self.input.fallback, &world.ideal, replicas, false);
         let adds = !(plan.add.is_empty() && ideal.copy.is_empty());
         let roomy = plan_avoiding(policy, &world.roomy, &durable, &replicas.quarantined);
-        let clauses = &policy.expected_placement;
+        let clauses = &policy.durable_requirement;
         let min = &policy.min_copies;
         let takes = |l: &LocationInfo| {
             l.desired == DesiredState::Enabled && l.observed == ObservedState::Online
@@ -1091,7 +1091,7 @@ impl Compare<'_> {
             view.iter()
                 .filter(|l| l.participates() && !durable.contains(&l.id) && why(l))
                 .filter(|l| {
-                    let clauses = policy.expected_placement.iter().zip(&plan.clauses);
+                    let clauses = policy.durable_requirement.iter().zip(&plan.clauses);
                     clauses
                         .filter(|(_, p)| p.assigned < p.needed)
                         .any(|(c, _)| c.selector.matches(l))
@@ -1129,7 +1129,7 @@ impl Compare<'_> {
     }
 }
 
-/// 预计的结果，加上 [`Obstacle::Named`] 涉及的预期位置的条目（去重）。
+/// 预计的结果，加上 [`Obstacle::Named`] 涉及的持久副本要求的条目（去重）。
 type Estimated = (LocationPreview, Vec<Vec<ReplicaRequirementClause>>);
 
 /// 最多记住几种 object 的预测：再多也只占几十 MiB。
@@ -1236,9 +1236,9 @@ pub(crate) fn estimate_remembering(
             None => {
                 let d = Rc::new(compare.delta(policy, &key.1, &worlds, size));
                 if d.stuck.as_ref().is_some_and(|s| s.0 == Obstacle::Named)
-                    && !named.contains(&policy.expected_placement)
+                    && !named.contains(&policy.durable_requirement)
                 {
-                    named.push(policy.expected_placement.clone());
+                    named.push(policy.durable_requirement.clone());
                 }
                 memo.insert((number, room), d.clone());
                 d

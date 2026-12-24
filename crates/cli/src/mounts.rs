@@ -433,9 +433,9 @@ impl Mounts {
         }
         saved.map_err(|e| {
             if auto {
-                format!("记进本机配置失败：{e}（{shown} 已经挂上，但常驻进程下次启动时不会自动挂载它）")
+                format!("记进本机配置失败：{e}（{shown} 已经挂上，但服务下次启动时不会自动挂载它）")
             } else {
-                format!("从本机配置里去掉原来的自动挂载记录失败：{e}（{shown} 已经挂上，常驻进程下次启动时仍会按原来的记录自动挂载它）")
+                format!("从本机配置里去掉原来的自动挂载记录失败：{e}（{shown} 已经挂上，服务下次启动时仍会按原来的记录自动挂载它）")
             }
         })
     }
@@ -456,7 +456,7 @@ impl Mounts {
         if on && e.record.this_run_only {
             return Err(format!(
                 "{0} 是前台运行的 mount 在命令行上给的挂载，只在这次运行里有效，不能自动挂载；\
-                 要自动挂载它，请停下这个 mount，用 serve 启动常驻进程，再用 mount {0} --auto-mount 请它挂载",
+                 要自动挂载它，请停下这个 mount，用 serve 启动服务，再用 mount {0} --auto-mount 请它挂载",
                 mountpoint.display()
             ));
         }
@@ -504,7 +504,7 @@ impl Mounts {
         if e.record.auto {
             self.with_config(|c| c.remove(&mountpoint)).map_err(|err| {
                 format!(
-                    "已卸载 {}，但从本机配置里去掉它的自动挂载记录失败：{err}（常驻进程下次启动时还会自动挂载它）",
+                    "已卸载 {}，但从本机配置里去掉它的自动挂载记录失败：{err}（服务下次启动时还会自动挂载它）",
                     mountpoint.display()
                 )
             })?;

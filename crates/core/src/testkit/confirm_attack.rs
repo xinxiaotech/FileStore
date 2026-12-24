@@ -16,9 +16,9 @@ use super::multi_location::{
     Multi, POLICY_VARIANTS, blob_of_objects, copies, hold_recovery, lid, policy_variant,
     spare_selector,
 };
+use crate::check_valid_for;
 use crate::clock::{Clock, Timestamp};
-use crate::confirm_window;
-use crate::data::{BlobId, CHANGED, DataError, DropWaiting};
+use crate::data::{BlobId, CHANGED, DataError, DeleteWaiting};
 use crate::keys::{DataKey, KeyId};
 use crate::placement::{DesiredState, Policy};
 use crate::recovery::Origin;
@@ -89,7 +89,7 @@ impl Attack {
         m.clock.tick(1);
         let mut dice = Dice(seed);
         let window = [DAY, DAY, 3600 * 1000, 0][dice.roll(4)];
-        confirm_window::set(&m.meta, Some(window)).unwrap();
+        check_valid_for::set(&m.meta, Some(window)).unwrap();
         let keys = (seed % 8 < 4).then(|| tempfile::tempdir().unwrap());
         if let Some(dir) = &keys {
             m.meta.keep_master_keys_in(dir.path().into());
@@ -463,13 +463,13 @@ impl Attack {
             let dropping = s.spawn(move || {
                 let shown = drop.then(|| m.layer.waits().unwrap())?;
                 let (loc, w) = shown.at.iter().nth(late % shown.at.len().max(1))?;
-                let what = DropWaiting {
+                let what = DeleteWaiting {
                     location: *loc,
                     cache: true,
                     surplus: true,
                     confirm: w.batch.confirm(true, true),
                 };
-                match m.layer.drop_waiting_with(&what, &mut |_, _| true) {
+                match m.layer.delete_waiting_with(&what, &mut |_, _| true) {
                     Ok(_) => Some(*loc),
                     // 这期间变了，什么都没有做。别的错误可能已经删了一些，不能当作没有做过。
                     Err(DataError::NotNow(e)) if e == CHANGED => None,

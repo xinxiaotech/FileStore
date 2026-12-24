@@ -1,7 +1,7 @@
 //! 检查：逐个副本读出来核对大小和校验和，找出丢失和损坏的副本；做完之后自动修复。
 //!
 //! 被隔离的副本也读一遍：通过的在修复时恢复成算数的副本。读完之后怎样下结论、怎样修复
-//! 见 `repair` 模块。接入不上的存储位置上的副本无法核对，只计数。
+//! 见 `repair` 模块。接入不上的存储位置上的副本读不到，只计数。
 
 use std::collections::BTreeSet;
 
@@ -33,12 +33,12 @@ pub struct CheckReport {
     pub corrupt: Vec<(ObjectId, LocationId)>,
     /// 存储位置接入不上、没能核对的副本数。以上几项只算算数的副本，不算被隔离的。
     pub unreachable: usize,
-    /// 没有任何好副本、也没有因接入不上而无法核对的副本的 object：数据已经丢失。
+    /// 没有任何好副本、也没有读不到的副本的 object：数据已经丢失。
     pub lost: Vec<ObjectId>,
     /// 存下的字节完好、却解不开的 object 和原因：每份副本都一样，不是副本坏了，不隔离。
     pub undecodable: Vec<Undecodable>,
     /// 修复时隔离的副本数。
-    pub repaired: usize,
+    pub quarantined_count: usize,
     /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
     pub restored: usize,
     /// 在别的存储位置上找回、记成副本的（副本表里原来没有）：要判为丢失之前先找一遍。
@@ -51,25 +51,25 @@ pub struct CheckReport {
     pub unreachable_at: Vec<LocationId>,
     /// 找别处的副本时没能在那里找（没有接入、待启用、读出错），或者核对时整个读不到过的存储位置。
     pub unsearched: BTreeSet<LocationId>,
-    /// 恢复保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
+    /// 恢复后保护期间没有找到好副本、又有存储位置没查到的 object：可能在那里，不判为丢失。
     pub unsure: Vec<ObjectId>,
     /// 没有好副本，但有一份坏了的副本旁边还有这个 object 的别的文件说不准好不好（多半是打不开它的密钥）的
     /// object，和原因：不判为丢失。
     pub unopened: Vec<(ObjectId, String)>,
-    /// 恢复保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
+    /// 恢复后保护期间的整体检查做完之后，保护怎样了；没有保护、只查了一部分时没有。
     pub hold: Option<HoldOutcome>,
-    /// 恢复保护期间的整体检查：恢复之后已经核对通过、这次没有重读的份数，也算在 `checked` 和 `good`
+    /// 恢复后保护期间的整体检查：恢复之后已经核对通过、这次没有重读的份数，也算在 `checked` 和 `good`
     /// 里（见 [`DataLayer::check_after_recovery_with`]）。
     pub earlier: usize,
     /// 中途被取消：只核对了一部分，不下“丢失”的结论，也不修复，不改变暂停。
     pub cancelled: bool,
 }
 
-/// 恢复之后的整体检查做完时，恢复保护（见 [`crate::recovery`]）的结果。
+/// 恢复之后的整体检查做完时，恢复后保护（见 [`crate::recovery`]）的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldOutcome {
     /// 全部存储位置都查到了，保护解除。
-    Lifted,
+    Released,
     /// 这些存储位置（名字）没查全，保护还在。
     Waiting(Vec<String>),
 }
@@ -88,7 +88,7 @@ impl CheckReport {
 
     /// 检查改动了副本表（隔离、恢复或找回了副本）：要调和补齐或移除多余的副本。
     pub fn changed_replicas(&self) -> bool {
-        self.repaired + self.restored + self.refound.len() > 0
+        self.quarantined_count + self.restored + self.refound.len() > 0
     }
 }
 
@@ -116,9 +116,9 @@ pub struct LastCheck {
     pub missing: usize,
     pub unreachable: usize,
     pub lost: usize,
-    /// 这次检查发现的有问题的副本里隔离了的份数：检查时修复隔离的，加上之后照常修复隔离的
+    /// 这次检查发现的有问题的副本里隔离了的份数：检查时修复隔离的，加上之后继续修复隔离的
     /// （暂停期间这次检查发现、暂缓修复的那些）。
-    pub repaired: usize,
+    pub quarantined_count: usize,
     pub unreachable_at: Vec<LocationId>,
 }
 
@@ -133,7 +133,7 @@ impl LastCheck {
             self.missing,
             self.unreachable,
             self.lost,
-            self.repaired,
+            self.quarantined_count,
             at.join(",")
         )
     }
@@ -152,7 +152,7 @@ impl LastCheck {
             missing: n(3)?,
             unreachable: n(4)?,
             lost: n(5)?,
-            repaired: n(6)?,
+            quarantined_count: n(6)?,
             unreachable_at: f[7]
                 .split(',')
                 .filter(|s| !s.is_empty())
@@ -165,7 +165,7 @@ impl LastCheck {
 impl DataLayer {
     /// 从存储设备上读出一份副本，核对大小和校验和；通过时记下最后核对时间，丢失、损坏、或者只是这
     /// 一份读不出来时清空它。各种检查和删副本前的核对共用。
-    /// 结果只会是无误、丢失、损坏、接入不上之一。
+    /// 结果只会是无误、丢失、损坏、读不到之一。
     pub(super) fn check_replica(
         &self,
         object: ObjectId,
@@ -310,9 +310,9 @@ impl DataLayer {
         self.check_whole(since, progress)
     }
 
-    /// 为解除恢复保护做的整体检查：恢复之后已经核对通过的副本不重读，只读剩下的，没有剩下的就算查完
+    /// 为解除恢复后保护做的整体检查：恢复之后已经核对通过的副本不重读，只读剩下的，没有剩下的就算查完
     /// 了。数据很多、机器常关的话一次查不完，被打断的检查这样才能接着做，保护才有结束的时候。
-    /// 没有恢复保护时同平常的整体检查。
+    /// 没有恢复后保护时同平常的整体检查。
     pub fn check_after_recovery_with(
         &self,
         progress: &mut dyn FnMut(usize, usize) -> bool,
@@ -346,7 +346,7 @@ impl DataLayer {
                 missing: report.missing.len(),
                 unreachable: report.unreachable,
                 lost: report.lost.len(),
-                repaired: report.repaired,
+                quarantined_count: report.quarantined_count,
                 unreachable_at: report.unreachable_at.clone(),
             }
             .encode(),
@@ -378,7 +378,7 @@ impl DataLayer {
             None => (Vec::new(), rows),
             Some(t) => {
                 let passed = self.passed_since(t)?;
-                // 现在接入不上的不跳过：照常算接入不上。
+                // 现在读不到的不跳过：照常算读不到。
                 let absent = self.absent_locations();
                 rows.into_iter()
                     .partition(|r| !absent.contains(&r.1) && passed.contains(&(r.0, r.1)))
@@ -451,7 +451,7 @@ impl DataLayer {
     /// 一轮定期检查：只核对在线的存储位置上到期的算数的副本（最后核对时间早于那里生效的
     /// 周期，从来没核对过的也算），最久没核对的先查；离线的存储位置这一轮跳过，不定期检查的
     /// 存储位置不查，被隔离的副本不读（它们的恢复留给整体检查）。到期的副本里有丢失或损坏的，
-    /// 再读一遍那些 object 的其他算数的副本（没到期、在离线的存储位置上的也算，离线的算接入不上），
+    /// 再读一遍那些 object 的其他算数的副本（没到期、在离线的存储位置上的也算，离线的算读不到），
     /// 丢没丢、能不能修复按它们全部下结论：否则另有好副本的 object 会被误判为丢失。核对的规则、
     /// 修复和暂停同整体检查，但只看了一部分副本：只会让存储位置暂停、不解除。被取消时不修复。不算“上次检查”，
     /// 做完（没有被取消）时记成“上一轮定期检查”。
@@ -502,7 +502,7 @@ impl DataLayer {
                     missing: report.missing.len(),
                     unreachable: report.unreachable,
                     lost: report.lost.len(),
-                    repaired: report.repaired,
+                    quarantined_count: report.quarantined_count,
                     unreachable_at: report.unreachable_at.clone(),
                 }
                 .encode(),
@@ -759,7 +759,7 @@ impl DataLayer {
         count(&mut report, &settled.found);
         report.lost = settled.lost;
         report.unopened = settled.unopened;
-        report.repaired = settled.repaired.len();
+        report.quarantined_count = settled.quarantined.len();
         report.restored = settled.restored;
         report.held = settled.held.len();
         report.paused = settled.paused;
@@ -799,7 +799,7 @@ impl DataLayer {
             missing.into_iter().collect(),
         )?;
         Ok(if done {
-            HoldOutcome::Lifted
+            HoldOutcome::Released
         } else {
             HoldOutcome::Waiting(names)
         })

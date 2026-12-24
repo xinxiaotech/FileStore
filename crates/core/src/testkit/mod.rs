@@ -1,5 +1,6 @@
 //! 测试工具：参照模型和随机操作。只在测试时编译。
 
+mod benchmark;
 mod compression;
 mod confirm;
 mod confirm_attack;
@@ -22,7 +23,6 @@ mod repair_pause;
 mod reserve;
 mod rules;
 mod snapshot;
-mod speed;
 mod tag_policy;
 
 /// 随机测试一半的时候把所有大小放大这么多倍：平时的 object 只有几个字节，小得不会去压缩。

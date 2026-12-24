@@ -138,7 +138,7 @@ interface ApiFile {
   /** 文件标签和来源：entry 是 mount、web、cli、api。 */
   fileTags: ApiFileTag[]
   /** 策略各部分的值和来源；不是普通文件时是 null。 */
-  policy: { part: 'expected_placement' | 'min_copies' | 'read' | 'write'; text: string; from: 'binding' | 'fs_level' | 'builtin'; bindingNumber: number | null; bindingCondition: string | null }[] | null
+  policy: { part: 'durable_requirement' | 'min_copies' | 'read' | 'write'; text: string; from: 'binding' | 'default_policy' | 'builtin'; bindingNumber: number | null; bindingCondition: string | null }[] | null
   structure: {
     blobId: string
     length: number
@@ -166,7 +166,7 @@ interface ApiFileTag {
 }
 
 const ENTRY_LABEL: Record<ApiFileTag['entry'], FileTag['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口', rule: '' }
-const PART_LABEL = { expected_placement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
+const PART_LABEL = { durable_requirement: '持久副本要求', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
 
 /** 接口的文件标签 → 界面的形状。规则打的：sourceName 是规则设在的目录（目录已删除、规则已删除时是原来的路径）。 */
 const toFileTags = (tags: ApiFileTag[]): FileTag[] =>
@@ -188,11 +188,11 @@ function fallbackNote(objects: number, count: number, reason: { kind: 'by_config
   const which = objects > 1 ? `${count} / ${objects} 个 object 有副本临时放在备用存储位置上` : '有副本临时放在备用存储位置上'
   switch (reason.kind) {
     case 'by_configuration':
-      return `${which}：按配置，预期位置和写缓存就凑不够保底份数，这些副本会一直留在那里。`
+      return `${which}：按配置，持久副本要求和写缓存就凑不够保底份数，这些副本会一直留在那里。`
     case 'unavailable':
-      return `${which}：预期位置和写缓存要用的存储位置里，${reason.locations.join('、')}现在放不下新副本，补上之后备用副本会淘汰。`
+      return `${which}：持久副本要求和写缓存要用的存储位置里，${reason.locations.join('、')}现在放不下新副本，补上之后备用副本会淘汰。`
     case 'settled':
-      return `${which}：预期位置已经补上，备用副本等下一次淘汰。`
+      return `${which}：持久副本已经补齐，备用副本等下一次淘汰。`
   }
 }
 
@@ -235,7 +235,7 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
     policy: r.policy?.map((x) => ({
       part: PART_LABEL[x.part],
       value: x.text,
-      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'fs_level' ? '文件系统级设置' : '内置默认',
+      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'default_policy' ? '默认策略' : '内置默认',
     })),
     structure,
   }
@@ -356,7 +356,7 @@ export function download(path: string[], onFailed: (reason: string) => void) {
     }
     // 有的浏览器给附件也发 load，这时框架里是空白页，不算失败。
     if (text === '') return
-    let reason = '没有收到常驻进程的回应。'
+    let reason = '没有收到服务的回应。'
     if (text != null) {
       try {
         reason = (JSON.parse(text) as { error?: string }).error ?? text

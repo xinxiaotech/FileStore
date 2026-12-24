@@ -47,7 +47,7 @@ export function SwitchEncryption({ name, on, onDone, onClose }: { name: string; 
         name={name}
         on={on}
         objectCount={l?.objectCount ?? 0}
-        network={l?.speedTest?.network}
+        network={l?.benchmark?.network}
         needsBackup={needsBackup}
         last={!on && info.data != null && isLastEncrypted(info.data, name)}
         busy={sent.busy || (info.data == null && info.error == null)}

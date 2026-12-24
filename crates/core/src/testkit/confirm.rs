@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use super::multi_location::{
     Multi, POLICY_VARIANTS, blob_of_objects, cached, copies, lid, policy_variant, spare_selector,
 };
+use crate::check_valid_for;
 use crate::clock::Clock;
-use crate::confirm_window;
 use crate::data::{BlobId, QuarantineReason, QuarantineSelection};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, MinCopies, Policy, ReplicaRequirementClause, Selector};
@@ -101,7 +101,7 @@ fn a_copy_confirmed_within_the_window_is_not_read_again() {
         (Some(0), Duration::from_millis(1), 1),
     ] {
         let (m, _, o) = lowered(|_, _| {});
-        confirm_window::set(&m.meta, window).unwrap();
+        check_valid_for::set(&m.meta, window).unwrap();
         m.layer.check().unwrap();
         let before = gets(&m);
         m.clock.advance(wait);
@@ -115,7 +115,7 @@ fn a_copy_confirmed_within_the_window_is_not_read_again() {
 #[test]
 fn a_clock_that_steps_back_does_not_cause_endless_reading() {
     let (m, _, o) = lowered(|_, _| {});
-    confirm_window::set(&m.meta, Some(0)).unwrap();
+    check_valid_for::set(&m.meta, Some(0)).unwrap();
     // 真的一遍遍重读时，读到第三次就出错，测试不会停不下来。
     m.controls[0].hold(Op::Get);
     let removed = std::thread::scope(|s| {
@@ -314,8 +314,8 @@ fn what_is_known_to_wait_is_judged_again_only_when_something_changed() {
     let changes: [(&str, Change, (usize, usize)); 7] = [
         ("上线", |m, _, at| m.set_offline(at, false), (3, 0)),
         (
-            "确认有效期",
-            |m, _, _| confirm_window::set(&m.meta, Some(2 * 24 * 3600 * 1000)).unwrap(),
+            "核对有效期",
+            |m, _, _| check_valid_for::set(&m.meta, Some(2 * 24 * 3600 * 1000)).unwrap(),
             (0, 3),
         ),
         (
@@ -441,7 +441,7 @@ fn evict(m: &Multi) -> (usize, usize, usize) {
 fn what_cannot_be_confirmed_is_read_once_and_not_every_round() {
     // 两份都坏了。
     let (m, _, o) = expired_cache();
-    confirm_window::set(&m.meta, Some(0)).unwrap();
+    check_valid_for::set(&m.meta, Some(0)).unwrap();
     for i in at(&m, o) {
         m.controls[i].overwrite_directly(o, b"garbage".to_vec());
     }
@@ -460,7 +460,7 @@ fn what_cannot_be_confirmed_is_read_once_and_not_every_round() {
     };
     let m3 = Multi::new(3, two(&[0, 1, 2]));
     let (_, o3) = one_object(&m3);
-    confirm_window::set(&m3.meta, Some(0)).unwrap();
+    check_valid_for::set(&m3.meta, Some(0)).unwrap();
     m3.controls[1].fail_object(o3, io());
     m3.set_policy(two(&[0, 1]));
     assert_eq!(m3.layer.reconcile().unwrap().waiting, 1);
@@ -831,10 +831,10 @@ fn an_offline_copy_counts_only_when_confirmed_within_the_window() {
     m.set_offline(durable, true);
     assert_eq!(m.layer.evict_expired().unwrap(), 1);
 
-    // 确认有效期是 0：读不到的不算。
+    // 核对有效期是 0：读不到的不算。
     let (m, _, o) = expired_cache();
     let durable = durable_at(&m, o);
-    confirm_window::set(&m.meta, Some(0)).unwrap();
+    check_valid_for::set(&m.meta, Some(0)).unwrap();
     m.layer.check().unwrap();
     m.clock.advance(Duration::from_secs(1));
     m.set_offline(durable, true);
@@ -958,12 +958,12 @@ fn the_network_is_read_last_but_read_when_nothing_else_will_do() {
     assert_eq!(m.controls[0].gets(), 1);
 }
 
-/// 搬走一份：来源为复制读一次，写下的那份读回来确认一次；确认有效期是 0 也不多读。
+/// 搬走一份：来源为复制读一次，写下的那份读回来确认一次；核对有效期是 0 也不多读。
 #[test]
 fn moving_a_copy_reads_the_source_and_the_new_copy_once_each() {
     let m = Multi::new(2, named(&[0]));
     let (_, o) = one_object(&m);
-    confirm_window::set(&m.meta, Some(0)).unwrap();
+    check_valid_for::set(&m.meta, Some(0)).unwrap();
     m.set_policy(named(&[1]));
     let r = m.layer.reconcile().unwrap();
     assert_eq!((r.copied, r.removed), (1, 1));
@@ -976,7 +976,7 @@ fn moving_a_copy_reads_the_source_and_the_new_copy_once_each() {
 fn what_was_read_for_one_removal_serves_the_next() {
     let m = Multi::new(4, copies(4));
     let (_, o) = one_object(&m);
-    confirm_window::set(&m.meta, Some(0)).unwrap();
+    check_valid_for::set(&m.meta, Some(0)).unwrap();
     m.set_policy(named(&[3]));
     assert_eq!(m.layer.reconcile().unwrap().removed, 3);
     assert_eq!(at(&m, o), BTreeSet::from([3]));
@@ -1075,10 +1075,13 @@ fn a_failure_noted_about_the_location_not_waited_for_changes_nothing() {
     let (m, _, o) = expired_cache();
     let durable = durable_at(&m, o);
     m.set_offline(durable, true);
-    let what = drop_waiting(&m.layer.waits().unwrap(), durable, true, true);
+    let what = delete_waiting(&m.layer.waits().unwrap(), durable, true, true);
     let l = lid(durable);
     *m.layer.after_confirm.lock().unwrap() = Some(Box::new(move |x| x.note_failed(o, l)));
-    let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    let r = m
+        .layer
+        .delete_waiting_with(&what, &mut |_, _| true)
+        .unwrap();
     assert_eq!((r.cache.0, r.kept), (1, 0));
 }
 
@@ -1090,7 +1093,7 @@ fn a_reason_that_goes_away_during_a_long_eviction_saves_the_rest() {
     let by_disk = {
         let mut p = cached(false, true);
         p.min_copies = MinCopies::of(2).counted_by("disk");
-        p.expected_placement[0].count = crate::placement::Count::All;
+        p.durable_requirement[0].count = crate::placement::Count::All;
         p
     };
     let drain: Edit = |m| m.edit_location(0, |l| l.desired = DesiredState::Drained);
@@ -1120,7 +1123,7 @@ fn a_reason_that_goes_away_during_a_long_eviction_saves_the_rest() {
             if what == "改了标签" {
                 m.edit_location(3, |l| _ = l.tags.remove("disk"));
                 let mut p = policy.clone();
-                p.expected_placement = named(&[2, 3]).expected_placement;
+                p.durable_requirement = named(&[2, 3]).durable_requirement;
                 m.set_policy(p);
             }
             for _ in 0..3 {
@@ -1296,10 +1299,10 @@ fn a_quarantined_copy_that_is_the_last_hope_is_not_deleted() {
 
 // ---- 等待确认的副本：汇总，不等了直接删 ----
 
-use crate::data::{DropWaiting, Waits};
+use crate::data::{DeleteWaiting, Waits};
 
-fn drop_waiting(w: &Waits, at: usize, cache: bool, surplus: bool) -> DropWaiting {
-    DropWaiting {
+fn delete_waiting(w: &Waits, at: usize, cache: bool, surplus: bool) -> DeleteWaiting {
+    DeleteWaiting {
         location: lid(at),
         cache,
         surplus,
@@ -1406,15 +1409,20 @@ fn not_waiting_deletes_just_the_batch_that_was_shown() {
     m.set_offline(durable, true);
     let shown = m.layer.waits().unwrap();
     // 看的是只删缓存副本，不能拿去连多余的也删。
-    let mut other = drop_waiting(&shown, durable, true, false);
+    let mut other = delete_waiting(&shown, durable, true, false);
     other.surplus = true;
-    assert!(m.layer.drop_waiting_with(&other, &mut |_, _| true).is_err());
+    assert!(
+        m.layer
+            .delete_waiting_with(&other, &mut |_, _| true)
+            .is_err()
+    );
     // 只勾多余的副本：没有这一类，什么都不删。
     let r = m
         .layer
-        .drop_waiting_with(&drop_waiting(&shown, durable, false, true), &mut |_, _| {
-            true
-        })
+        .delete_waiting_with(
+            &delete_waiting(&shown, durable, false, true),
+            &mut |_, _| true,
+        )
         .unwrap();
     assert_eq!((r.cache.0, r.surplus.0, r.kept), (0, 0, 0));
     assert_eq!(at(&m, o).len(), 2);
@@ -1426,18 +1434,21 @@ fn not_waiting_deletes_just_the_batch_that_was_shown() {
     for i in 2..4 {
         m.set_offline(i, true);
     }
-    let what = drop_waiting(&shown, durable, true, false);
+    let what = delete_waiting(&shown, durable, true, false);
     if durable_at(&m, o2) == durable {
         let e = m
             .layer
-            .drop_waiting_with(&what, &mut |_, _| true)
+            .delete_waiting_with(&what, &mut |_, _| true)
             .unwrap_err();
         assert!(e.to_string().contains("重新看过"), "{e}");
         assert_eq!(at(&m, o).len(), 2);
     }
     let shown = m.layer.waits().unwrap();
-    let what = drop_waiting(&shown, durable, true, false);
-    let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    let what = delete_waiting(&shown, durable, true, false);
+    let r = m
+        .layer
+        .delete_waiting_with(&what, &mut |_, _| true)
+        .unwrap();
     assert!(r.cache.0 >= 1 && r.kept == 0, "{r:?}");
     assert_eq!(at(&m, o), BTreeSet::from([durable]));
     assert!(m.controls[cache].contains(o), "文件过了宽限期才删");
@@ -1450,7 +1461,7 @@ fn not_waiting_deletes_just_the_batch_that_was_shown() {
 fn not_waiting_is_refused_when_more_files_would_be_left_only_there() {
     // 缓存副本在 0 或 1，持久副本在 2 和 3，都离线：等 2，删完还有 3 上的。
     let mut policy = cached(false, true);
-    policy.expected_placement[0].count = crate::placement::Count::N(2);
+    policy.durable_requirement[0].count = crate::placement::Count::N(2);
     let m = Multi::new(4, policy);
     let (_, o) = one_object(&m);
     m.layer.reconcile().unwrap();
@@ -1465,12 +1476,15 @@ fn not_waiting_is_refused_when_more_files_would_be_left_only_there() {
     let now = m.layer.waits().unwrap();
     let batch = &now.at[&lid(2)].batch;
     assert_eq!((batch.cache.0, batch.only_there), (1, [1, 0, 1]));
-    let what = drop_waiting(&shown, 2, true, false);
-    let e = m.layer.drop_waiting_with(&what, &mut |_, _| true);
+    let what = delete_waiting(&shown, 2, true, false);
+    let e = m.layer.delete_waiting_with(&what, &mut |_, _| true);
     assert!(e.unwrap_err().to_string().contains("重新看过"));
     assert_eq!(at(&m, o).len(), 2);
-    let what = drop_waiting(&now, 2, true, false);
-    let done = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+    let what = delete_waiting(&now, 2, true, false);
+    let done = m
+        .layer
+        .delete_waiting_with(&what, &mut |_, _| true)
+        .unwrap();
     assert_eq!((done.cache.0, done.kept), (1, 0));
 }
 
@@ -1493,8 +1507,11 @@ fn not_waiting_still_reads_what_is_online() {
         }
         let shown = m.layer.waits().unwrap();
         assert_eq!(shown.at[&lid(0)].batch.surplus, (1, 6));
-        let what = drop_waiting(&shown, 0, false, true);
-        let r = m.layer.drop_waiting_with(&what, &mut |_, _| true).unwrap();
+        let what = delete_waiting(&shown, 0, false, true);
+        let r = m
+            .layer
+            .delete_waiting_with(&what, &mut |_, _| true)
+            .unwrap();
         assert_eq!(m.controls[1].gets(), 1);
         if spoiled {
             assert_eq!((r.surplus.0, r.kept), (0, 1));
@@ -1515,16 +1532,20 @@ fn not_waiting_can_be_cancelled_and_is_refused_after_a_recovery() {
     m.set_policy(named(&[0]));
     m.set_offline(0, true);
     let shown = m.layer.waits().unwrap();
-    let what = drop_waiting(&shown, 0, true, true);
+    let what = delete_waiting(&shown, 0, true, true);
     let r = m
         .layer
-        .drop_waiting_with(&what, &mut |done, _| done < 1)
+        .delete_waiting_with(&what, &mut |done, _| done < 1)
         .unwrap();
     assert!(r.cancelled);
     assert_eq!(r.surplus.0, 1);
     super::multi_location::hold_recovery(&m, true);
     assert_eq!(m.layer.waits().unwrap(), Waits::default());
-    assert!(m.layer.drop_waiting_with(&what, &mut |_, _| true).is_err());
+    assert!(
+        m.layer
+            .delete_waiting_with(&what, &mut |_, _| true)
+            .is_err()
+    );
 }
 
 // ---- 随机：文件随机消失、损坏，我们的删除从不拿走最后一份好的 ----
@@ -1554,7 +1575,7 @@ enum Step {
     CacheJobs,
     Reclaim,
     /// 不等第几个存储位置了，直接删。
-    DropWaiting(usize),
+    DeleteWaiting(usize),
 }
 
 fn arb_step() -> impl Strategy<Value = Step> {
@@ -1577,7 +1598,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         1 => (0usize..2).prop_map(Step::Read),
         1 => Just(Step::CacheJobs),
         2 => Just(Step::Reclaim),
-        1 => (0usize..4).prop_map(Step::DropWaiting),
+        1 => (0usize..4).prop_map(Step::DeleteWaiting),
     ]
 }
 
@@ -1601,7 +1622,7 @@ fn good(
 
 fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
     let m = Multi::new(4, copies(2));
-    confirm_window::set(&m.meta, window).unwrap();
+    check_valid_for::set(&m.meta, window).unwrap();
     m.mark_spare(3);
     let ids = [m.layer.create().unwrap(), m.layer.create().unwrap()];
     let mut policies = [copies(2), copies(2)];
@@ -1677,13 +1698,13 @@ fn run(steps: &[Step], window: Option<u64>) -> Result<(), String> {
                 m.clock.advance(Duration::from_secs(3600));
                 m.layer.reclaim().map_err(|e| format!("{n} {e}"))?;
             }
-            Step::DropWaiting(i) => {
+            Step::DeleteWaiting(i) => {
                 let shown = m.layer.waits().map_err(|e| format!("{n} {e}"))?;
                 if shown.at.contains_key(&lid(*i)) {
-                    let what = drop_waiting(&shown, *i, true, true);
+                    let what = delete_waiting(&shown, *i, true, true);
                     let done = m
                         .layer
-                        .drop_waiting_with(&what, &mut |_, _| true)
+                        .delete_waiting_with(&what, &mut |_, _| true)
                         .map_err(|e| format!("{n} {e}"))?;
                     let batch = &shown.at[&lid(*i)].batch;
                     let all = done.cache.0 + done.surplus.0 + done.kept;

@@ -48,7 +48,7 @@ pub struct EvictReport {
     pub waiting: usize,
     /// 中途被取消：没处理的过期缓存副本留给下一次。
     pub cancelled: bool,
-    /// 恢复保护期间（见 [`crate::recovery`]），一份也没淘汰。
+    /// 恢复后保护期间（见 [`crate::recovery`]），一份也没淘汰。
     pub held: bool,
 }
 
@@ -393,7 +393,7 @@ impl DataLayer {
         if !self.still_due(of, view)? || (for_space && !short_at(&self.view(), loc)) {
             return Ok(Evicted::No);
         }
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         // 删除的事务里再确认一次：仍然是能淘汰的缓存副本，去掉之后仍然够保底份数，确认过的都还算数。
         let done = self.with_notes(|c, notes| {
             let tx = c.transaction()?;
@@ -584,7 +584,7 @@ pub(super) fn short_of_space(
     // 已经等着回收的文件：去掉了记录（不是这里的副本了），文件还在。进行中的写入和
     // 复制的登记不算：写成之后是副本，不会腾出空间。
     let pending: i64 = c.query_row(
-        "SELECT COALESCE(SUM(g.file_size), 0) FROM gc_queue g
+        "SELECT COALESCE(SUM(g.file_size), 0) FROM reclaim_queue g
          WHERE g.location_id=?1 AND g.lease=0
            AND NOT EXISTS (SELECT 1 FROM replica r
                            WHERE r.object_id = g.object_id

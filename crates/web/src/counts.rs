@@ -192,7 +192,7 @@ pub(crate) fn survey(svc: &Services, fresh: bool) -> Option<Arc<Counted<Survey>>
 
 /// 等待确认的副本，和别的副本读不出来、因而没有删的。和 [`survey`] 一样留着再用一会儿。
 pub(crate) fn waits(svc: &Services, fresh: bool) -> Option<Arc<Counted<(Waits, Unconfirmed)>>> {
-    let window = filestore_core::confirm_window::get(&svc.meta).ok()?.value;
+    let window = filestore_core::check_valid_for::get(&svc.meta).ok()?.value;
     let key = format!("{}\n{window}", situation(svc)?);
     let layer = svc.layer.clone();
     let count = move || Some((layer.waits().ok()?, layer.unconfirmed().ok()?));

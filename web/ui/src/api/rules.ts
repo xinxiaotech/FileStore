@@ -107,7 +107,7 @@ export const fileKey = (group: ApplyGroupId, path: string, name: string) => `${g
 
 function toImpact(p: ApiPreview): ApplyImpact {
   const notes = [...p.conflicts]
-  if (p.fewer) notes.unshift(`${p.fewer.fileCount.toLocaleString()} 个文件的持久副本会从 ${p.fewer.from} 份减到 ${p.fewer.to} 份${p.reclaimBytes > 0 ? '，多出的会被回收' : ''}。`)
+  if (p.fewer) notes.unshift(`${p.fewer.fileCount.toLocaleString()} 个文件的持久副本会从 ${p.fewer.from} 份减到 ${p.fewer.to} 份${p.reclaimBytes > 0 ? '，多出的会被移除' : ''}。`)
   if (p.later) notes.push(laterText(p.later))
   for (const s of p.short) notes.push(`${s.location} 要放 ${size(s.need)}，${s.room == null ? '不知道还剩多少' : `只剩 ${size(s.room)}`}。`)
   return {

@@ -120,7 +120,7 @@ impl DataLayer {
                 c.execute(
                     "UPDATE location SET settled_key=key_id, key_file_stale=1
                      WHERE location_id=?1 AND key_id=?2
-                       AND NOT EXISTS (SELECT 1 FROM gc_queue
+                       AND NOT EXISTS (SELECT 1 FROM reclaim_queue
                                        WHERE location_id=?1 AND key_id<>?2 AND lease=1)",
                     params![loc.0.as_slice(), key.0.as_slice()],
                 )?;
@@ -163,12 +163,9 @@ impl DataLayer {
                 continue;
             }
             let why = match l.desired {
-                DesiredState::ReadOnly => Some("只读"),
-                DesiredState::Drained => Some("排空中"),
-                DesiredState::Offline => Some("下线"),
-                DesiredState::Pending => Some("待启用"),
                 DesiredState::Enabled if !l.available() => Some("离线"),
                 DesiredState::Enabled => None,
+                desired => Some(desired.label()),
             };
             let unread = self.meta.with(|c| crate::unchecked::unread(c, l.id))?;
             let why = why.or(unread.then_some("还没有查过它上面实际有什么，查过之后再重写"));
@@ -302,7 +299,7 @@ impl DataLayer {
                 return Ok(None);
             }
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
                  VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)
                  ON CONFLICT(object_id, location_id, key_id)
                  DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
@@ -321,7 +318,7 @@ impl DataLayer {
             let now = ts(self.clock.now());
             let _ = self.meta.with(|c| {
                 Ok(c.execute(
-                    "UPDATE gc_queue SET due_at=?4, lease=0
+                    "UPDATE reclaim_queue SET due_at=?4, lease=0
                      WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
                     params![object.0.as_slice(), loc.0.as_slice(), new.0.as_slice(), now],
                 )?)
@@ -354,12 +351,12 @@ impl DataLayer {
         #[cfg(test)]
         self.rewrite_step(3);
         self.forget_verified(object, loc);
-        let grace = ts(self.clock.now().plus(self.options.gc_grace));
+        let grace = ts(self.clock.now().plus(self.options.reclaim_grace));
         let switched = self.meta.with(|c| {
             let tx = c.transaction()?;
             let file = params![object.0.as_slice(), loc.0.as_slice(), new.0.as_slice()];
             let registered = tx.execute(
-                "DELETE FROM gc_queue
+                "DELETE FROM reclaim_queue
                  WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
                 file,
             )?;

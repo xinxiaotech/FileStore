@@ -1,8 +1,9 @@
 //! FileStore 核心库。
 
+pub mod benchmark;
+pub mod check_valid_for;
 pub mod clock;
 pub mod compression;
-pub mod confirm_window;
 pub mod data;
 pub mod digest;
 pub mod encryption;
@@ -20,7 +21,6 @@ pub mod policy_store;
 pub mod recovery;
 pub mod reserve;
 pub mod snapshot;
-pub mod speed;
 pub mod storage;
 pub mod tasks;
 pub mod unchecked;

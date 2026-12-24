@@ -485,7 +485,7 @@ fn write_key_leaked(c: &Connection, loc: LocationId) -> Result<bool, DataError> 
     )?)
 }
 
-/// 删掉这个存储位置的全部密钥文件：添加没有成功时撤掉。
+/// 删掉这个存储位置的全部密钥文件：添加失败时撤掉。
 pub(crate) fn remove_all(meta: &Meta, loc: LocationId, store: &dyn ObjectStore) {
     let (Ok(fs), Ok(names)) = (fs_bytes(meta), store.list_snapshots()) else {
         return;

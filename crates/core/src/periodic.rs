@@ -1,7 +1,7 @@
 //! 定期检查的周期：每个存储位置上的副本多久核对一次。
 //!
 //! 和保留空间一样按三层取最先有值的一层：存储位置自己的设置（存在存储位置的记录里）、
-//! 文件系统级的设置（存在元数据库的 `param` 表里）、内置默认（30 天）。每层可以是一个周期，
+//! 整个文件系统的设置（存在元数据库的 `param` 表里）、内置默认（30 天）。每层可以是一个周期，
 //! 也可以是“不定期检查”。常驻进程按轮做定期检查，每轮只读最后核对时间早于周期的副本，
 //! 见数据层的 [`crate::data::DataLayer::periodic_check_with`]。
 
@@ -21,7 +21,7 @@ pub const BUILTIN: CheckEvery = CheckEvery::Every(30 * DAY_MS);
 /// 周期至少 1 天：两轮定期检查之间本来就至少隔一天，更短的周期不起作用。
 pub const MIN_MS: u64 = DAY_MS;
 
-/// 文件系统级的周期在 `param` 表里的键。
+/// 整个文件系统的周期在 `param` 表里的键。
 const PARAM_KEY: &str = "check_every";
 
 /// 一层设置：一个周期，或者不定期检查。
@@ -102,7 +102,7 @@ pub(crate) fn decode(s: Option<String>) -> Option<CheckEvery> {
     }
 }
 
-/// 生效的一层：存储位置自己的、文件系统级的、内置默认，取最先有值的。
+/// 生效的一层：存储位置自己的、整个文件系统的、内置默认，取最先有值的。
 pub fn resolve(own: Option<CheckEvery>, global: Option<CheckEvery>) -> (CheckEvery, Layer) {
     match (own, global) {
         (Some(c), _) => (c, Layer::Location),
@@ -111,12 +111,12 @@ pub fn resolve(own: Option<CheckEvery>, global: Option<CheckEvery>) -> (CheckEve
     }
 }
 
-/// 文件系统级的周期；没有设置时 `None`（用内置默认）。
+/// 整个文件系统的周期；没有设置时 `None`（用内置默认）。
 pub fn global(meta: &Meta) -> Result<Option<CheckEvery>, DataError> {
     Ok(decode(meta.get_param(PARAM_KEY)?))
 }
 
-/// 设置文件系统级的周期；`None` 改回内置默认。
+/// 设置整个文件系统的周期；`None` 改回内置默认。
 pub fn set_global(meta: &Meta, value: Option<CheckEvery>) -> Result<(), DataError> {
     meta.put_param(PARAM_KEY, value.map(|v| v.to_string()).as_deref())
 }

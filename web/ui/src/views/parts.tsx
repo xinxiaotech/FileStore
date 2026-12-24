@@ -282,7 +282,7 @@ export function SizeField(p: { label: string; value: SizeValue; onChange?: (v: S
   )
 }
 
-/** 保留空间：“[数][单位] 或总空间的 [比例]%”，两者取较大者，都可以留空。文件系统级设置和单个存储位置都用它。 */
+/** 保留空间：“[数][单位] 或总空间的 [比例]%”，两者取较大者，都可以留空。整个文件系统的设置和单个存储位置都用它。 */
 export function ReserveField(p: { label: string; value: Reserve; onChange?: (v: Reserve) => void; hint?: ReactNode }) {
   return (
     <Compound label={p.label} hint={p.hint ?? '绝对值和比例都写时取较大者；只用一种就把另一种留空。填 0 表示不保留。'}>

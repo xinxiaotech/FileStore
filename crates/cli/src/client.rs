@@ -32,8 +32,15 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
     let backup;
     let mut backup_bytes: &[u8];
     let stdin: Option<&mut dyn Read> = match command {
-        Command::File(files::FileCommand::Put { file, .. })
-        | Command::Blob(BlobCommand::Write { file, .. }) => match file {
+        Command::File(files::FileCommand::Put { source, .. }) if !files::is_stdin(source) => {
+            local_file = open(source)?;
+            Some(&mut local_file)
+        }
+        Command::File(files::FileCommand::Put { .. }) => {
+            stdin_handle = std::io::stdin();
+            Some(&mut stdin_handle)
+        }
+        Command::Debug(DebugCommand::Blob(BlobCommand::Write { file, .. })) => match file {
             Some(p) => {
                 local_file = open(p)?;
                 Some(&mut local_file)
@@ -53,7 +60,7 @@ pub(crate) fn forward(command: &Command, ep: &remote::Endpoint) -> Result<(), Fa
     let mut out_file;
     let mut out_std;
     let out: &mut dyn Write = match command {
-        Command::Blob(BlobCommand::Read { out: Some(p), .. }) => {
+        Command::Debug(DebugCommand::Blob(BlobCommand::Read { out: Some(p), .. })) => {
             out_file = std::fs::File::create(p).map_err(|x| format!("{}：{x}", p.display()))?;
             &mut out_file
         }

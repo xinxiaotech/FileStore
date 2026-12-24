@@ -2,7 +2,7 @@
 //! 过），要等存储位置上线的。按在等哪个存储位置汇总，不另外记，每次按现在的副本记录、策略和存储位置
 //! 的状态现算，和真的调和、淘汰用同一套判断（见 `forecast`）。
 //!
-//! 用户也可以不等：[`DataLayer::drop_waiting_with`] 把只等某个存储位置的那一批删掉，那里的副本不经
+//! 用户也可以不等：[`DataLayer::delete_waiting_with`] 把只等某个存储位置的那一批删掉，那里的副本不经
 //! 核对就算数，别的规则都不变。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,7 +15,7 @@ use super::reconcile::Removal;
 use super::replica_stream::{ReplicaStream, id_at};
 use super::survey::Amount;
 use super::{BlobId, DataError, DataLayer, ObjectReplicas, ts};
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 use crate::digest::Digest;
 use crate::placement::{
     DesiredState, LocationInfo, ObservedState, Policy, needing_room, plan_avoiding,
@@ -230,7 +230,7 @@ fn outcome(
 
 /// 用户选了不等的一批。
 #[derive(Clone, Debug)]
-pub struct DropWaiting {
+pub struct DeleteWaiting {
     /// 不等哪个存储位置。
     pub location: LocationId,
     /// 删哪几类。
@@ -273,7 +273,7 @@ pub const CHANGED: &str = "等待确认的副本和你看到的不一样了，�
 
 impl DataLayer {
     /// 现在等待确认的副本。存储位置都读得到时不用看副本；否则要看一遍，在只读的连接上，副本很多时要
-    /// 几秒，期间别的操作照常。恢复保护期间什么都不删，没有在等的。
+    /// 几秒，期间别的操作照常。恢复后保护期间什么都不删，没有在等的。
     pub fn waits(&self) -> Result<Waits, DataError> {
         Ok(self.sum_up(&self.waiting_items()?))
     }
@@ -510,9 +510,9 @@ impl DataLayer {
     /// 不等 `what.location` 上线，把用户看过的那一批（只等它的）删掉：它上面的副本不经核对就算数，在线
     /// 的照样先读，读出有问题的不删。那一批和用户看到的不一样时什么都不做，返回 [`CHANGED`]。每处理
     /// 一个 object 之前调用 `progress(已处理的个数, 总数)`，它返回假就取消，已经删的不撤回。
-    pub fn drop_waiting_with(
+    pub fn delete_waiting_with(
         &self,
-        what: &DropWaiting,
+        what: &DeleteWaiting,
         progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<DroppedReport, DataError> {
         crate::recovery::refuse_while_held(&self.meta)?;
@@ -537,12 +537,12 @@ impl DataLayer {
                 report.cancelled = true;
                 break;
             }
-            self.drop_waiting_of(&item, what.location, &mut report)?;
+            self.delete_waiting_of(&item, what.location, &mut report)?;
         }
         Ok(report)
     }
 
-    fn drop_waiting_of(
+    fn delete_waiting_of(
         &self,
         item: &Item,
         trusted: LocationId,
