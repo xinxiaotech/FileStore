@@ -8,9 +8,7 @@ use filestore_core::data::{DataLayer, DrainWaits};
 use filestore_core::location_preview::{self, LocationChange, LocationPreview, Progress};
 use filestore_core::locations;
 use filestore_core::meta::Meta;
-use filestore_core::placement::{
-    DesiredState, LocationNames, Locations as _, Tags, by_configuration, plan,
-};
+use filestore_core::placement::{DesiredState, LocationNames, Locations as _, Tags};
 use filestore_core::policy_store;
 use filestore_core::reserve::{self, Reserve};
 use filestore_core::snapshot::readable_time;
@@ -1691,14 +1689,7 @@ pub(crate) fn maintain_status(
 ) -> Result<(), Failure> {
     writeln!(out, "存储位置：").map_err(|e| e.to_string())?;
     write_locations(out, meta, live, daemon)?;
-    let copies = policy_store::get(meta)
-        .ok()
-        .and_then(|p| p.expected_placement.first().map(|r| r.count))
-        .map_or(1, |c| match c {
-            filestore_core::placement::Count::N(n) => n,
-            _ => 1,
-        });
-    let v = locations::overview(meta, copies).map_err(|e| e.to_string())?;
+    let survey = layer.survey().map_err(|e| e.to_string())?;
     let (total, free) = layer.capacity();
     writeln!(
         out,
@@ -1711,14 +1702,13 @@ pub(crate) fn maintain_status(
         out,
         "数据：{} 个 object，{} 字节，存下 {} 字节（压缩之后，一份副本）；可用空间 {free} / {total} 字节\
          （只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
-        v.object_count, v.object_bytes, v.stored_bytes
+        survey.objects.0, survey.objects.1, survey.stored_bytes
     )
     .map_err(|e| e.to_string())?;
     if let Some(w) = exposed_text(meta) {
         writeln!(out, "注意：{w}").map_err(|e| e.to_string())?;
     }
     // 备用存储位置上的副本只说明，不算待处理：预期位置补上之后自己会淘汰。
-    let survey = layer.survey().unwrap_or_default();
     let (fallback, fallback_bytes) = survey.fallback;
     if fallback > 0 {
         writeln!(
@@ -1756,34 +1746,26 @@ pub(crate) fn maintain_status(
              先用 metadata verify 看元数据库是否完好；是更新的版本写的就换用那个版本，不然只能从备份找回"
         ));
     }
-    if v.under_replicated_count > 0 {
+    for s in &survey.short {
         // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
-        let policy = policy_store::get(meta).map_err(|e| e.to_string())?;
-        let locations = live.locations();
-        let ideal = by_configuration(&locations);
-        let how = if plan(&policy, &ideal, &[]).full() {
-            "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
-        } else {
-            let selectors = policy.expected_placement.iter().map(|c| &c.selector);
-            let hint = policy_store::pending_hint(selectors, &locations);
+        let how = if s.unfillable {
+            let selectors = s.policy.expected_placement.iter().map(|c| &c.selector);
+            let hint = policy_store::pending_hint(selectors, &live.locations());
             let how = if hint.is_empty() {
-                "先改预期位置（fs policy、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                "先改预期位置（fs policy、fs binding、fs requirement set），或者添加符合条件的存储位置、取消排空"
             } else {
                 &hint
             };
-            format!(
-                "按现在的存储位置，文件系统级设置的预期位置凑不满，maintain reconcile 补不齐：{how}"
-            )
+            format!("按现在的存储位置，预期位置凑不满，maintain reconcile 补不齐：{how}")
+        } else {
+            "运行 maintain reconcile（存储位置都在线时才补得了）".to_string()
         };
-        todo.push(format!(
-            "{} 个 object 的副本不足：{how}",
-            v.under_replicated_count
-        ));
+        todo.push(format!("{} 个 object 的副本不足：{how}", s.object_count));
     }
-    if v.cache_only_count > 0 {
+    if survey.cache_only.0 > 0 {
         todo.push(format!(
             "{} 个 object 只有缓存副本，还没有持久副本：运行 maintain reconcile",
-            v.cache_only_count
+            survey.cache_only.0
         ));
     }
     let protected = survey.protected_cache.0;
@@ -1804,10 +1786,10 @@ pub(crate) fn maintain_status(
         };
         todo.push(format!("{}{what}", p.text));
     }
-    if v.quarantined_count > 0 {
+    let quarantined: usize = survey.locations.values().map(|o| o.quarantined_count).sum();
+    if quarantined > 0 {
         todo.push(format!(
-                    "{} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除",
-                    v.quarantined_count
+                    "{quarantined} 份副本被隔离（不算副本，记录和文件留着）：maintain quarantine list 查看，确认没用了用 maintain quarantine delete 删除"
                 ));
     }
     let waits = layer.waits().map_err(|e| e.to_string())?;

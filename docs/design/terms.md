@@ -45,6 +45,7 @@
 | 确认丢失的副本 | confirmed，`repair_held` 里 reason 为 `confirmed` 的行 | 照常修复时没能隔离（找不到另一份好副本）的暂缓修复的副本：不再暂缓，也不计入大量丢失的判定 |
 | 算数的副本 | counted replica，字段里写作 `counted` | 没有被隔离的副本：满足条目、算进保底份数、可以读的只有它们 |
 | 持久副本 | durable replica | 满足预期位置里某个条目的副本 |
+| 副本不足（的 object） | short，字段 `short_object_count`；其中按配置也凑不满的 unfillable，字段 `unfillable_object_count` | 按它所属文件的策略，预期位置有条目还缺持久副本 |
 | 缓存副本 | cached replica | 不满足任何条目的副本，带有效期 |
 | 受保护的缓存副本 | protected cached replica，字段里写作 `protected`、`protected_cache` | 去掉它剩下的副本就少于保底份数（或一份都不剩）的缓存副本：过了有效期也不淘汰 |
 | 内存缓存 | memory cache，`MemoryCache`，参数 `memory_cache_bytes` | 常驻进程（或一次命令）内存里留着的、最近读过的 object 的内容；和读缓存、缓存副本不是一回事，那些是存储位置上的副本 |

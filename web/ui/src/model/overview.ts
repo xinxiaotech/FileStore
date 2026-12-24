@@ -30,8 +30,10 @@ export interface OverviewData {
   cacheOnlyAgo?: string | null
   /** 这些数据现在在哪些存储位置上（写缓存、备用存储位置）；后端还没有时不给。 */
   cacheOnlyAt?: string[]
-  /** 持久副本不到 copies 份的 object 有几个。各文件要的份数不一样（有绑定）时没有一个数可说，不给。 */
-  short?: { copies: number; objectCount: number } | null
+  /** 副本不足的 object 有几个：按各文件自己的预期位置算，持久副本没有放够。 */
+  shortObjectCount: number
+  /** 其中按现在的存储位置（都在线、可写）也补不齐的。 */
+  unfillableObjectCount: number
   attention: AttentionItem[]
   locations: LocationInfo[]
   /** 各后台任务一句话的状态；后端还没有时不给。其中某一项的状态还没有时，那一项不给 value。 */

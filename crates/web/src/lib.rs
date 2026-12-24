@@ -965,34 +965,13 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
     fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
 }
 
-/// 每个文件都要这么多份持久副本：没有绑定另设预期位置，条目写的都是数。
-fn copies_wanted(svc: &Services) -> Option<usize> {
-    use filestore_core::placement::Count;
-    let config = filestore_core::policy_store::config(&svc.meta).ok()?;
-    if config
-        .bindings
-        .iter()
-        .any(|b| b.parts.expected_placement.is_some())
-    {
-        return None;
-    }
-    let policy = config.fs_level_policy().ok()?;
-    policy
-        .expected_placement
-        .iter()
-        .map(|c| match c.count {
-            Count::N(n) => Some(n),
-            Count::All => None,
-        })
-        .sum()
-}
-
 fn status(svc: &Services) -> Response {
     let owner = filestore_core::naming::root_owner(&svc.meta).ok().flatten();
     let (missing, key_problem) = encryption_api::missing(svc);
     let survey = counts::survey(svc, false);
-    let (cache_only, protected) = survey.as_ref().map_or(((0, 0), (0, 0)), |s| {
-        (s.value.cache_only, s.value.protected_cache)
+    let (cache_only, protected, short) = survey.as_ref().map_or_else(Default::default, |s| {
+        let v = &s.value;
+        (v.cache_only, v.protected_cache, v.short_count())
     });
     let (total, free) = svc.layer.capacity();
     let locs = svc.live.locations();
@@ -1004,24 +983,16 @@ fn status(svc: &Services) -> Response {
         200,
         json::object(&[
             ("dirty_bytes", svc.layer.dirty_bytes().to_string()),
-            // 下面四个数是什么时候的（毫秒）：副本很多时不是每次都现数。
+            // 下面几个数是什么时候的（毫秒）：副本很多时不是每次都现数。
             (
                 "counted_at",
                 json::opt_u64(survey.as_ref().map(|s| s.at_ms)),
             ),
             ("cache_only_object_count", cache_only.0.to_string()),
             ("cache_only_bytes", cache_only.1.to_string()),
-            // 持久副本不到要求的份数的 object；各文件要的份数不一样时没有一个数可说，是 null。
-            (
-                "short",
-                match (survey.as_ref(), copies_wanted(svc)) {
-                    (Some(s), Some(copies)) => json::object(&[
-                        ("copies", copies.to_string()),
-                        ("object_count", s.value.short_of(copies).to_string()),
-                    ]),
-                    _ => "null".into(),
-                },
-            ),
+            // 副本不足的 object，和其中按现在的存储位置（都在线、可写）也补不齐的。
+            ("short_object_count", short.0.to_string()),
+            ("unfillable_object_count", short.1.to_string()),
             // 靠缓存副本才达到保底份数的 object（只有缓存副本的也在其中）。
             ("protected_cache_object_count", protected.0.to_string()),
             ("protected_cache_bytes", protected.1.to_string()),

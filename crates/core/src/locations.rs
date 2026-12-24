@@ -384,28 +384,6 @@ fn find_by_name(meta: &Meta, name: &str) -> Result<LocationId, ControlError> {
         .ok_or_else(|| ControlError(format!("没有名为 {name} 的存储位置")))
 }
 
-/// 整个文件系统里数据的概况。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Overview {
-    pub object_count: u64,
-    /// 压缩之前的大小，和存下的（压缩之后的）大小；一个 object 只算一次，不管有几份副本。
-    pub object_bytes: u64,
-    pub stored_bytes: u64,
-    /// 持久副本数少于要求的 object 数（不算缓存副本）。
-    pub under_replicated_count: u64,
-    /// 没有任何持久副本、只在缓存里的 object 数。
-    pub cache_only_count: u64,
-    /// 等待物理删除的文件数。
-    pub pending_delete_count: u64,
-    /// 被隔离的副本数。它们不算副本：上面几项都不把它们算进去。
-    pub quarantined_count: u64,
-}
-
-/// 数据概况；`copies` 是策略要求的副本数。
-pub fn overview(meta: &Meta, copies: usize) -> Result<Overview, ControlError> {
-    Ok(crate::data::overview(meta, copies)?)
-}
-
 /// 存储位置标签写得对不对：预览和保存用同一套核对。
 pub(crate) fn check_tags(tags: &Tags) -> Result<(), ControlError> {
     if tags
@@ -2425,11 +2403,6 @@ mod tests {
         meta.with(|c| Ok(c.execute("UPDATE replica SET expire_at=NULL, fallback=0", [])?))
             .unwrap();
 
-        // 概况：1 号只有一份持久副本；被隔离的另外计数。
-        let v = overview(&meta, 2).unwrap();
-        assert_eq!((v.object_count, v.under_replicated_count), (2, 1));
-        assert_eq!((v.cache_only_count, v.quarantined_count), (0, 1));
-
         // 移除：副本搬空了，被隔离的那份不挡移除，它的记录一并丢掉；暂缓修复的记录也不留。
         set_desired(&meta, "a", DesiredState::Drained).unwrap();
         let held = |sql: &str| {
@@ -2454,7 +2427,11 @@ mod tests {
             }
         );
         assert_eq!(list(&meta).unwrap().len(), 1);
-        assert_eq!(overview(&meta, 2).unwrap().quarantined_count, 0);
+        assert!(
+            !crate::data::occupancies(&meta)
+                .unwrap()
+                .contains_key(&ra.id)
+        );
         let left = "SELECT COUNT(*) FROM repair_held WHERE object_id=?1 AND location_id=?2";
         assert_eq!(held(left).unwrap(), 0);
     }

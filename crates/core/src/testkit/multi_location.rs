@@ -3330,6 +3330,41 @@ fn structure_lists_written_tiles_their_slices_objects_and_replicas() {
     ));
 }
 
+/// 副本不足按每个 object 自己的策略、用调和的那个规划算：看全部条目，也看副本放对了没有。
+#[test]
+fn the_survey_counts_short_objects_by_their_own_plan() {
+    let two = |a: &str, b: &str| {
+        let clause = |disk| ReplicaRequirementClause::n_of(1, Selector::tag("disk", disk));
+        Policy::new(vec![clause(a), clause(b)])
+    };
+    let m = Multi::new(3, copies(1));
+    let write = |n: u64| {
+        let id = m.layer.create().unwrap();
+        m.layer.write_at(id, 0, &[n as u8; 6]).unwrap();
+        m.flush(id).unwrap();
+        id
+    };
+    let ids = [write(1), write(2)];
+    let short = || m.layer.survey().unwrap().short_count();
+    assert_eq!(short(), (0, 0));
+    // 两个条目各要一份：各有一份，都差一份。
+    m.set_policy(two("a", "b"));
+    assert_eq!(short(), (2, 0));
+    m.layer.reconcile().unwrap();
+    assert_eq!(short(), (0, 0));
+    // 份数够，放错了地方：都算不足。另设了策略的按它自己的，凑不满的另外数。
+    m.set_policy(two("b", "b"));
+    m.set_blob_policy(ids[1], Some(copies(1)));
+    assert_eq!(short(), (1, 1));
+    m.set_blob_policy(ids[1], Some(copies(3)));
+    assert_eq!(short(), (2, 1));
+    // 没有被引用、等着回收的不算。
+    m.set_policy(copies(1));
+    m.layer.truncate(ids[1], 0).unwrap();
+    m.flush(ids[1]).unwrap();
+    assert_eq!(short(), (0, 0));
+}
+
 #[test]
 fn placement_status_counts_copies_by_the_worst_object_and_tracks_offline_locations() {
     use crate::data::Readable;

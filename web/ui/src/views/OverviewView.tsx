@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { size, span } from '../format'
-import { DESIRED_LABEL, writeBlock } from '../model/location'
+import { DESIRED_LABEL } from '../model/location'
 import type { OverviewData } from '../model/overview'
 import { snapshotLevel } from '../model/settings'
 import type { PageId } from '../model/shell'
@@ -21,9 +21,8 @@ export interface OverviewViewProps {
   onBackup: () => void
 }
 
-/** 还差副本：能放的存储位置比要的份数少时补不齐，照实说；够的时候也不保证补得上（条目可能还限定了放哪里）。 */
-const shortText = (copies: number, writable: number) =>
-  writable >= copies ? '还差副本' : writable === 0 ? '还差副本，现在没有能放的存储位置' : `还差副本，能放的存储位置只有 ${writable} 个`
+const shortText = (count: number, unfillable: number) =>
+  !count ? '没有' : !unfillable ? '等补齐' : unfillable === count ? '按现在的存储位置补不齐' : `其中 ${unfillable.toLocaleString()} 个按现在的存储位置补不齐`
 
 export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBackup }: OverviewViewProps) {
   const lastBackup = d.metadata.backup?.last ?? null
@@ -69,7 +68,11 @@ export function OverviewView({ data: d, now, onGo, onUpload, onAddLocation, onBa
             value={size(d.cacheOnlyBytes)}
             chip={<Chip kind={d.cacheOnlyBytes ? 'info' : 'ok'}>{d.cacheOnlyBytes ? (d.cacheOnlyAt ? `${d.cacheOnlyAt.join('、')} 上，等复制` : '等复制') : '没有'}{d.cacheOnlyAgo && ` · ${d.cacheOnlyAgo}数的`}</Chip>}
           />
-          {d.short && <Stat label={`持久副本不到 ${d.short.copies} 份的 object`} value={d.short.objectCount.toLocaleString()} chip={<Chip kind={d.short.objectCount ? 'warn' : 'ok'}>{d.short.objectCount ? shortText(d.short.copies, d.locations.filter((l) => writeBlock(l) == null).length) : '没有'}</Chip>} />}
+          <Stat
+            label={<>副本不足的 object <InfoTip label="什么是副本不足的 object">持久副本还没有按预期位置放够的 object，按各文件自己的策略算。补不齐的，要改预期位置，或者添加、启用存储位置。</InfoTip></>}
+            value={d.shortObjectCount.toLocaleString()}
+            chip={<Chip kind={d.shortObjectCount ? 'warn' : 'ok'}>{shortText(d.shortObjectCount, d.unfillableObjectCount)}</Chip>}
+          />
         </div>
         <Card title="需要你处理" right={<span className="muted">{attention.length} 项</span>}>
           {attention.length === 0 && <p style={{ margin: 0 }}>没有需要处理的事。</p>}

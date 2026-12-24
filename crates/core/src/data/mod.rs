@@ -77,8 +77,8 @@ pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
 use resolve::{SliceSpan, resolve};
 pub use rewrite::RewriteReport;
-pub use survey::{DrainBlockers, DrainWaits, Survey};
-pub(crate) use survey::{occupancies, overview};
+pub(crate) use survey::occupancies;
+pub use survey::{DrainBlockers, DrainWaits, Short, Survey};
 pub use undecodable::{Undecodable, undecodable_count};
 pub use unreadable::Unconfirmed;
 pub use verify::{

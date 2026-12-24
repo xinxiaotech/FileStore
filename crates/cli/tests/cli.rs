@@ -1271,6 +1271,48 @@ fn maintain_status_points_at_what_needs_doing() {
     assert!(s.contains("没有待处理的事"), "{s}");
 }
 
+/// 每个 object 按它自己文件的策略、看全部条目算，不是按文件系统级设置第一个条目的份数。
+#[test]
+fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &["--tile-size", "1024"]);
+    let fs = |args: &[&str]| ok(&db, args, None);
+    for name in ["home", "away"] {
+        let disk = dir.path().join(name);
+        std::fs::create_dir(&disk).unwrap();
+        let path = format!("path={}", disk.display());
+        let add = ["--driver", "local-dir", "-c", &path];
+        fs(&[&["location", "add", "--enable", name], &add[..]].concat());
+        fs(&["location", "set", name, "--tag", &format!("at={name}")]);
+        // 第一个文件只放在 home 上。
+        if name == "home" {
+            ok(&db, &["file", "put", "/a"], Some(b"a"));
+        }
+    }
+    let clauses = ["--clause", "1:at=home", "--clause", "1:at=away"];
+    fs(&[&["fs", "requirement", "add", "两处"], &clauses[..]].concat());
+    fs(&["fs", "policy", "--placement", "两处"]);
+    let s = fs(&["maintain", "status"]);
+    assert!(
+        s.contains("1 个 object 的副本不足：运行 maintain reconcile"),
+        "{s}"
+    );
+    fs(&["maintain", "reconcile"]);
+    assert!(fs(&["maintain", "status"]).contains("没有待处理的事"));
+
+    // 绑定给它另设的预期位置凑不满：和文件系统级设置凑不凑得满无关。
+    fs(&["file", "tag", "set", "/a", "kind=x"]);
+    fs(&["fs", "requirement", "add", "三份", "--clause", "3"]);
+    fs(&["fs", "binding", "add", "kind=x", "--placement", "三份"]);
+    ok(&db, &["file", "put", "/b"], Some(b"b"));
+    let s = fs(&["maintain", "status"]);
+    assert!(
+        s.contains("1 个 object 的副本不足：按现在的存储位置") && s.contains("补不齐"),
+        "{s}"
+    );
+}
+
 /// 两个存储位置、要两份的文件系统，里面有一个文件。
 fn two_copies(dir: &Path) -> std::path::PathBuf {
     let db = dir.join("fs.db");

@@ -270,15 +270,8 @@ pub(crate) fn list(svc: &Services) -> R {
         .iter()
         .any(|t| t.kind == Kind::Reconcile && t.paused());
     let paused_short = if reconcile_paused {
-        let copies = filestore_core::policy_store::get(&svc.meta)
-            .ok()
-            .and_then(|p| p.expected_placement.first().map(|r| r.count))
-            .map_or(1, |c| match c {
-                filestore_core::placement::Count::N(n) => n,
-                _ => 1,
-            });
         let survey = crate::counts::survey(svc, false).ok_or_else(crate::uncounted)?;
-        survey.value.short_of(copies).to_string()
+        survey.value.short_count().0.to_string()
     } else {
         "null".into()
     };
