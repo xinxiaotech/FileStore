@@ -56,8 +56,8 @@ pub fn make_dir(root: &Path, sub: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 在目录里实测创建、`fsync`、硬链接、改名和删除，完成后清理。
-pub fn probe_writable(root: &Path) -> io::Result<()> {
+/// 在目录里实测创建、`fsync`、硬链接（用得着时）、改名和删除，完成后清理。
+pub fn probe_writable(root: &Path, link: LinkMode) -> io::Result<()> {
     let name = format!(".probe-{}", hex(&random16()));
     make_dir(root, Path::new(&name))?;
     let dir = root.join(name);
@@ -70,7 +70,10 @@ pub fn probe_writable(root: &Path) -> io::Result<()> {
             .open(&a)?;
         f.write_all(b"probe")?;
         f.sync_all()?;
-        fs::hard_link(&a, dir.join("b"))?;
+        match link {
+            LinkMode::HardLink => fs::hard_link(&a, dir.join("b"))?,
+            LinkMode::Rename => fs::rename(&a, dir.join("b"))?,
+        }
         fs::rename(dir.join("b"), dir.join("c"))?;
         sync_dir(&dir)?;
         Ok(())

@@ -91,7 +91,8 @@ impl Driver for LocalDirDriver {
         if p.path.join(".location").exists() {
             return Ok(());
         }
-        probe_writable(&p.path).map_err(|e| format!("目录不可写，或文件系统缺少需要的操作：{e}"))
+        probe_writable(&p.path, p.link)
+            .map_err(|e| format!("目录不可写，或文件系统缺少需要的操作：{e}"))
     }
 
     fn open(&self, config: &Config) -> Result<Box<dyn ObjectStore>, StorageError> {
