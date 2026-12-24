@@ -541,6 +541,7 @@ impl ObjectStore for ExternalStore {
             total: n("total"),
             free: n("free"),
             filesystem: None,
+            reclaimable: None,
         };
         self.recent.lock().unwrap().stat = Some((Instant::now(), s));
         Ok(s)

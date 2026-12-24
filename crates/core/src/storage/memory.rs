@@ -462,6 +462,7 @@ impl ObjectStore for MemoryStore {
                 total: Some(cap),
                 free: Some(cap.saturating_sub(st.used)),
                 filesystem: None,
+                reclaimable: None,
             },
             None => Stat::default(),
         })
@@ -648,6 +649,7 @@ mod tests {
                 total: Some(10),
                 free: Some(4),
                 filesystem: None,
+                reclaimable: None,
             }
         );
         s.delete(oid(1)).unwrap();

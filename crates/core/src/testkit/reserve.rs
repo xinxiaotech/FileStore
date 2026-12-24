@@ -323,6 +323,7 @@ fn the_space_reported_to_df_counts_what_can_take_data_less_the_reserve_and_each_
         total: Some(total),
         free: Some(free),
         filesystem,
+        reclaimable: None,
     };
     // (存储位置的状态, 报告的空间, 保留空间)
     type Case = (&'static str, Box<dyn Fn(&mut LocationInfo)>, Stat, u64);

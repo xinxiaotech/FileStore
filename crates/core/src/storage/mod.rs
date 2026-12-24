@@ -49,7 +49,10 @@ impl DriverSource for Vec<std::sync::Arc<dyn Driver>> {
 pub fn builtin_drivers() -> Vec<std::sync::Arc<dyn Driver>> {
     vec![std::sync::Arc::new(local::LocalDirDriver)]
 }
-pub use types::{Capabilities, Config, DriverInfo, Limits, LocationId, ObjectId, Stat};
+pub use types::{
+    Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeStep, MergeUrgency,
+    ObjectId, Stat,
+};
 
 /// 驱动（类型）：一种存储实现，无状态。
 ///
@@ -101,6 +104,12 @@ pub trait ObjectStore: Send + Sync {
 
     /// 删除；不存在返回 [`StorageError::NotFound`]。不要求立即释放空间。
     fn delete(&self, id: ObjectId) -> Result<(), StorageError>;
+
+    /// 做一步合并，把删掉的 object 还占着的空间腾出来：最多抄 `max` 字节（至少一个 object），做到一半的
+    /// 下次接着做。删掉就腾出空间的驱动返回“不支持”。
+    fn merge_step(&self, _max: u64, _how: MergeUrgency) -> Result<MergeStep, StorageError> {
+        Err(StorageError::Unsupported)
+    }
 
     /// 总空间和可用空间，按需查询。
     fn stat(&self) -> Result<Stat, StorageError>;
