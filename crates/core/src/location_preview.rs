@@ -15,7 +15,7 @@ use std::sync::{Condvar, Mutex};
 
 use rusqlite::Connection;
 
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 use crate::data::forecast::{Forecast, forecast};
 use crate::data::replica_stream::{ReplicaStream, id_at};
 use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica};
@@ -562,7 +562,7 @@ impl Policies {
 
     /// 带着文件标签的文件按标签求出策略；别的文件和没有文件的 blob 都用文件系统级设置。
     fn load(c: &Connection, config: &policy_store::PolicyConfig) -> Result<Self, DataError> {
-        let mut out = Self::new(config.fs_level_policy()?);
+        let mut out = Self::new(config.resolved_default_policy()?);
         if config.bindings.is_empty() {
             return Ok(out);
         }
@@ -815,7 +815,7 @@ impl Compare<'_> {
         let views = [self.input.before, &self.after_view];
         let here = views.iter().flat_map(|v| v.iter());
         here.filter(|l| l.id == self.input.loc).any(|l| {
-            let clauses = &policy.expected_placement;
+            let clauses = &policy.durable_requirement;
             clauses.iter().any(|c| c.selector.matches(l)) || self.spare(l)
         })
     }
@@ -847,7 +847,7 @@ impl Compare<'_> {
         let ideal = forecast(policy, self.input.fallback, &world.ideal, replicas, false);
         let adds = !(plan.add.is_empty() && ideal.copy.is_empty());
         let roomy = plan_avoiding(policy, &world.roomy, &durable, &replicas.quarantined);
-        let clauses = &policy.expected_placement;
+        let clauses = &policy.durable_requirement;
         let min = &policy.min_copies;
         let takes = |l: &LocationInfo| {
             l.desired == DesiredState::Enabled && l.observed == ObservedState::Online
@@ -1091,7 +1091,7 @@ impl Compare<'_> {
             view.iter()
                 .filter(|l| l.participates() && !durable.contains(&l.id) && why(l))
                 .filter(|l| {
-                    let clauses = policy.expected_placement.iter().zip(&plan.clauses);
+                    let clauses = policy.durable_requirement.iter().zip(&plan.clauses);
                     clauses
                         .filter(|(_, p)| p.assigned < p.needed)
                         .any(|(c, _)| c.selector.matches(l))
@@ -1236,9 +1236,9 @@ pub(crate) fn estimate_remembering(
             None => {
                 let d = Rc::new(compare.delta(policy, &key.1, &worlds, size));
                 if d.stuck.as_ref().is_some_and(|s| s.0 == Obstacle::Named)
-                    && !named.contains(&policy.expected_placement)
+                    && !named.contains(&policy.durable_requirement)
                 {
-                    named.push(policy.expected_placement.clone());
+                    named.push(policy.durable_requirement.clone());
                 }
                 memo.insert((number, room), d.clone());
                 d

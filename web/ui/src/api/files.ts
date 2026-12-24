@@ -138,7 +138,7 @@ interface ApiFile {
   /** 文件标签和来源：entry 是 mount、web、cli、api。 */
   fileTags: ApiFileTag[]
   /** 策略各部分的值和来源；不是普通文件时是 null。 */
-  policy: { part: 'expected_placement' | 'min_copies' | 'read' | 'write'; text: string; from: 'binding' | 'fs_level' | 'builtin'; bindingNumber: number | null; bindingCondition: string | null }[] | null
+  policy: { part: 'durable_requirement' | 'min_copies' | 'read' | 'write'; text: string; from: 'binding' | 'default_policy' | 'builtin'; bindingNumber: number | null; bindingCondition: string | null }[] | null
   structure: {
     blobId: string
     length: number
@@ -166,7 +166,7 @@ interface ApiFileTag {
 }
 
 const ENTRY_LABEL: Record<ApiFileTag['entry'], FileTag['entry']> = { mount: '挂载', web: '网页', cli: '命令行', api: '接口', rule: '' }
-const PART_LABEL = { expected_placement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
+const PART_LABEL = { durable_requirement: '预期位置', min_copies: '保底份数', read: '读策略', write: '写策略' } as const
 
 /** 接口的文件标签 → 界面的形状。规则打的：sourceName 是规则设在的目录（目录已删除、规则已删除时是原来的路径）。 */
 const toFileTags = (tags: ApiFileTag[]): FileTag[] =>
@@ -235,7 +235,7 @@ export async function getFileDetail(path: string[], now: number): Promise<FileDe
     policy: r.policy?.map((x) => ({
       part: PART_LABEL[x.part],
       value: x.text,
-      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'fs_level' ? '文件系统级设置' : '内置默认',
+      from: x.from === 'binding' ? `绑定 ${x.bindingNumber}：${x.bindingCondition}` : x.from === 'default_policy' ? '文件系统级设置' : '内置默认',
     })),
     structure,
   }

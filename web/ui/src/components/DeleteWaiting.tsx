@@ -1,14 +1,14 @@
 import { useState } from 'react'
 import { ApiError, failText } from '../api'
 import { startedHere } from '../api/tasks'
-import { dropWaiting, getWaiting } from '../api/waiting'
+import { deleteWaiting, getWaiting } from '../api/waiting'
 import { useApp } from '../app'
 import type { DropKinds, WaitingAt } from '../model/waiting'
-import { DropWaitingDialog } from '../views/WaitingView'
+import { DeleteWaitingDialog } from '../views/WaitingView'
 import { Overlay } from './Overlay'
 
 /** 确认“不等了，直接删”并开始。看着的时候那一批变了，换成现在的，请用户重新看。 */
-export function DropWaiting({ w: first, onClose, onStarted, onForceRemove }: { w: WaitingAt; onClose: () => void; onStarted: () => void; onForceRemove: () => void }) {
+export function DeleteWaiting({ w: first, onClose, onStarted, onForceRemove }: { w: WaitingAt; onClose: () => void; onStarted: () => void; onForceRemove: () => void }) {
   const { notify } = useApp()
   const [w, setW] = useState(first)
   const [busy, setBusy] = useState(false)
@@ -17,7 +17,7 @@ export function DropWaiting({ w: first, onClose, onStarted, onForceRemove }: { w
     setBusy(true)
     setError(undefined)
     try {
-      const s = await dropWaiting(w.location, kinds, w.batch.confirm)
+      const s = await deleteWaiting(w.location, kinds, w.batch.confirm)
       startedHere.add(s.id)
       notify('ok', '已经开始删，进度在任务页的“后台任务”里。')
       onStarted()
@@ -34,7 +34,7 @@ export function DropWaiting({ w: first, onClose, onStarted, onForceRemove }: { w
   }
   return (
     <Overlay onClose={onClose}>
-      <DropWaitingDialog key={w.batch.confirm} w={w} busy={busy} error={error} onCancel={onClose} onConfirm={(k) => void confirm(k)} onForceRemove={onForceRemove} />
+      <DeleteWaitingDialog key={w.batch.confirm} w={w} busy={busy} error={error} onCancel={onClose} onConfirm={(k) => void confirm(k)} onForceRemove={onForceRemove} />
     </Overlay>
   )
 }

@@ -47,7 +47,7 @@ export interface Status {
   /** 元数据库的结构版本。 */
   schemaVersion: number
   /** 不再用的旧数据留多久才删（毫秒）。 */
-  gcGrace: number
+  reclaimGrace: number
   /** 上次备份元数据库的时间（毫秒）和备份到的文件；没有备份过时都是 null。 */
   backup: { last: number | null; target: string | null }
   /** 元数据库快照的间隔（毫秒，0 是不定期做）和最近一次成功的时间；读不出时是 null。 */
@@ -86,7 +86,7 @@ export function dbCheckText(check: Status['dbCheck'], now: number): string {
 export function lastCheckText(c: LastCheckInfo | null, now: number): string {
   if (!c) return '从未检查'
   const bad = c.corrupt + c.missing
-  const isolated = c.repaired > 0 ? `（已隔离 ${c.repaired.toLocaleString()} 份）` : ''
+  const isolated = c.quarantinedCount > 0 ? `（已隔离 ${c.quarantinedCount.toLocaleString()} 份）` : ''
   const found = c.lostObjectCount > 0 ? `${c.lostObjectCount.toLocaleString()} 个 object 没有好副本` : bad > 0 ? `${bad.toLocaleString()} 份副本损坏或丢失${isolated}` : '全部通过'
   return `${span(Math.max(0, now - c.at))}前 · ${found}${c.unreachable > 0 ? ` · ${c.unreachable.toLocaleString()} 份接入不上` : ''}`
 }

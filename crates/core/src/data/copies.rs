@@ -184,13 +184,13 @@ impl DataLayer {
         now: KeyId,
         left: bool,
     ) -> Result<bool, DataError> {
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
             let key = params![object.0.as_slice(), loc.0.as_slice(), now.0.as_slice()];
             let claimed: Option<bool> = tx
                 .query_row(
-                    "SELECT claimed FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    "SELECT claimed FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     key,
                     |r| r.get(0),
                 )
@@ -210,7 +210,7 @@ impl DataLayer {
             if n > 0 {
                 super::rewrite::unsettle(&tx, loc)?;
                 tx.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     key,
                 )?;
                 if left {

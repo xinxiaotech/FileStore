@@ -751,8 +751,8 @@ pub(crate) fn losses(
 /// 丢掉这个存储位置上的副本记录、待删除的记录和暂缓修复的记录。最后一种留着的话，那些 object
 /// 总像有一份有问题的副本，多余的副本再也不会移除。
 pub(crate) fn forget_replicas(c: &rusqlite::Connection, id: LocationId) -> Result<(), DataError> {
-    crate::speed::forget(c, id)?;
-    for table in ["replica", "gc_queue", "repair_held"] {
+    crate::benchmark::forget(c, id)?;
+    for table in ["replica", "reclaim_queue", "repair_held"] {
         c.execute(
             &format!("DELETE FROM {table} WHERE location_id=?1"),
             params![id.0.as_slice()],
@@ -888,7 +888,7 @@ fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>
             "这里还有 {replicas} 份副本（其中 {only} 个 object 只有这一份），先排空"
         )));
     }
-    let waiting = count("SELECT COUNT(*) FROM gc_queue WHERE location_id=?1")?;
+    let waiting = count("SELECT COUNT(*) FROM reclaim_queue WHERE location_id=?1")?;
     if waiting > 0 {
         return Ok(Some(format!(
             "这里还有 {waiting} 个文件等待删除，等回收完成再移除"
@@ -2393,7 +2393,7 @@ mod tests {
             clauses: clauses(&[a.id]),
         });
         let id = id.unwrap();
-        change(&ConfigChange::SetFsLevel(PolicyParts {
+        change(&ConfigChange::SetDefaultPolicy(PolicyParts {
             write: Some(WritePart {
                 concurrent_copies: Count::All,
                 cache: Some(id),
@@ -3031,7 +3031,7 @@ mod tests {
         use crate::storage::memory::Op;
         for released in [false, true] {
             let r = rig();
-            r.policy.0.lock().unwrap().expected_placement =
+            r.policy.0.lock().unwrap().durable_requirement =
                 vec![ReplicaRequirementClause::n_of(1, Selector::any())];
             let id = r.layer.create().unwrap();
             r.layer.write_at(id, 0, b"0123456789").unwrap();
@@ -3114,7 +3114,7 @@ mod tests {
     fn draining_a_location_taken_offline_waits_for_it_to_be_brought_online() {
         use crate::placement::{ReplicaRequirementClause, Selector};
         let r = rig();
-        r.policy.0.lock().unwrap().expected_placement =
+        r.policy.0.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(1, Selector::any())];
         // 一份只写在 a 上。
         set_desired(&r.meta, "b", DesiredState::ReadOnly).unwrap();
@@ -3197,7 +3197,7 @@ mod tests {
         let (ida, idb) = (r.id("a"), r.id("b"));
         // a 的盘被换掉，目录还在；此后还没有人访问过它。要求降到一份，a、b 里有一份多余。
         r.mem.control("a").unwrap().swap_identity(None);
-        r.policy.0.lock().unwrap().expected_placement =
+        r.policy.0.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(1, Selector::any())];
         let _ = r.layer.reconcile();
         let left: i64 = r
@@ -3233,7 +3233,7 @@ mod tests {
         let a = r.mem.control("a").unwrap();
         a.set_marker_cached(true);
         a.set_offline(true);
-        r.policy.0.lock().unwrap().expected_placement =
+        r.policy.0.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(1, Selector::any())];
         r.live.invalidate();
         let _ = r.layer.reconcile();

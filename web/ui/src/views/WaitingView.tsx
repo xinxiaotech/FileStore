@@ -86,7 +86,7 @@ export function WaitingHere({ w, onDrop }: { w: WaitingAt; onDrop: () => void })
 }
 
 /** 不等了，直接删：勾选两类，各带份数和大小；说明删完之后多少文件只剩那个存储位置上的副本。 */
-export function DropWaitingDialog(p: { w: WaitingAt; busy?: boolean; error?: string; onCancel: () => void; onConfirm: (kinds: DropKinds) => void; onForceRemove: () => void }) {
+export function DeleteWaitingDialog(p: { w: WaitingAt; busy?: boolean; error?: string; onCancel: () => void; onConfirm: (kinds: DropKinds) => void; onForceRemove: () => void }) {
   const { batch, location } = p.w
   const [kinds, setKinds] = useState<DropKinds>({ cache: true, surplus: false })
   const picked = { cache: kinds.cache && batch.cache.count > 0, surplus: kinds.surplus && batch.surplus.count > 0 }

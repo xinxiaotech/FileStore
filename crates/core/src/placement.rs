@@ -342,7 +342,7 @@ impl Default for WritePolicy {
 /// 策略是一个值：预期位置（一组条目）、保底份数、读缓存和写策略。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    pub expected_placement: Vec<ReplicaRequirementClause>,
+    pub durable_requirement: Vec<ReplicaRequirementClause>,
     pub min_copies: MinCopies,
     /// 读到没有缓存副本的 object 时，按它在这些存储位置建缓存副本。
     pub read_cache: Option<CacheRequirement>,
@@ -351,9 +351,9 @@ pub struct Policy {
 
 impl Policy {
     /// 只给出预期位置，其余取默认：保底一份、同时写全部、不用缓存。
-    pub fn new(expected_placement: Vec<ReplicaRequirementClause>) -> Self {
+    pub fn new(durable_requirement: Vec<ReplicaRequirementClause>) -> Self {
         Self {
-            expected_placement,
+            durable_requirement,
             min_copies: MinCopies::default(),
             read_cache: None,
             write: WritePolicy::default(),
@@ -701,7 +701,7 @@ fn plan_with(
         rank_of[i] = r;
     }
 
-    let req_count = policy.expected_placement.len();
+    let req_count = policy.durable_requirement.len();
     let mut result = Plan {
         assigned: vec![Vec::new(); req_count],
         clauses: vec![ClausePlan::default(); req_count],
@@ -726,7 +726,7 @@ fn plan_with(
         .collect();
     // 每条要求的分组：键是分散取值（没有该键的存储位置各自一组），值是该组的存储位置下标。
     let mut group_defs: Vec<Vec<Vec<usize>>> = Vec::new();
-    for (ri, req) in policy.expected_placement.iter().enumerate() {
+    for (ri, req) in policy.durable_requirement.iter().enumerate() {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (li, loc) in locations.iter().enumerate() {
             if !loc.participates() || !req.selector.matches(loc) {
@@ -790,7 +790,7 @@ fn plan_with(
 
     let mut flow = Flow::new(next);
     let mut location_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); req_count]; // (边编号, 存储位置下标)
-    for (ri, req) in policy.expected_placement.iter().enumerate() {
+    for (ri, req) in policy.durable_requirement.iter().enumerate() {
         let groups = &group_defs[ri];
         let matching: usize = groups.iter().map(Vec::len).sum();
         let removed = req.selector.removed(locations);
@@ -928,7 +928,7 @@ pub fn by_configuration(locations: &[LocationInfo]) -> Vec<LocationInfo> {
 /// 点名它的条目少了它就缺份数。点名的里面还有别的能放、只是现在离线或写满的不算；缺份数只是
 /// 因为按标签的条目匹配到它的也不算。
 pub fn drain_stuck_by_naming(policy: &Policy, locations: &[LocationInfo], loc: LocationId) -> bool {
-    let clauses = &policy.expected_placement;
+    let clauses = &policy.durable_requirement;
     if !clauses
         .iter()
         .any(|c| c.selector.named_ids().any(|id| id == loc))
@@ -948,7 +948,7 @@ pub fn drain_stuck_by_naming(policy: &Policy, locations: &[LocationInfo], loc: L
         c
     });
     let mut fixed_policy = policy.clone();
-    fixed_policy.expected_placement = fixed.collect();
+    fixed_policy.durable_requirement = fixed.collect();
     let mut missing = |desired| -> usize {
         for l in view.iter_mut().filter(|l| l.id == loc) {
             l.desired = desired;
@@ -1615,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_cache_location_the_expected_placement_also_picked_gets_a_durable_replica() {
+    fn a_write_cache_location_the_durable_requirement_also_picked_gets_a_durable_replica() {
         let locs = [loc(1).tag("media", "ssd"), loc(2)];
         let mut p = policy(vec![ReplicaRequirementClause::all_of(Selector::any())]);
         p.write.cache = ssd_cache();
@@ -1951,7 +1951,7 @@ mod tests {
         no_new: &BTreeSet<LocationId>,
         assignment: &[Option<usize>],
     ) -> Option<Score> {
-        let reqs = &policy.expected_placement;
+        let reqs = &policy.durable_requirement;
         let mut by_req: Vec<Vec<usize>> = vec![Vec::new(); reqs.len()];
         let mut new = 0;
         let mut groups: BTreeSet<CopyGroup> = BTreeSet::new();
@@ -2237,7 +2237,7 @@ mod tests {
 
             // 与顺序无关：把要求反过来，各项指标不变。
             let mut reversed = policy.clone();
-            reversed.expected_placement.reverse();
+            reversed.durable_requirement.reverse();
             let q = plan_with(&reversed, &locs, &existing_vec, &covered, &no_new);
             let assignment2 = assignment_of(&q, &locs).map_err(TestCaseError::fail)?;
             let again =

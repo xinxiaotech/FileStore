@@ -23,7 +23,7 @@ export interface TasksViewProps {
   /** 删除被隔离的副本：选中的几份，或者 all（全部，包括没有列出的）。要先确认，确认对话框由调用方弹出。 */
   onDeleteQuarantined: (which: string[] | 'all') => void
   /** 不等存储位置上线，直接删等着的副本（对话框由调用方弹出）。 */
-  onDropWaiting: (w: WaitingAt) => void
+  onDeleteWaiting: (w: WaitingAt) => void
   /** 不等宽限期，现在就删等着删除的旧数据（对话框由调用方弹出）。 */
   onDeleteNow: () => void
   /** 自动修复因大量丢失暂停后，用户确认照常修复这个存储位置。 */
@@ -44,7 +44,7 @@ const LEVELS: { id: BoostLevel; name: string; desc: string }[] = [
 ]
 
 
-export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onDropWaiting, onDeleteNow, onResumeRepair, onLiftHold, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
+export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask, onPauseAll, onMaintain, onDeleteQuarantined, onDeleteWaiting, onDeleteNow, onResumeRepair, onLiftHold, onBoost, onOpenFile, onSetPeriodic }: TasksViewProps) {
   const c = d.check
   const paused = d.repairPaused
   const boostName = useId()
@@ -101,7 +101,7 @@ export function TasksView({ data: d, now, busy = [], queuedActions = [], onTask,
             </div>
           )}
         </Card>
-        {d.waiting != null && d.waiting.length > 0 && <WaitingCard waiting={d.waiting} onDrop={onDropWaiting} />}
+        {d.waiting != null && d.waiting.length > 0 && <WaitingCard waiting={d.waiting} onDrop={onDeleteWaiting} />}
         {d.unread != null && d.unread.count + d.unread.tooMany.length > 0 && <UnreadCard unread={d.unread} />}
         <div className="grid2">
           <Card
@@ -425,7 +425,7 @@ function RecoveryHoldCard({ hold: h, now, checking, onCheck, onLift }: { hold: R
 }
 
 /** 确认解除恢复保护：说明之后会照常删除，没查全的存储位置上的东西元数据库不知道。 */
-export function LiftRecoveryHoldDialog(p: { missing: string[]; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
+export function ReleaseRecoveryHoldDialog(p: { missing: string[]; busy?: boolean; error?: string; onCancel: () => void; onConfirm: () => void }) {
   return (
     <Dialog
       title="解除恢复保护"

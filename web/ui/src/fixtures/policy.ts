@@ -2,7 +2,7 @@ import { cloud, oldDisk, seagate, ssd, wd8t } from './locations'
 import { REQUIREMENT_DEFS, clauseMatches } from './requirements'
 import type { PickableLocation } from '../views/LocationSelector'
 import { laterText } from '../model/policy'
-import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NamedLocation, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../model/policy'
+import type { BindingDraft, BindingRow, DraftNote, DefaultPolicy, NamedLocation, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../model/policy'
 
 const GiB = 1024 ** 3
 
@@ -27,23 +27,23 @@ export const replicaRequirements: ReplicaRequirement[] = REQUIREMENT_DEFS.map((r
 }))
 
 export const bindings: BindingRow[] = [
-  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { placement: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'met-unavailable', files: 902 } },
-  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { placement: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'unmet', files: 664 } },
+  { id: '1', condition: [{ key: '类型', value: '封面' }], parts: { durable: '常在线', read: '不建缓存' }, fileCount: 1840, placement: { state: 'met-unavailable', files: 902 } },
+  { id: '2', condition: [{ key: '重要度', value: '高' }], parts: { durable: '异地', minCopies: '2 份，按 disk 计' }, fileCount: 20312, placement: { state: 'unmet', files: 664 } },
   { id: '3', condition: [{ key: '类型', value: '原始录像' }], parts: { read: '不建缓存' }, fileCount: 912, placement: null },
   { id: '4', condition: [{ key: '用途', value: '录制' }], parts: { write: '只写写缓存 SSD 一份' }, fileCount: 2752, placement: null },
   { id: '5', condition: [{ key: '用途', value: '导入' }], parts: { minCopies: '2 份，按 disk 计' }, fileCount: 0, placement: null },
 ]
 
-export const fsLevel: FsLevelSettings = {
+export const defaultPolicy: DefaultPolicy = {
   parts: {
-    placement: '保留',
+    durable: '保留',
     minCopies: '1 份',
     read: '读缓存 SSD 一份 · 7 天',
     write: '同时写全部',
     form: 'object 最大 8 MiB',
   },
   fromBuiltin: ['minCopies', 'write', 'form'],
-  builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部', form: 'object 最大 8 MiB' },
+  builtin: { durable: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部', form: 'object 最大 8 MiB' },
   fileCount: 61204,
   // 默认不用备用存储位置。
   fallback: { selector: '', matched: [] },
@@ -78,8 +78,8 @@ export const manyOrphans: NewFileRules[] = [
 /** 编辑第 3 条（原始录像，原来只设了不建读缓存），加上预期位置“只存一份”。 */
 export const draftRecording: BindingDraft = {
   condition: [{ key: '类型', value: '原始录像' }],
-  setPlacement: true,
-  placement: '只存一份',
+  setDurable: true,
+  durable: '只存一份',
   setMinCopies: false,
   minCopies: 1,
   countBy: '',
@@ -116,8 +116,8 @@ export const requirementNamesRemovedDraining: ReplicaRequirement = {
 export const draftFs: BindingDraft = {
   ...draftRecording,
   condition: [],
-  setPlacement: true,
-  placement: '保留',
+  setDurable: true,
+  durable: '保留',
   setRead: true,
   readCache: 'SSD 一份',
   readTtl: { value: 7, unit: 'day' },
@@ -133,11 +133,11 @@ export const draftFsNamed: BindingDraft = { ...draftFs, fallback: '', fallbackNa
  */
 export const bindingsNow: BindingRow[] = bindings.map((r) => ({ id: r.id, condition: r.condition, parts: r.parts, fileCount: r.fileCount }))
 
-export const fsLevelNow: FsLevelSettings = {
-  parts: { placement: fsLevel.parts.placement, minCopies: fsLevel.parts.minCopies, read: fsLevel.parts.read, write: fsLevel.parts.write },
+export const defaultPolicyNow: DefaultPolicy = {
+  parts: { durable: defaultPolicy.parts.durable, minCopies: defaultPolicy.parts.minCopies, read: defaultPolicy.parts.read, write: defaultPolicy.parts.write },
   fromBuiltin: ['minCopies', 'write'],
-  builtin: { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' },
-  fileCount: fsLevel.fileCount,
+  builtin: { durable: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' },
+  fileCount: defaultPolicy.fileCount,
   fallback: { selector: 'media=cloud', matched: ['网盘'] },
   onFallback: { objectCount: 312, bytes: 2.1 * 1024 ** 3 },
 }
@@ -179,7 +179,7 @@ export const draftConflict: BindingDraft = { ...draftRecording, setMinCopies: tr
 export const draftWriteCache: BindingDraft = {
   ...draftRecording,
   condition: [{ key: '用途', value: '录制' }],
-  setPlacement: false,
+  setDurable: false,
   setWrite: true,
   concurrentCopies: 0,
   writeCache: 'SSD 一份',
@@ -218,7 +218,7 @@ export const previewConflict: PolicyPreview = {
 }
 
 /** 把原始录像也放到“异地”：两块盘上已经各有一份（文件系统级的“保留”），还要往网盘复制一份，网盘放不下。 */
-export const draftRecordingOffsite: BindingDraft = { ...draftRecording, placement: '异地' }
+export const draftRecordingOffsite: BindingDraft = { ...draftRecording, durable: '异地' }
 
 export const previewNoSpace: PolicyPreview = {
   fileCount: 912,

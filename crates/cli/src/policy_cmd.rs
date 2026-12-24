@@ -25,9 +25,9 @@ use crate::cli::Failure;
 pub struct PartArgs {
     /// 预期位置：引用哪个副本要求（写名字）
     #[arg(long, value_name = "副本要求")]
-    pub placement: Option<String>,
+    pub durable: Option<String>,
     /// 预期位置的简写：任意存储位置上存几份持久副本（引用自动生成的副本要求）
-    #[arg(long, conflicts_with = "placement")]
+    #[arg(long, conflicts_with = "durable")]
     pub copies: Option<usize>,
     /// 和 --copies 一起用：分散条件，标签取值相同的存储位置至多放一份，例如 disk
     #[arg(long, requires = "copies")]
@@ -69,14 +69,14 @@ pub struct PartArgs {
     #[arg(long)]
     pub cache_ttl: Option<u64>,
     /// 去掉这一部分，改由后面的绑定、文件系统级设置或内置默认给出：
-    /// expected_placement、min_copies、read 或 write，可重复
+    /// durable_requirement、min_copies、read 或 write，可重复
     #[arg(long, value_name = "部分", value_parser = parse_part)]
     pub unset: Vec<Part>,
 }
 
 impl PartArgs {
     fn is_empty(&self) -> bool {
-        self.placement.is_none()
+        self.durable.is_none()
             && self.copies.is_none()
             && self.min_copies.is_none()
             && self.count_by.is_none()
@@ -99,7 +99,7 @@ fn parse_concurrent_copies(s: &str) -> Result<Count, String> {
 fn parse_part(s: &str) -> Result<Part, String> {
     Part::parse(s)
         .or_else(|| Part::ALL.into_iter().find(|p| p.label() == s))
-        .ok_or_else(|| "部分要写成 expected_placement、min_copies、read 或 write".to_string())
+        .ok_or_else(|| "部分要写成 durable_requirement、min_copies、read 或 write".to_string())
 }
 
 #[derive(Subcommand)]
@@ -255,17 +255,17 @@ fn edit_parts(
 ) -> Result<(), Failure> {
     for p in &a.unset {
         match p {
-            Part::ExpectedPlacement => parts.expected_placement = None,
+            Part::DurableRequirement => parts.durable_requirement = None,
             Part::MinCopies => parts.min_copies = None,
             Part::Read => parts.read = None,
             Part::Write => parts.write = None,
         }
     }
-    if let Some(name) = &a.placement {
+    if let Some(name) = &a.durable {
         let r = config
             .requirement_named(name)
             .ok_or_else(|| format!("没有名为 {name} 的副本要求"))?;
-        parts.expected_placement = Some(r.id);
+        parts.durable_requirement = Some(r.id);
     }
     if let Some(n) = a.copies {
         if n == 0 {
@@ -273,7 +273,7 @@ fn edit_parts(
         }
         let mut clause = ReplicaRequirementClause::n_of(n, Selector::any());
         clause.spread_by = a.spread_by.clone().filter(|s| !s.is_empty());
-        parts.expected_placement = Some(config.auto_requirement(&[clause]));
+        parts.durable_requirement = Some(config.auto_requirement(&[clause]));
     }
     if a.min_copies.is_some() || a.count_by.is_some() {
         let m = parts.min_copies.get_or_insert(MinCopies::of(1));
@@ -352,10 +352,10 @@ fn edit_parts(
 }
 
 /// 文件系统级设置，没设置的部分写出内置默认。
-fn print_fs_level(config: &PolicyConfig, fallback: Option<&Selector>, names: &LocationNames) {
+fn print_default_policy(config: &PolicyConfig, fallback: Option<&Selector>, names: &LocationNames) {
     println!("文件系统级设置：");
     for part in Part::ALL {
-        match policy_store::part_text(config, &config.fs_level, part, names) {
+        match policy_store::part_text(config, &config.default_policy, part, names) {
             Some(t) => println!("  {}：{t}", part.label()),
             None => println!(
                 "  {}：{}（内置默认）",
@@ -495,13 +495,13 @@ pub(crate) fn policy(
     let names = locations::names(meta).map_err(err)?;
     let current = policy_store::fallback(meta).map_err(err)?;
     if parts.is_empty() && fallback.is_none() && fallback_at.is_empty() {
-        print_fs_level(&before, current.as_ref(), &names);
+        print_default_policy(&before, current.as_ref(), &names);
         return Ok(());
     }
     let mut after = before.clone();
-    let mut fs_level = after.fs_level.clone();
-    edit_parts(meta, &mut after, &mut fs_level, &parts)?;
-    after.fs_level = fs_level;
+    let mut default_policy = after.default_policy.clone();
+    edit_parts(meta, &mut after, &mut default_policy, &parts)?;
+    after.default_policy = default_policy;
     let fallback = if fallback_at.is_empty() {
         fallback
             .map(|v| match v.trim() {
@@ -531,7 +531,7 @@ pub(crate) fn policy(
     }
     let (_, now) = policy_store::snapshot(meta).map_err(err)?;
     let fb = policy_store::fallback(meta).map_err(err)?;
-    print_fs_level(&now, fb.as_ref(), &names);
+    print_default_policy(&now, fb.as_ref(), &names);
     Ok(())
 }
 

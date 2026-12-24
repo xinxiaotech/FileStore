@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::benchmark::{
+    self, BenchmarkReport, BenchmarkResult, Limits, Options, Range, Speeds, dir,
+};
 use crate::clock::{ManualClock, Timestamp};
 use crate::data::{DataError, DataLayer, Options as DataOptions};
 use crate::events::Events;
@@ -11,7 +14,6 @@ use crate::locations::{self, LiveLocations};
 use crate::meta::Meta;
 use crate::naming::{Fs, ROOT};
 use crate::placement::DesiredState;
-use crate::speed::{self, Limits, Options, Range, SpeedReport, SpeedResult, Speeds, dir};
 use crate::storage::memory::{Control, MemoryDriver, Op};
 use crate::storage::{Config, Driver, LocationId, ObjectId, ObjectStore, StorageError};
 use crate::tasks::{Kind, Origin, Status, Tasks};
@@ -63,7 +65,7 @@ fn rig() -> Rig {
 }
 
 /// 每看一次时间就过去 `step`：一次读写正好花这么久。
-fn ticking(step: Duration) -> speed::Now {
+fn ticking(step: Duration) -> benchmark::Now {
     let n = AtomicU64::new(0);
     Arc::new(move || step * n.fetch_add(1, Ordering::Relaxed) as u32)
 }
@@ -95,7 +97,7 @@ impl Rig {
         self.mem.control(name).unwrap()
     }
 
-    fn test(&self, on: &mut dyn FnMut(usize) -> bool) -> Result<SpeedReport, DataError> {
+    fn test(&self, on: &mut dyn FnMut(usize) -> bool) -> Result<BenchmarkReport, DataError> {
         self.test_with(&quick(), &|| false, on)
     }
 
@@ -104,15 +106,15 @@ impl Rig {
         opts: &Options,
         copying: &dyn Fn() -> bool,
         on: &mut dyn FnMut(usize) -> bool,
-    ) -> Result<SpeedReport, DataError> {
+    ) -> Result<BenchmarkReport, DataError> {
         let id = self.id("a");
-        speed::test_location(&self.layer, &self.live, id, opts, copying, &mut |d, _| {
+        benchmark::test_location(&self.layer, &self.live, id, opts, copying, &mut |d, _| {
             on(d)
         })
     }
 
-    fn last(&self) -> Option<SpeedResult> {
-        speed::last(&self.meta, self.id("a")).unwrap()
+    fn last(&self) -> Option<BenchmarkResult> {
+        benchmark::last(&self.meta, self.id("a")).unwrap()
     }
 
     fn queued(&self) -> u64 {
@@ -125,7 +127,7 @@ impl Rig {
 
     fn drop_result(&self) {
         let id = self.id("a");
-        self.meta.with(|c| speed::forget(c, id)).unwrap();
+        self.meta.with(|c| benchmark::forget(c, id)).unwrap();
     }
 }
 
@@ -452,16 +454,16 @@ fn reads_that_confirm_copies_count_as_copying() {
     for (kind, counts) in [
         (Kind::Reconcile, true),
         (Kind::Evict, true),
-        (Kind::DropWaiting, true),
+        (Kind::DeleteWaiting, true),
         (Kind::Reclaim, false),
     ] {
         let tasks = std::sync::Arc::new(Tasks::default());
         let task = tasks.begin(kind, Origin::Manual).unwrap();
         task.progress(0, 2);
-        assert!(!speed::copying(&tasks));
+        assert!(!benchmark::copying(&tasks));
         crate::storage::meter::add(10);
         task.progress(1, 2);
-        assert_eq!(speed::copying(&tasks), counts, "{kind:?}");
+        assert_eq!(benchmark::copying(&tasks), counts, "{kind:?}");
     }
 }
 
@@ -472,7 +474,7 @@ fn removing_a_location_forgets_its_result() {
     let id = r.id("a");
     locations::set_desired(&r.meta, "a", DesiredState::Drained).unwrap();
     locations::remove(&r.meta, "a", false).unwrap();
-    assert_eq!(speed::last(&r.meta, id).unwrap(), None);
+    assert_eq!(benchmark::last(&r.meta, id).unwrap(), None);
 }
 
 #[test]
@@ -481,10 +483,10 @@ fn a_location_on_the_network_is_only_tested_after_asking() {
     let tasks = Arc::new(Tasks::default());
     let events = Arc::new(Events::default());
     r.control("a").set_network(true);
-    let plan = speed::plan(&r.live, r.id("a"));
+    let plan = benchmark::plan(&r.live, r.id("a"));
     assert!(plan.network && plan.blocked.is_none());
     assert_eq!(plan.max_bytes, Limits::network().total_bytes());
-    let start = |yes| speed::submit(&tasks, &r.layer, &r.live, &events, "a", yes);
+    let start = |yes| benchmark::submit(&tasks, &r.layer, &r.live, &events, "a", yes);
     let e = start(false).unwrap_err();
     assert!(
         e.to_string().contains("占用流量") && e.to_string().contains("97.6 MiB"),
@@ -505,13 +507,13 @@ fn a_location_on_the_network_is_only_tested_after_asking() {
     match tasks.wait(first.id, Duration::from_secs(60)) {
         Status::Finished(f) => {
             assert!(f.cancelled && f.ok, "{f:?}");
-            assert_eq!((f.kind, f.target.as_deref()), (Kind::SpeedTest, Some("a")));
+            assert_eq!((f.kind, f.target.as_deref()), (Kind::Benchmark, Some("a")));
             assert_eq!(f.kind.label(Origin::Manual), "测速");
         }
         s => panic!("{s:?}"),
     }
     r.assert_clean();
-    let e = speed::submit(&tasks, &r.layer, &r.live, &events, "c", true).unwrap_err();
+    let e = benchmark::submit(&tasks, &r.layer, &r.live, &events, "c", true).unwrap_err();
     assert!(e.to_string().contains("没有名为 c"), "{e}");
 }
 
@@ -581,7 +583,7 @@ fn a_directory_test_goes_through_the_file_system_and_compares() {
     assert!(
         during
             .iter()
-            .any(|n| n.starts_with(".filestore-speed-test-"))
+            .any(|n| n.starts_with(".filestore-benchmark-"))
     );
     assert_eq!(names(photos), ["keep"]);
     // 一份副本，各个文件各自挑存储位置：一个或两个。
@@ -604,13 +606,13 @@ fn a_directory_test_goes_through_the_file_system_and_compares() {
     assert!(e.contains("不是目录"), "{e}");
 
     // 崩溃留下的：下次启动时删掉，别的不动。
-    let left = fs.mkdir(&ctx, photos, ".filestore-speed-test-1", 0o700, 0o022);
+    let left = fs.mkdir(&ctx, photos, ".filestore-benchmark-1", 0o700, 0o022);
     fs.create(&ctx, left.unwrap().ino, "t0", 0o600, 0o022)
         .unwrap();
     r.meta
         .put_param(
-            "speed_test_dir",
-            Some(&format!("{photos}\t.filestore-speed-test-1")),
+            "benchmark_dir",
+            Some(&format!("{photos}\t.filestore-benchmark-1")),
         )
         .unwrap();
     dir::clean_leftover(&fs).unwrap();

@@ -49,7 +49,7 @@ export interface ReplicaRequirement {
  */
 export interface PolicyParts {
   /** 预期位置：副本要求的名字；副本要求还不能起名字时是它的短摘要，例如“2 份，按 disk 分散”。 */
-  placement?: string
+  durable?: string
   /** 保底份数的短摘要，例如“2 份，按 disk 计”。 */
   minCopies?: string
   /** 读策略的短摘要。 */
@@ -75,14 +75,14 @@ export interface BindingRow {
 }
 
 /** 文件系统级设置的五部分：都有值，只有存储形态在后端还没有时不给。 */
-export type FsLevelParts = Required<Omit<PolicyParts, 'form'>> & Pick<PolicyParts, 'form'>
+export type DefaultPolicyParts = Required<Omit<PolicyParts, 'form'>> & Pick<PolicyParts, 'form'>
 
 /** 文件系统级设置。fromBuiltin 里列出的部分没有设置过，用的是内置默认。 */
-export interface FsLevelSettings {
-  parts: FsLevelParts
+export interface DefaultPolicy {
+  parts: DefaultPolicyParts
   fromBuiltin: (keyof PolicyParts)[]
   /** 内置默认的值：文件系统级设置不设置某一部分时用它。 */
-  builtin: FsLevelParts
+  builtin: DefaultPolicyParts
   /** 五部分都来自这里的文件数（没有任何绑定命中）；后端还没有时不给。 */
   fileCount?: number
   /** 这个和各条绑定的文件数是多久以前数的，例如“3 分钟前”；现数的不给。 */
@@ -113,9 +113,9 @@ export interface NewFileRules {
 /** 正在编辑的绑定。五个部分各有一个开关：关着表示这条绑定不管这一部分。 */
 export interface BindingDraft {
   condition: Tag[]
-  setPlacement: boolean
+  setDurable: boolean
   /** 预期位置用的副本要求的名字。 */
-  placement: string
+  durable: string
   setMinCopies: boolean
   /** 保底份数，至少 1，没有“全部”。持久副本和缓存副本都算。 */
   minCopies: number

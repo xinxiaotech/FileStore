@@ -171,6 +171,7 @@
 | 写策略 | `WritePolicy`，字段 `write`，设置里的一部分是 `WritePart` | | 同时写几份持久副本，和写缓存：一个缓存要求，或不用 |
 | 同时写几份持久副本 | `concurrent_copies` | `--concurrent-copies` | 写入时同时直接写的持久副本份数；配了写缓存时可以是 0 |
 | 读缓存、写缓存 | `Policy.read_cache`、`WritePolicy.cache` | `--read-cache`、`--write-cache` | 读策略、写策略里的缓存要求 |
+| 存储形态 | 网页前端的 `form`；后端还没有 | | object 多大 |
 | 压缩（总开关） | `compression`（`param` 表的键，`on` 或 `off`；没有就是内置默认，开），模块 `compression`；接口 `/api/fs/compression` | `fs set --compression` | 以后写入的 object 要不要先试着压缩；整个文件系统的设置 |
 | 份数里的“全部” | `all` | | 条目里是符合条件的每个存储位置；同时写几份持久副本里是持久副本要求能达到的上限。保底份数没有“全部” |
 

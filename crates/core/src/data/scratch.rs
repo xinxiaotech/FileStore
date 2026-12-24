@@ -21,7 +21,7 @@ impl DataLayer {
             {
                 // 刚移除的存储位置不登记：没有人会再处理那条记录。
                 let mut add = tx.prepare_cached(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease)
+                    "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed, lease)
                      SELECT ?1, location_id, ?3, 0, 1 FROM location WHERE location_id=?2",
                 )?;
                 for id in &ids {
@@ -48,7 +48,7 @@ impl DataLayer {
             let mut kept = 0;
             for id in ids {
                 kept += tx.execute(
-                    "UPDATE gc_queue SET due_at=?3
+                    "UPDATE reclaim_queue SET due_at=?3
                      WHERE object_id=?1 AND location_id=?2 AND claimed=0",
                     params![id.0.as_slice(), loc.0.as_slice(), due],
                 )?;
@@ -70,13 +70,13 @@ impl DataLayer {
             let tx = c.transaction()?;
             for id in gone {
                 tx.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2",
+                    "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2",
                     params![id.0.as_slice(), loc.0.as_slice()],
                 )?;
             }
             for id in left {
                 tx.execute(
-                    "UPDATE gc_queue SET due_at=?3, lease=0 WHERE object_id=?1 AND location_id=?2",
+                    "UPDATE reclaim_queue SET due_at=?3, lease=0 WHERE object_id=?1 AND location_id=?2",
                     params![id.0.as_slice(), loc.0.as_slice(), now],
                 )?;
             }

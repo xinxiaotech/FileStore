@@ -447,7 +447,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         "rename?new_name=x&",
         "reserve?bytes=1&",
         "auto-online?state=on&",
-        "speed-test?",
+        "benchmark?",
         "encryption?to=off&",
     ] {
         let url = format!("/api/location/{what}name=nope");
@@ -531,20 +531,20 @@ fn browse_upload_download_delete_and_guard_rails() {
     let (two, ssd) = (requirement_id(&pol, "two"), requirement_id(&pol, "ssd"));
     let (c, out) = policy_change(
         &addr,
-        "op=set_fs_level&action=save",
-        &format!("placement={two}&write=1&write_cache={ssd}&write_ttl=60"),
+        "op=set_default_policy&action=save",
+        &format!("durable={two}&write=1&write_cache={ssd}&write_ttl=60"),
     );
     assert_eq!(c, 200, "{out}");
     let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
     let pol = String::from_utf8(pol).unwrap();
     assert!(
         pol.contains(&format!(
-            "\"fs_level\":{{\"expected_placement\":{two},\"min_copies\":null,\"read\":null,\"write\":{{\"concurrent_copies\":\"all\",\"cache\":{ssd},\"ttl\":60}}}}"
+            "\"default_policy\":{{\"durable_requirement\":{two},\"min_copies\":null,\"read\":null,\"write\":{{\"concurrent_copies\":\"all\",\"cache\":{ssd},\"ttl\":60}}}}"
         )) && pol.contains("\"used_by\":[\"文件系统级设置 · 预期位置\"]")
             && pol.contains("\"warnings\":[]"),
         "{pol}"
     );
-    let parts = format!("placement={two}&write=1&write_cache={ssd}&write_ttl=60");
+    let parts = format!("durable={two}&write=1&write_cache={ssd}&write_ttl=60");
     for (extra, code) in [
         ("&min_copies=2&count_by=disk", 200),
         ("&min_copies=0", 400),
@@ -554,7 +554,7 @@ fn browse_upload_download_delete_and_guard_rails() {
         ("&write_cache=999", 400),
     ] {
         let body = format!("{parts}{extra}");
-        let (c, out) = policy_change(&addr, "op=set_fs_level&action=save", &body);
+        let (c, out) = policy_change(&addr, "op=set_default_policy&action=save", &body);
         assert_eq!(c, code, "{body}：{out}");
     }
     let (_, pol) = http(&addr, "GET", "/api/policy", &[], b"");
@@ -566,7 +566,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     // 只预览、不保存：回应是预览和看得出的矛盾，再读还是原来的。
     let (c, out) = policy_change(
         &addr,
-        "op=set_fs_level&action=preview",
+        "op=set_default_policy&action=preview",
         &format!("{parts}&min_copies=3"),
     );
     assert_eq!(c, 200, "{out}");
@@ -584,7 +584,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let (c, _) = http(
         &addr,
         "POST",
-        "/api/policy/change?op=set_fs_level&action=save&version=0",
+        "/api/policy/change?op=set_default_policy&action=save&version=0",
         &[X, ("Content-Type", "application/x-www-form-urlencoded")],
         b"min_copies=1",
     );
@@ -603,7 +603,7 @@ fn browse_upload_download_delete_and_guard_rails() {
     let (_, loc) = http(&addr, "GET", "/api/locations", &[], b"");
     assert!(!String::from_utf8(loc).unwrap().contains("\"name\":\"d2\""));
     // 全部改回内置默认要明说。
-    let (c, out) = policy_change(&addr, "op=set_fs_level&action=save", "clear=1");
+    let (c, out) = policy_change(&addr, "op=set_default_policy&action=save", "clear=1");
     assert_eq!(c, 200, "{out}");
     assert_eq!(
         http(&addr, "POST", "/api/maintain?task=check", &[X], b"").0,
@@ -911,7 +911,7 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     // 只预览：选择器写错了（没有匹配的存储位置），保底份数也凑不够；不保存。
     let (c, pol) = policy_change(
         &addr,
-        "op=set_fs_level&action=preview",
+        "op=set_default_policy&action=preview",
         "min_copies=2&fallback=spare%3Dyes",
     );
     assert_eq!(c, 200, "{pol}");
@@ -923,7 +923,7 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     // 写法不对：拒绝，什么都不改。
     let (c, _) = policy_change(
         &addr,
-        "op=set_fs_level&action=save",
+        "op=set_default_policy&action=save",
         "min_copies=2&fallback=spare",
     );
     assert_eq!(c, 400);
@@ -931,7 +931,7 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
     // 保存：一直要靠备用存储位置补的提示，现在匹配到的存储位置。
     let (c, pol) = policy_change(
         &addr,
-        "op=set_fs_level&action=save",
+        "op=set_default_policy&action=save",
         "min_copies=2&fallback=spare%3Dy",
     );
     assert_eq!(c, 200, "{pol}");
@@ -979,7 +979,11 @@ fn fallback_storage_locations_are_set_and_reported_through_the_web_api() {
         "{pol}"
     );
     // 空串表示不用；别的部分也都不给，是全部改回内置默认，要明说。
-    let (c, pol) = policy_change(&addr, "op=set_fs_level&action=save", "fallback=&clear=1");
+    let (c, pol) = policy_change(
+        &addr,
+        "op=set_default_policy&action=save",
+        "fallback=&clear=1",
+    );
     assert_eq!(c, 200, "{pol}");
     assert!(pol.contains("\"fallback\":null"), "{pol}");
 }
@@ -1469,7 +1473,7 @@ fn settings_actions_check_and_back_up_the_metadata_rename_and_stop() {
     );
 
     // 检查元数据库：完好，结果记在状态里。
-    let (c, body) = post("/api/metadata/verify");
+    let (c, body) = post("/api/metadata/check");
     assert_eq!(c, 200, "{body}");
     assert!(body.contains("\"ok\":true,\"message\":\"\""), "{body}");
     assert!(status().contains("\"ok\":true"));
@@ -1580,12 +1584,12 @@ fn storage_locations_are_named_by_id_through_the_web_api_and_marked_once_removed
         assert!(c == 400 && out.contains("named"), "{action}: {out}");
     }
     assert!(get("/api/policy").contains("\"selector\":null,\"named\":["));
-    let fs_level = format!("placement={both}");
+    let default_policy = format!("durable={both}");
     let set = |extra: &str| {
         policy_change(
             &addr,
-            "op=set_fs_level&action=save",
-            &format!("{fs_level}{extra}"),
+            "op=set_default_policy&action=save",
+            &format!("{default_policy}{extra}"),
         )
     };
     assert_eq!(set(&format!("&fallback=a%3Db&fallback_named={d2}")).0, 400);
@@ -2157,7 +2161,7 @@ fn quarantined_replicas_are_listed_and_deleted_on_request() {
     assert_eq!(post("/api/maintain?task=check").0, 200);
     let last = get("/api/tasks");
     assert!(
-        last.contains("\"corrupt\":1") && last.contains("\"repaired\":1"),
+        last.contains("\"corrupt\":1") && last.contains("\"quarantined_count\":1"),
         "{last}"
     );
     let events = get("/api/events");
@@ -2670,7 +2674,7 @@ fn file_tags_and_bindings_through_the_web_api() {
         &db,
         &["fs", "requirement", "add", "hdd", "--clause", "1:tier=hdd"],
     );
-    cli(&db, &["fs", "policy", "--placement", "hdd"]);
+    cli(&db, &["fs", "policy", "--durable", "hdd"]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
@@ -2757,7 +2761,7 @@ fn file_tags_and_bindings_through_the_web_api() {
     );
     assert_eq!(c, 200, "{out}");
     let ssd = requirement_id(&out, "ssd");
-    let binding = format!("condition=%E7%B1%BB%E5%9E%8B%3D%E7%83%AD&placement={ssd}");
+    let binding = format!("condition=%E7%B1%BB%E5%9E%8B%3D%E7%83%AD&durable={ssd}");
     let (c, out) = policy_change(&addr, "op=add_binding&action=preview", &binding);
     assert_eq!(c, 200, "{out}");
     assert!(
@@ -2767,7 +2771,10 @@ fn file_tags_and_bindings_through_the_web_api() {
     );
     let (c, out) = policy_change(&addr, "op=add_binding&action=save", &binding);
     assert_eq!(c, 200, "{out}");
-    assert!(out.contains("\"file_count\":1}],\"fs_level\""), "{out}");
+    assert!(
+        out.contains("\"file_count\":1}],\"default_policy\""),
+        "{out}"
+    );
     let first = out[out.find("\"new_id\":").unwrap() + 9..]
         .split(',')
         .next()
@@ -2776,7 +2783,7 @@ fn file_tags_and_bindings_through_the_web_api() {
     let detail = get("/api/file?path=/a.bin");
     assert!(
         detail.contains(
-            "{\"part\":\"expected_placement\",\"text\":\"ssd（1 份，放在 tier=ssd）\",\"from\":\"binding\",\"binding_number\":1,\"binding_condition\":\"类型=热\"}"
+            "{\"part\":\"durable_requirement\",\"text\":\"ssd（1 份，放在 tier=ssd）\",\"from\":\"binding\",\"binding_number\":1,\"binding_condition\":\"类型=热\"}"
         ) && detail.contains(
             "{\"part\":\"min_copies\",\"text\":\"1 份，按存储位置计\",\"from\":\"builtin\""
         ),
@@ -2787,7 +2794,7 @@ fn file_tags_and_bindings_through_the_web_api() {
         &addr,
         "op=add_binding&action=save",
         &format!(
-            "condition=k%3Dv&placement={}",
+            "condition=k%3Dv&durable={}",
             requirement_id(&get("/api/policy"), "hdd")
         ),
     );
@@ -2849,24 +2856,21 @@ fn file_tags_and_bindings_through_the_web_api() {
         "标签没被清掉"
     );
     for (query, body) in [
-        ("op=set_fs_level&action=preview", ""),
-        ("op=set_fs_level&action=preview&min_copies=2", ""),
-        (
-            "op=add_binding&action=preview&condition=k%3Dv",
-            "placement=1",
-        ),
+        ("op=set_default_policy&action=preview", ""),
+        ("op=set_default_policy&action=preview&min_copies=2", ""),
+        ("op=add_binding&action=preview&condition=k%3Dv", "durable=1"),
     ] {
         let (c, out) = policy_change(&addr, query, body);
         assert_eq!(c, 400, "{query} {body}: {out}");
     }
     let (c, out) = post(
-        "/api/policy/change?op=set_fs_level&action=preview",
+        "/api/policy/change?op=set_default_policy&action=preview",
         &[X, json],
         "{}",
     );
     assert_eq!(c, 415, "{out}");
     // 要清空就明说。
-    let (c, out) = policy_change(&addr, "op=set_fs_level&action=preview", "clear=1");
+    let (c, out) = policy_change(&addr, "op=set_default_policy&action=preview", "clear=1");
     assert_eq!(c, 200, "{out}");
     let (c, out) = post("/api/file/tags?path=/a.bin&clear=1", &[X, form], "");
     assert_eq!(c, 200, "{out}");
@@ -3779,10 +3783,10 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     };
 
     // 确认有效期：默认 1 天，改成 0。
-    let window = get("/api/fs/confirm-window");
+    let window = get("/api/fs/check-valid-for");
     assert!(window.contains("\"ms\":86400000,\"set\":false"), "{window}");
-    assert_eq!(post("/api/fs/confirm-window?ms=99999999999").0, 400);
-    assert_eq!(post("/api/fs/confirm-window?ms=0").0, 200);
+    assert_eq!(post("/api/fs/check-valid-for?ms=99999999999").0, 400);
+    assert_eq!(post("/api/fs/check-valid-for?ms=0").0, 200);
 
     let none = get("/api/waiting");
     assert!(none.contains("\"locations\":[],\"short\":[]"), "{none}");
@@ -3799,7 +3803,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     cli(&db, &["location", "set", "d2", "--tag", "media=b"]);
     let add = ["fs", "requirement", "add", "只要一", "--clause", "1"];
     cli(&db, &[&add[..], &["--at", "1=d1"]].concat());
-    cli(&db, &["fs", "policy", "--placement", "只要一"]);
+    cli(&db, &["fs", "policy", "--durable", "只要一"]);
     let shown = get("/api/waiting?fresh=1");
     assert!(
         shown.contains("\"location\":\"d1\",\"location_id\"")
@@ -3819,25 +3823,31 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     assert!(listed.contains("等 d1 上线"), "{listed}");
     // 在等的只有多余的副本：照着提示做删得了。
     assert!(
-        listed.contains("maintain drop-waiting d1 --surplus"),
+        listed.contains("maintain delete-waiting d1 --surplus"),
         "{listed}"
     );
     assert!(listed.contains("/a.bin"), "{listed}");
 
     // 命令行先说明，给确认码；默认不删多余的副本。
-    let said = cli(&db, &["maintain", "drop-waiting", "d1"]);
+    let said = cli(&db, &["maintain", "delete-waiting", "d1"]);
     assert!(
         said.contains("没有只等 d1 上线、可以这样删的副本"),
         "{said}"
     );
-    let said = cli(&db, &["maintain", "drop-waiting", "d1", "--surplus"]);
+    let said = cli(&db, &["maintain", "delete-waiting", "d1", "--surplus"]);
     assert!(said.contains("2 个文件只剩 d1 上的副本"), "{said}");
     let code = said.rsplit("--confirm ").next().unwrap().trim().to_string();
     // 看的是连多余的一起删，不能拿去确认别的勾法。
     let refused = Command::new(env!("CARGO_BIN_EXE_filestore"))
         .arg("--db")
         .arg(&db)
-        .args(["maintain", "drop-waiting", "d1", "--surplus", "--no-cache"])
+        .args([
+            "maintain",
+            "delete-waiting",
+            "d1",
+            "--surplus",
+            "--no-cache",
+        ])
         .arg(format!("--confirm={code}"))
         .output()
         .unwrap();
@@ -3849,38 +3859,38 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     let c = http(&addr, "POST", "/api/upload?path=/c.bin", &[X], &[8u8; 10]);
     assert_ne!(c.0, 200, "只能放在 d1 上，d1 下线着写不了");
     let before = format!(
-        "/api/waiting/drop?location=d1&surplus=1&confirm={}",
+        "/api/waiting/delete?location=d1&surplus=1&confirm={}",
         "0".repeat(32)
     );
     let (status, why) = post(&before);
     assert_eq!(status, 409);
     assert!(why.contains("重新看过"), "{why}");
     assert_eq!(
-        post("/api/waiting/drop?location=d1&confirm=x&cache=1").0,
+        post("/api/waiting/delete?location=d1&confirm=x&cache=1").0,
         400
     );
     assert_eq!(
-        post(&format!("/api/waiting/drop?location=d1&confirm={code}")).0,
+        post(&format!("/api/waiting/delete?location=d1&confirm={code}")).0,
         400
     );
     assert_eq!(
         post(&format!(
-            "/api/waiting/drop?location=no&surplus=1&confirm={code}"
+            "/api/waiting/delete?location=no&surplus=1&confirm={code}"
         ))
         .0,
         404
     );
-    assert_eq!(post("/api/tasks/start?task=drop-waiting").0, 400);
+    assert_eq!(post("/api/tasks/start?task=delete-waiting").0, 400);
 
     // 不等了：记录去掉，任务里有结果；d1 上线之后还读得到。
     let (status, _) = post(&format!(
-        "/api/waiting/drop?location=d1&surplus=1&confirm={code}"
+        "/api/waiting/delete?location=d1&surplus=1&confirm={code}"
     ));
     assert_eq!(status, 200);
     until("删完", &|| {
         get("/api/tasks").contains("2 份多余的副本（共 1000 B）")
     });
-    assert!(get("/api/tasks").contains("\"task\":\"drop-waiting\""));
+    assert!(get("/api/tasks").contains("\"task\":\"delete-waiting\""));
     assert!(get("/api/waiting?fresh=1").contains("\"locations\":[]"));
     assert_eq!(post("/api/location/online?name=d1").0, 200);
     assert_eq!(
@@ -3896,7 +3906,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
         get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":2")
     });
     assert_eq!(post("/api/location/desired?name=d1&desired=offline").0, 200);
-    cli(&db, &["fs", "policy", "--placement", "只要一"]);
+    cli(&db, &["fs", "policy", "--durable", "只要一"]);
     let status = cli(&db, &["maintain", "status"]);
     assert!(
         status.contains("2 份副本") && status.contains("等 d1 上线"),
@@ -3912,7 +3922,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
     until("第三次有两份", &|| {
         get("/api/location/usage?name=d2&fresh=1").contains("\"replica_count\":2")
     });
-    cli(&db, &["fs", "confirm-window", "0"]);
+    cli(&db, &["fs", "check-valid-for", "0"]);
     for d in ["d1", "d2"] {
         for sub in std::fs::read_dir(dir.path().join(d).join("object")).unwrap() {
             for f in std::fs::read_dir(sub.unwrap().path()).unwrap() {
@@ -3920,7 +3930,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
             }
         }
     }
-    cli(&db, &["fs", "policy", "--placement", "只要一"]);
+    cli(&db, &["fs", "policy", "--durable", "只要一"]);
     let said =
         "2 个 object 的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着（读不出来的：";
     until("读不出来的说得出来", &|| {
@@ -3939,7 +3949,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
 /// 测速：没有带要求的请求头、存储位置不对的拒绝；开始后是后台任务，做完结果在列表里，什么也不留下；
 /// 命令转给常驻进程；目录测速和存储位置测速的数字摆在一起。
 #[test]
-fn speed_tests_run_as_tasks_and_leave_only_a_result() {
+fn benchmarks_run_as_tasks_and_leave_only_a_result() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     create_fs(&db, &[]);
@@ -3973,19 +3983,19 @@ fn speed_tests_run_as_tasks_and_leave_only_a_result() {
     let speed = || {
         let (code, body) = call("GET", "/api/locations", &[]);
         assert_eq!(code, 200);
-        let at = body.find("\"speed_test\":").unwrap();
+        let at = body.find("\"benchmark\":").unwrap();
         body[at..body[at..].find("\"total\":").map_or(body.len(), |i| at + i)].to_string()
     };
     assert!(speed().contains("\"last\":null"), "{}", speed());
     assert!(speed().contains("\"blocked\":null"), "{}", speed());
-    let start = "/api/location/speed-test?name=d1";
+    let start = "/api/location/benchmark?name=d1";
     assert_eq!(call("POST", start, &[]).0, 403);
     assert_eq!(call("GET", start, &[]).0, 405);
-    let (code, e) = call("POST", "/api/location/speed-test?name=no", &[X]);
+    let (code, e) = call("POST", "/api/location/benchmark?name=no", &[X]);
     assert!(code == 404 && e.contains("没有名为 no"), "{e}");
-    let (code, e) = call("POST", "/api/tasks/start?task=speed-test", &[X]);
-    assert!(code == 400 && e.contains("/api/location/speed-test"), "{e}");
-    let (code, e) = call("POST", "/api/tasks/limit?task=speed-test&bytes=1", &[X]);
+    let (code, e) = call("POST", "/api/tasks/start?task=benchmark", &[X]);
+    assert!(code == 400 && e.contains("/api/location/benchmark"), "{e}");
+    let (code, e) = call("POST", "/api/tasks/limit?task=benchmark&bytes=1", &[X]);
     assert!(code == 400 && e.contains("不能限速"), "{e}");
 
     let (code, body) = call("POST", start, &[X]);
@@ -4012,12 +4022,12 @@ fn speed_tests_run_as_tasks_and_leave_only_a_result() {
         let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
         (o.status.success(), text.into_owned())
     };
-    let (ok, out) = run(&["location", "speed-test", "d1"]);
+    let (ok, out) = run(&["location", "benchmark", "d1"]);
     assert!(
         ok && out.contains("测速（任务") && out.contains("看起来："),
         "{out}"
     );
-    let (ok, out) = run(&["file", "speed-test", "/"]);
+    let (ok, out) = run(&["file", "benchmark", "/"]);
     assert!(ok && out.contains("经过整个文件系统（目录 /）"), "{out}");
     assert!(
         out.contains("直接在存储位置 d1 上") && out.contains("元数据库落盘一次"),
@@ -4028,9 +4038,9 @@ fn speed_tests_run_as_tasks_and_leave_only_a_result() {
 
     // 只读之后不能测，说明原因；上次的结果还在。
     cli(&db, &["location", "set", "d1", "--desired", "read-only"]);
-    let (ok, out) = run(&["location", "speed-test", "d1"]);
+    let (ok, out) = run(&["location", "benchmark", "d1"]);
     assert!(!ok && out.contains("只读"), "{out}");
-    let (ok, out) = run(&["location", "speed-test", "d1", "--last"]);
+    let (ok, out) = run(&["location", "benchmark", "d1", "--last"]);
     assert!(ok && out.contains("上次测速"), "{out}");
 }
 

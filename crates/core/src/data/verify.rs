@@ -244,7 +244,7 @@ impl VerifyRun {
         }
         match settled {
             Some(s) => {
-                st.quarantined = s.repaired.into_iter().collect();
+                st.quarantined = s.quarantined.into_iter().collect();
                 st.held = s.held.into_iter().collect();
                 st.unopened = s.unopened.into_iter().collect();
                 st.phase = VerifyPhase::Done;

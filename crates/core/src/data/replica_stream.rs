@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 
 use super::{DataError, ObjectReplicas, Replica, to16};
 use crate::keys::key_at;

@@ -171,7 +171,7 @@ fn count_objects(dir: &Path) -> usize {
 }
 
 #[test]
-fn fallback_storage_locations_make_up_min_copies_the_expected_placement_cannot_reach() {
+fn fallback_storage_locations_make_up_min_copies_the_durable_requirement_cannot_reach() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     let disks: Vec<_> = (0..2)
@@ -338,7 +338,7 @@ fn storage_locations_are_named_with_a_parameter_and_followed_when_renamed_or_rem
         .concat(),
         None,
     );
-    ok(&db, &["fs", "policy", "--placement", "两块"], None);
+    ok(&db, &["fs", "policy", "--durable", "两块"], None);
     let id = ok(&db, &["blob", "create"], None).trim().to_string();
     ok(&db, &["blob", "write", &id], Some(b"hello"));
     let counts = || -> Vec<usize> { disks.iter().map(|d| count_objects(d)).collect() };
@@ -1318,7 +1318,7 @@ fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
     }
     let clauses = ["--clause", "1:at=home", "--clause", "1:at=away"];
     fs(&[&["fs", "requirement", "add", "两处"], &clauses[..]].concat());
-    fs(&["fs", "policy", "--placement", "两处"]);
+    fs(&["fs", "policy", "--durable", "两处"]);
     let s = fs(&["maintain", "status"]);
     assert!(
         s.contains("1 个 object 的副本不足：运行 maintain reconcile"),
@@ -1330,7 +1330,7 @@ fn maintain_status_counts_short_objects_by_every_clause_and_binding() {
     // 绑定给它另设的预期位置凑不满：和文件系统级设置凑不凑得满无关。
     fs(&["file", "tag", "set", "/a", "kind=x"]);
     fs(&["fs", "requirement", "add", "三份", "--clause", "3"]);
-    fs(&["fs", "binding", "add", "kind=x", "--placement", "三份"]);
+    fs(&["fs", "binding", "add", "kind=x", "--durable", "三份"]);
     ok(&db, &["file", "put", "/b"], Some(b"b"));
     let s = fs(&["maintain", "status"]);
     assert!(
@@ -1817,7 +1817,7 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
         ],
         None,
     );
-    ok(&db, &["fs", "policy", "--placement", "机械盘"], None);
+    ok(&db, &["fs", "policy", "--durable", "机械盘"], None);
     ok(&db, &["file", "put", "/hot"], Some(&[7u8; 3000]));
     ok(&db, &["file", "put", "/cold"], Some(&[9u8; 3000]));
     let hot_objects = count_objects(&disks[0]) / 2;
@@ -1863,7 +1863,7 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
             "binding",
             "add",
             "类型=热",
-            "--placement",
+            "--durable",
             "固态盘",
             "--dry-run",
         ],
@@ -1879,7 +1879,7 @@ fn files_are_placed_by_their_tags_through_named_requirements_and_bindings() {
     assert!(ok(&db, &["fs", "binding", "list"], None).contains("还没有绑定"));
     ok(
         &db,
-        &["fs", "binding", "add", "类型=热", "--placement", "固态盘"],
+        &["fs", "binding", "add", "类型=热", "--durable", "固态盘"],
         None,
     );
     let out = ok(&db, &["fs", "binding", "list"], None);
@@ -1994,7 +1994,7 @@ fn new_file_rules_tag_new_files_outlive_their_directory_and_apply_to_existing_fi
     ok(&db, &add, None);
     let req = ["fs", "requirement", "add", "录制盘", "--clause", "1"];
     ok(&db, &[&req[..], &["--at", "1=d2"]].concat(), None);
-    let bind = ["fs", "binding", "add", "用途=录制", "--placement", "录制盘"];
+    let bind = ["fs", "binding", "add", "用途=录制", "--durable", "录制盘"];
     ok(&db, &bind, None);
     let dry_run = || ok(&db, &["file", "rule", "apply", "/录播", "--dry-run"], None);
     let out = dry_run();
@@ -2346,7 +2346,7 @@ fn lowering_copies_reads_the_one_to_keep_before_removing_the_other() {
     std::fs::remove_dir_all(disks[0].join("object")).unwrap();
     let add = ["fs", "requirement", "add", "留下", "--clause", "1:disk=0"];
     ok(&db, &add, None);
-    ok(&db, &["fs", "policy", "--placement", "留下"], None);
+    ok(&db, &["fs", "policy", "--durable", "留下"], None);
     let out = ok(&db, &["maintain", "reconcile"], None);
     assert!(out.contains("移除多余 0"), "{out}");
     assert!(out.contains("删副本前核对时读到了有问题的副本"), "{out}");
@@ -2355,11 +2355,11 @@ fn lowering_copies_reads_the_one_to_keep_before_removing_the_other() {
     assert_eq!(count_objects(&disks[1]), 1);
 
     // 确认有效期：默认、改、改不了、改回去。
-    let show = |args: &[&str]| ok(&db, &[&["fs", "confirm-window"], args].concat(), None);
+    let show = |args: &[&str]| ok(&db, &[&["fs", "check-valid-for"], args].concat(), None);
     assert!(show(&[]).contains("1 天（内置默认）"), "{}", show(&[]));
     assert!(show(&["12h"]).contains("12 小时\n"));
     assert!(show(&["0"]).contains("每次都重读\n"));
-    let out = run(&db, &["fs", "confirm-window", "31d"], None);
+    let out = run(&db, &["fs", "check-valid-for", "31d"], None);
     assert!(String::from_utf8_lossy(&out.stderr).contains("最长 30 天"));
     assert!(show(&["--builtin"]).contains("内置默认"));
 }
@@ -2491,7 +2491,7 @@ fn a_new_metadata_database_and_its_copies_are_private() {
 
 /// 没有常驻进程时测速：直接做，做完存储位置里不留东西；`--last` 看上次的；普通目录也能测。
 #[test]
-fn a_location_is_speed_tested_without_a_daemon() {
+fn a_location_is_benchmarked_without_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     let disk = dir.path().join("disk");
@@ -2523,10 +2523,10 @@ fn a_location_is_speed_tested_without_a_daemon() {
         let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
         (o.status.success(), text.into_owned())
     };
-    let last = ["location", "speed-test", "d1", "--last"];
+    let last = ["location", "benchmark", "d1", "--last"];
     assert!(ok(&db, &last, None).contains("还没有测过速"));
     // 还没启用的也能测。
-    let (good, out) = tiny(&["location", "speed-test", "d1"]);
+    let (good, out) = tiny(&["location", "benchmark", "d1"]);
     assert!(good, "{out}");
     for line in ["大文件：写入", "小文件（4 KiB）：每秒写入", "看起来："] {
         assert!(out.contains(line), "{out}");
@@ -2534,17 +2534,17 @@ fn a_location_is_speed_tested_without_a_daemon() {
     assert!(ok(&db, &last, None).contains("看起来："));
     let mut objects = std::fs::read_dir(disk.join("object")).unwrap();
     assert!(objects.all(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count() == 0));
-    assert!(!tiny(&["location", "speed-test", "d1", "--no-wait"]).0);
-    assert!(!tiny(&["location", "speed-test", "nope"]).0);
+    assert!(!tiny(&["location", "benchmark", "d1", "--no-wait"]).0);
+    assert!(!tiny(&["location", "benchmark", "nope"]).0);
 
     // 没有启用的存储位置时，文件系统写不进去：说明原因，临时目录删掉。
-    let (good, out) = tiny(&["file", "speed-test", "/"]);
+    let (good, out) = tiny(&["file", "benchmark", "/"]);
     assert!(!good && out.contains("没有测成"), "{out}");
     assert_eq!(ok(&db, &["file", "ls", "/"], None), "");
 
     let plain = dir.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
-    let (good, out) = tiny(&["file", "speed-test", "--mounted", plain.to_str().unwrap()]);
+    let (good, out) = tiny(&["file", "benchmark", "--mounted", plain.to_str().unwrap()]);
     assert!(good && out.contains("经过操作系统"), "{out}");
     assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 0);
 }

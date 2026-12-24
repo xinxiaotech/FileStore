@@ -28,8 +28,8 @@ pub struct PendingDeletes {
 
 impl DataLayer {
     /// 不再用的数据留多久才删（宽限期），让正在读它们的读完。
-    pub fn gc_grace(&self) -> Duration {
-        self.options.gc_grace
+    pub fn reclaim_grace(&self) -> Duration {
+        self.options.reclaim_grace
     }
 
     /// 各存储位置上等着删除的文件；没有的不在里面。
@@ -38,7 +38,7 @@ impl DataLayer {
             let mut stmt = c.prepare(
                 "SELECT g.location_id, COUNT(*), COALESCE(SUM(g.file_size), 0),
                         SUM(g.file_size IS NULL), MIN(g.due_at), MAX(g.due_at)
-                 FROM gc_queue g WHERE g.lease = 0 GROUP BY g.location_id",
+                 FROM reclaim_queue g WHERE g.lease = 0 GROUP BY g.location_id",
             )?;
             let mut rows = stmt.query([])?;
             let mut out = BTreeMap::new();
@@ -95,7 +95,7 @@ impl DataLayer {
             let mut changed = 0;
             for l in at {
                 changed += tx.execute(
-                    "UPDATE gc_queue SET due_at=?2
+                    "UPDATE reclaim_queue SET due_at=?2
                      WHERE location_id=?1 AND lease=0 AND claimed=0 AND due_at > ?2 AND due_at <= ?3",
                     params![l.0.as_slice(), now, until],
                 )?;

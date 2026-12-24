@@ -3,7 +3,7 @@ import { NOW } from '../../fixtures/locations'
 import { periodicOff, periodicRunning, tasksBackend, tasksBackendQuarantined, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksPausedLimited, tasksQueued, tasksRecovered, tasksRecoveredWaiting } from '../../fixtures/tasks'
 import { unreadSeagate, unreadTooMany, waitingOnlyTogether, waitingTogether, waitingUsb } from '../../fixtures/waiting'
 import type { MaintainAction, TasksData } from '../../model/tasks'
-import { LiftRecoveryHoldDialog, TasksView } from '../../views/TasksView'
+import { ReleaseRecoveryHoldDialog, TasksView } from '../../views/TasksView'
 import { Framed } from '../Framed'
 import type { StoryGroup } from '../groups'
 import { noop } from '../shared'
@@ -12,7 +12,7 @@ function TasksStory({ data, busy, queuedActions }: { data: TasksData; busy?: Mai
   const [last, setLast] = useState('')
   return (
     <Framed active="tasks" badges={(data.check?.lostObjects ?? 0) > 0 || data.repairPaused.length > 0 || (data.quarantined?.length ?? 0) > 0 ? { tasks: 1 } : {}} last={last}>
-      <TasksView data={data} now={NOW} busy={busy} queuedActions={queuedActions} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onDeleteNow={() => setLast('现在就全部删')} onMaintain={(w) => setLast(w)} onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)} onDeleteQuarantined={(w) => setLast(w === 'all' ? '删除全部被隔离的副本（先弹出确认）' : `删除被隔离的副本 ${w.length} 份（先弹出确认）：${w.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onLiftHold={() => setLast('解除恢复保护（先弹出确认）')} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} onSetPeriodic={() => setLast('设置定期检查')} />
+      <TasksView data={data} now={NOW} busy={busy} queuedActions={queuedActions} onTask={(id, a) => setLast(`${a}：${id}`)} onPauseAll={() => setLast('全部暂停')} onDeleteNow={() => setLast('现在就全部删')} onMaintain={(w) => setLast(w)} onDeleteWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)} onDeleteQuarantined={(w) => setLast(w === 'all' ? '删除全部被隔离的副本（先弹出确认）' : `删除被隔离的副本 ${w.length} 份（先弹出确认）：${w.join('、')}`)} onResumeRepair={(l) => setLast(`照常修复 ${l}`)} onLiftHold={() => setLast('解除恢复保护（先弹出确认）')} onBoost={(l) => setLast(`加速模式：${l}`)} onOpenFile={(f) => setLast(`打开文件：${f}`)} onSetPeriodic={() => setLast('设置定期检查')} />
     </Framed>
   )
 }
@@ -32,7 +32,7 @@ export default {
     { id: 'task-paused', title: '一个存储位置大量丢失，自动修复暂停', desc: '网盘一次丢了 12,480 份副本，多半是路径、挂载或账号出了问题：暂停对它的自动修复，这些副本不隔离，提示用户先检查、修好后重新检查；确认真的丢了再点“照常修复”。一次丢失至少 10 份、并且不少于这个存储位置这次核对的副本的 5% 算大量。', el: <TasksStory data={tasksPaused} /> },
     { id: 'task-recovered', title: '元数据库刚恢复，检查还没做完', desc: '恢复保护：做完之前不删除任何文件、不移除任何副本；检查正在进行时不显示“现在检查”。', el: <TasksStory data={{ ...tasksRecovered, checking: true, running: tasksChecking.running }} /> },
     { id: 'task-recovered-waiting', title: '恢复之后有存储位置没查全', desc: '保护还在，写出在等哪些存储位置；可以再检查，或者确认之后解除。', el: <TasksStory data={tasksRecoveredWaiting} /> },
-    { id: 'dlg-lift-hold', title: '确认解除恢复保护', desc: '说明解除之后的后果。', bare: true, el: <LiftRecoveryHoldDialog missing={['usb-a', 'archive']} onCancel={noop} onConfirm={noop} /> },
+    { id: 'dlg-lift-hold', title: '确认解除恢复保护', desc: '说明解除之后的后果。', bare: true, el: <ReleaseRecoveryHoldDialog missing={['usb-a', 'archive']} onCancel={noop} onConfirm={noop} /> },
     { id: 'task-paused-corrupt-only', title: '自动修复暂停着，只剩损坏的副本', desc: '暂停时丢失的副本后来都没有记录了（比如文件被删除），暂停的存储位置上只剩暂缓修复的损坏副本：不再说“一次丢失了 0 份”，说明为什么还暂停着、怎样解除。', el: <TasksStory data={tasksPausedCorruptOnly} /> },
     { id: 'task-boost', title: '加速模式已开', desc: '延迟落盘，显示未落盘数据和窗口。', el: <TasksStory data={tasksBoosted} /> },
     { id: 'task-periodic-soon', title: '下一轮定期检查马上就到', desc: '不满一分钟的写“不到 1 分钟后”，前面不加“约”。', el: <TasksStory data={{ ...tasksBackend, periodic: { ...periodicRunning, running: undefined, nextAt: NOW + 30_000 } }} /> },

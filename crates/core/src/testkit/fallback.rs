@@ -125,7 +125,7 @@ fn a_failed_write_is_replaced_from_the_plan_before_a_fallback_location() {
 }
 
 #[test]
-fn when_the_expected_placement_never_reaches_min_copies_every_write_uses_a_fallback_location() {
+fn when_the_durable_requirement_never_reaches_min_copies_every_write_uses_a_fallback_location() {
     // 预期位置一份、保底 2 份：按配置就凑不够，每次写入都放一份到备用存储位置。
     let m = setup(3, expected(1, 2), &[0, 1], &[2]);
     for data in [b"abcdef", b"ghijkl"] {
@@ -203,7 +203,7 @@ fn a_fallback_write_that_fails_too_fails_the_write_and_is_reclaimed() {
 fn the_fallback_copy_is_written_even_when_background_memory_is_full() {
     // 回报之后还在写的数据没有额度：只写达到保底份数必须的那几份，备用副本也是必须的。
     let mut p = expected(2, 2);
-    p.expected_placement[0] = ReplicaRequirementClause::n_of(3, Selector::tag("exp", "y"));
+    p.durable_requirement[0] = ReplicaRequirementClause::n_of(3, Selector::tag("exp", "y"));
     let m = Multi::with_background_cap(4, p, 0);
     for i in [0, 1, 2] {
         m.edit_location(i, |l| {
@@ -394,7 +394,7 @@ fn draining_moves_copies_that_min_copies_needs_to_a_fallback_location() {
 }
 
 #[test]
-fn a_draining_replica_goes_to_a_fallback_location_even_while_the_expected_placement_is_short() {
+fn a_draining_replica_goes_to_a_fallback_location_even_while_the_durable_requirement_is_short() {
     // 预期位置要两份，排空 0 之后只剩 1 一个符合条件的存储位置：条目凑不满，但保底份数要的
     // 那份照样搬到备用存储位置 2，排空能完成。
     let m = setup(3, expected(2, 2), &[0, 1], &[2]);
@@ -686,7 +686,7 @@ fn a_drain_without_fallback_keeps_what_min_copies_needs_and_completes_once_fallb
 }
 
 #[test]
-fn a_drain_without_fallback_moves_what_the_expected_placement_can_take() {
+fn a_drain_without_fallback_moves_what_the_durable_requirement_can_take() {
     // 预期位置在 0、1、2 里挑两份，保底 2 份；备用存储位置是 3。排空 0、不用备用存储位置：
     // 别处放得下，照常搬走，排空完成，用不着备用存储位置。
     let m = setup(4, expected(2, 2), &[0, 1, 2], &[3]);
@@ -735,7 +735,7 @@ fn a_drain_without_fallback_does_not_lean_on_a_fallback_replica_that_is_already_
 }
 
 #[test]
-fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_when_no_fallback_is_set() {
+fn a_drain_keeps_a_replica_the_durable_requirement_cannot_take_when_no_fallback_is_set() {
     // 预期位置两份（0、1），保底 1 份，没有设置备用存储位置。排空 0：别处放不下第二份，
     // 去掉它也还够保底份数，但它是策略要的那份：留在 0 上，排空不完成。
     let m = setup(2, expected(2, 1), &[0, 1], &[]);
@@ -771,7 +771,7 @@ fn stored_size(m: &Multi) -> u64 {
 }
 
 #[test]
-fn a_drain_keeps_a_replica_the_expected_placement_cannot_take_and_min_copies_does_not_need() {
+fn a_drain_keeps_a_replica_the_durable_requirement_cannot_take_and_min_copies_does_not_need() {
     // 同上，设置了备用存储位置 2：排空时可以用也好、不可以也好，保底份数不缺，
     // 备用存储位置不接它，它留在 0 上。
     for fallback in [true, false] {

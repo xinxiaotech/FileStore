@@ -1,4 +1,4 @@
-import { fileTotal, fsLevelCopies, getPolicy } from '../api/policy'
+import { fileTotal, defaultPolicyCopies, getPolicy } from '../api/policy'
 import { dbCheckText, lastCheckText } from '../api/status'
 import { getTasks, taskStateText } from '../api/tasks'
 import { getWaiting } from '../api/waiting'
@@ -12,7 +12,7 @@ import { OverviewView } from '../views/OverviewView'
 /** 快速开始要另外读的两件事：有没有文件、文件要存几份。读到之前不显示清单。 */
 async function loadProgress(): Promise<{ hasFiles: boolean; copies: number }> {
   const policy = await getPolicy()
-  return { hasFiles: fileTotal(policy) > 0, copies: fsLevelCopies(policy) }
+  return { hasFiles: fileTotal(policy) > 0, copies: defaultPolicyCopies(policy) }
 }
 
 export function OverviewPage() {

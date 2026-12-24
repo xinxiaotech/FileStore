@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::check_valid_for::Recent;
 use crate::clock::{Clock, Timestamp};
-use crate::confirm_window::Recent;
 use crate::keys::{KeyId, key_at};
 use crate::meta::Meta;
 use crate::placement::{
@@ -85,7 +85,7 @@ pub use unreadable::Unconfirmed;
 pub use verify::{
     ReplicaCheck, TileCheck, VerifyPhase, VerifyProblem, VerifyReport, VerifyRun, VerifyRuns,
 };
-pub use waits::{Batch, CHANGED, DropWaiting, DroppedReport, WaitKind, WaitingAt, Waits};
+pub use waits::{Batch, CHANGED, DeleteWaiting, DroppedReport, WaitKind, WaitingAt, Waits};
 pub(crate) use writes::Written;
 use writes::{Background, Committing, ObjectWrites, WriteJob};
 
@@ -123,7 +123,7 @@ pub struct Options {
     /// 待删除表里的登记，从登记起多久后才允许被回收（写入的租约）。
     pub lease: Duration,
     /// 不再被引用的 object，多久后才物理删除（给正在读的人留的宽限期）。
-    pub gc_grace: Duration,
+    pub reclaim_grace: Duration,
     /// 一个 tile 内的 slice 数达到这个值就值得整理。
     pub compact_slice_threshold: usize,
     /// 一个 tile 内被遮蔽或截掉的字节占比达到这个值就值得整理。
@@ -145,7 +145,7 @@ impl Default for Options {
         Self {
             max_object_size: 8 * 1024 * 1024,
             lease: Duration::from_secs(10 * 60),
-            gc_grace: Duration::from_secs(5 * 60),
+            reclaim_grace: Duration::from_secs(5 * 60),
             compact_slice_threshold: 16,
             compact_garbage_ratio: 0.5,
             max_dirty_per_blob: 32 << 20,
@@ -551,7 +551,7 @@ impl DataLayer {
             self.account(&mut st);
         }
         let now = self.clock.now();
-        let grace = self.options.gc_grace;
+        let grace = self.options.reclaim_grace;
         let result = self.meta.with(|c| {
             let tx = c.transaction()?;
             require_blob(&tx, id)?;
@@ -777,7 +777,7 @@ impl DataLayer {
             return Err(DataError::BlobNotFound);
         }
         let now = self.clock.now();
-        let grace = self.options.gc_grace;
+        let grace = self.options.reclaim_grace;
         let tile_size = self.tile_size;
         self.meta.with(|c| {
             let tx = c.transaction()?;
@@ -1014,7 +1014,9 @@ impl DataLayer {
     /// 待删除表里的记录数：到期和没到期的都算。
     pub fn pending_delete_count(&self) -> Result<u64, DataError> {
         self.meta.with(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get::<_, i64>(0))? as u64)
+            Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
         })
     }
 
@@ -1048,7 +1050,7 @@ impl DataLayer {
         let now = ts(self.clock.now());
         let due: Vec<(ObjectId, LocationId, KeyId)> = self.meta.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT object_id, location_id, key_id FROM gc_queue WHERE due_at <= ?1
+                "SELECT object_id, location_id, key_id FROM reclaim_queue WHERE due_at <= ?1
                  ORDER BY due_at, object_id, location_id, key_id",
             )?;
             // 还没有查过的存储位置上一个文件也不删：记录说多余的那份可能是最后一份好的。
@@ -1106,14 +1108,14 @@ impl DataLayer {
                     .optional()?;
                 let n = if recorded.is_some() {
                     tx.execute(
-                        "DELETE FROM gc_queue
+                        "DELETE FROM reclaim_queue
                          WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
                         key,
                     )?;
                     0
                 } else {
                     tx.execute(
-                        "UPDATE gc_queue SET claimed=1
+                        "UPDATE reclaim_queue SET claimed=1
                          WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
                         key,
                     )?
@@ -1130,7 +1132,7 @@ impl DataLayer {
             }
             self.meta.with(|c| {
                 c.execute(
-                    "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()],
                 )?;
                 Ok(())
@@ -1522,7 +1524,7 @@ impl DataLayer {
                 }
                 w.key = crate::keys::write_key(&tx, w.loc)?;
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                    "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
                      VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)",
                     params![
                         object_id.0.as_slice(),
@@ -1582,7 +1584,7 @@ impl DataLayer {
         let fallback = self.fallback_selector();
         for l in &all {
             let wanted = policy
-                .expected_placement
+                .durable_requirement
                 .iter()
                 .chain(cache)
                 .any(|clause| clause.selector.matches(l))
@@ -2112,7 +2114,7 @@ fn still_recordable(tx: &Transaction<'_>, written: &[Written]) -> Result<Vec<Wri
 fn commit_object(tx: &Transaction<'_>, u: &Uploaded, written: &[Written]) -> Result<(), DataError> {
     for w in written {
         let n = tx.execute(
-            "DELETE FROM gc_queue
+            "DELETE FROM reclaim_queue
              WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
             params![
                 u.object_id.0.as_slice(),
@@ -2374,7 +2376,7 @@ fn queue_delete(
     trusted: Option<LocationId>,
 ) -> Result<(), DataError> {
     tx.execute(
-        "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size,
+        "INSERT OR REPLACE INTO reclaim_queue(object_id, location_id, due_at, claimed, key_id, file_size,
                                          trusted)
          VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
         params![
@@ -2408,7 +2410,7 @@ fn release_unreferenced(
             continue;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed, key_id, file_size)
+            "INSERT OR REPLACE INTO reclaim_queue(object_id, location_id, due_at, claimed, key_id, file_size)
              SELECT r.object_id, r.location_id, ?2, 0, r.key_id,
                     o.stored_size + CASE WHEN r.key_id=?3 THEN 0 ELSE ?4 END
              FROM replica r LEFT JOIN object o ON o.object_id = r.object_id

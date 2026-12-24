@@ -85,7 +85,7 @@ pub(super) struct Settled {
     /// 同上，但有一份坏了的副本旁边还有说不准的文件，见 [`super::CheckReport::unopened`]。
     pub unopened: Vec<(ObjectId, String)>,
     /// 隔离的副本。
-    pub repaired: Vec<(ObjectId, LocationId)>,
+    pub quarantined: Vec<(ObjectId, LocationId)>,
     /// 恢复成算数的份数。
     pub restored: usize,
     /// 所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本。
@@ -289,7 +289,7 @@ impl DataLayer {
                 continue;
             };
             if self.quarantine(f.object, f.loc, reason, good)? > 0 {
-                out.repaired.push((f.object, f.loc));
+                out.quarantined.push((f.object, f.loc));
             }
         }
         self.flush_verified();
@@ -323,7 +323,7 @@ impl DataLayer {
             Ok(c.execute(
                 "UPDATE replica SET quarantined_at=NULL, quarantine_reason=NULL
                  WHERE object_id=?1 AND location_id=?2 AND quarantined_at IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM gc_queue g
+                   AND NOT EXISTS (SELECT 1 FROM reclaim_queue g
                                    WHERE g.object_id=?1 AND g.location_id=?2
                                      AND g.key_id = replica.key_id)",
                 params![f.object.0.as_slice(), f.loc.0.as_slice()],
@@ -454,7 +454,7 @@ pub struct ResumeReport {
     /// 处理了几份暂缓修复的副本。
     pub checked: usize,
     /// 其中隔离的份数。
-    pub repaired: usize,
+    pub quarantined_count: usize,
     /// 重新读时又通过了核对的份数：不用修复。
     pub fine: usize,
     /// 找不到另一份当下通过的副本、没法隔离的份数：和平常的修复一样留着不动。
@@ -527,7 +527,7 @@ impl DataLayer {
             if let Some(reason) = reason {
                 match self.passing_replica(object, loc, size, checksum)? {
                     Some(good) if self.quarantine(object, loc, reason, good)? > 0 => {
-                        out.repaired += 1;
+                        out.quarantined_count += 1;
                         if last.as_ref().is_some_and(|l| found_at <= l.at_ms) {
                             repaired_from_last += 1;
                         }
@@ -559,7 +559,8 @@ impl DataLayer {
         // 上次检查的结果里“隔离了几份”跟着加上，界面按它算上次发现的还有几份没有隔离；
         // 不加的话，暂停解除之后这些副本会被说成“修复时没有隔离”。
         if let Some(mut l) = last.filter(|_| repaired_from_last > 0) {
-            l.repaired = (l.repaired + repaired_from_last).min(l.corrupt + l.missing);
+            l.quarantined_count =
+                (l.quarantined_count + repaired_from_last).min(l.corrupt + l.missing);
             self.meta.record_check(&l.encode())?;
         }
         Ok(out)
@@ -591,6 +592,6 @@ impl DataLayer {
 impl ResumeReport {
     /// 修复改动了副本表：要调和补齐。
     pub fn changed_replicas(&self) -> bool {
-        self.repaired > 0
+        self.quarantined_count > 0
     }
 }

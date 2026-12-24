@@ -528,14 +528,14 @@ impl DataLayer {
             // 原来就有登记时记下它的期限：这次复制放弃时要放回去。
             let previous: Option<i64> = tx
                 .query_row(
-                    "SELECT due_at FROM gc_queue
+                    "SELECT due_at FROM reclaim_queue
                      WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
                     |r| r.get(0),
                 )
                 .optional()?;
             let n = tx.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
+                "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed, lease, key_id, file_size)
                  VALUES(?1, ?2, ?3, 0, 1, ?4, ?5)
                  ON CONFLICT(object_id, location_id, key_id)
                  DO UPDATE SET due_at=?3, lease=1 WHERE claimed=0",
@@ -561,7 +561,7 @@ impl DataLayer {
             if let Some(previous) = previous {
                 let _ = self.meta.with(|c| {
                     c.execute(
-                        "UPDATE gc_queue SET due_at=?3, lease=0
+                        "UPDATE reclaim_queue SET due_at=?3, lease=0
                          WHERE object_id=?1 AND location_id=?2 AND claimed=0 AND due_at=?4
                            AND key_id=?5",
                         params![
@@ -611,7 +611,7 @@ impl DataLayer {
                 return Ok(false);
             }
             let n = tx.execute(
-                "DELETE FROM gc_queue
+                "DELETE FROM reclaim_queue
                  WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
                 params![object.0.as_slice(), target.0.as_slice(), key.0.as_slice()],
             )?;
@@ -667,7 +667,7 @@ impl DataLayer {
     ) -> Result<Fate, DataError> {
         let (object, trust) = (of.object, of.trust);
         let now = ts(self.clock.now());
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         let fate = self.with_notes(|c, notes| {
             let tx = c.transaction()?;
             let replicas = replicas_of(&tx, object)?.with_sure(sure);

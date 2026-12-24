@@ -36,7 +36,7 @@ export interface ApiRequirement {
 
 /** 策略的几个部分：没有给出的是 null。副本要求写编号。 */
 export interface ApiParts {
-  expectedPlacement: number | null
+  durableRequirement: number | null
   minCopies: { copies: number; countBy: string | null } | null
   read: { cache: number | null; ttl: number } | null
   write: { concurrentCopies: number | 'all'; cache: number | null; ttl: number } | null
@@ -55,11 +55,11 @@ export interface ApiPolicy {
   version: string
   requirements: ApiRequirement[]
   bindings: ApiBinding[]
-  fsLevel: ApiParts
+  defaultPolicy: ApiParts
   /** 一条绑定都没命中的普通文件数。 */
   /** 文件数是什么时候数的（毫秒）。 */
   filesCountedAt: number
-  fsLevelFileCount: number
+  defaultPolicyFileCount: number
   /** 备用存储位置，写成 键=值,键=值，点名的在 fallbackNamed；两个都是 null 就是不用。它是文件系统级的设置，不属于策略。 */
   fallback: string | null
   fallbackNamed: ApiNamed[] | null
@@ -100,7 +100,7 @@ export type PolicyChange =
   | { op: 'create_requirement'; name: string; clauses: ApiClauseInput[] }
   | { op: 'update_requirement'; id: number; name: string; clauses: ApiClauseInput[] }
   | { op: 'delete_requirement'; id: number }
-  | { op: 'set_fs_level'; parts: ApiParts; fallback: string; fallbackNamed: string[] }
+  | { op: 'set_default_policy'; parts: ApiParts; fallback: string; fallbackNamed: string[] }
   | { op: 'add_binding'; condition: string; parts: ApiParts }
   | { op: 'update_binding'; id: number; condition: string; parts: ApiParts }
   | { op: 'delete_binding'; id: number }
@@ -116,7 +116,7 @@ export interface ApiClauseInput {
 }
 
 function partsBody(b: URLSearchParams, p: ApiParts) {
-  if (p.expectedPlacement != null) b.append('placement', String(p.expectedPlacement))
+  if (p.durableRequirement != null) b.append('durable', String(p.durableRequirement))
   if (p.minCopies) {
     b.append('min_copies', String(p.minCopies.copies))
     b.append('count_by', p.minCopies.countBy ?? '')
@@ -149,12 +149,12 @@ function request(c: PolicyChange): { q: Record<string, string | number>; body: U
         body.append('spread_by', x.spreadBy)
       }
       break
-    case 'set_fs_level':
+    case 'set_default_policy':
       partsBody(body, c.parts)
       body.append('fallback', c.fallback)
       body.append('fallback_named', c.fallbackNamed.join(','))
       // 全部改回内置默认要明说，空的请求体不当成清空。
-      if (!body.has('placement') && !body.has('min_copies') && !body.has('read') && !body.has('write') && !c.fallback.trim() && c.fallbackNamed.length === 0) body.append('clear', '1')
+      if (!body.has('durable') && !body.has('min_copies') && !body.has('read') && !body.has('write') && !c.fallback.trim() && c.fallbackNamed.length === 0) body.append('clear', '1')
       break
     case 'add_binding':
     case 'update_binding':
@@ -174,8 +174,8 @@ export const getPolicy = () => get<ApiPolicy>('/api/policy')
  * 没有命中绑定的文件要存几份持久副本：文件系统级设置的预期位置里各个条目的份数加起来（每个条目各占不同的存储位置）。
  * 按配置凑不满的条目不算。没有设置预期位置时是内置默认的 1 份。
  */
-export function fsLevelCopies(p: ApiPolicy): number {
-  const id = p.fsLevel.expectedPlacement
+export function defaultPolicyCopies(p: ApiPolicy): number {
+  const id = p.defaultPolicy.durableRequirement
   if (id == null) return 1
   const clauses = p.requirements.find((r) => r.id === id)?.clauses ?? []
   // “全部”带分散条件时每个取值只有一份，接口没有给出有几个取值，至少一份。
@@ -183,7 +183,7 @@ export function fsLevelCopies(p: ApiPolicy): number {
 }
 
 /** 现有的普通文件数（各条绑定命中的，加上一条都没命中的）。 */
-export const fileTotal = (p: ApiPolicy) => p.fsLevelFileCount + p.bindings.reduce((n, b) => n + b.fileCount, 0)
+export const fileTotal = (p: ApiPolicy) => p.defaultPolicyFileCount + p.bindings.reduce((n, b) => n + b.fileCount, 0)
 
 /** 改完会怎样：不保存；改动不合理时抛出原因。 */
 export async function previewChange(c: PolicyChange): Promise<ApiPreview> {

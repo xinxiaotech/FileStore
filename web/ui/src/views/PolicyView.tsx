@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { date, size } from '../format'
-import type { BindingDraft, BindingRow, DraftNote, FsLevelSettings, NewFileRules, PendingChange, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
+import type { BindingDraft, BindingRow, DraftNote, DefaultPolicy, NewFileRules, PendingChange, PolicyParts, PolicyPreview, ReplicaRequirement, ReplicaRequirementClause } from '../model/policy'
 import { tagsText } from '../model/tag'
 import { clauseText, namedText } from './clause'
 import { LocationSelector, type PickableLocation } from './LocationSelector'
@@ -10,7 +10,7 @@ import { Card, Check, Chip, CountField, DurationField, Field, Note, PageHead, Pe
 export interface PolicyViewProps {
   /** 按先后顺序；后端还没有绑定时不给（这时所有文件都用文件系统级设置）。 */
   bindings?: BindingRow[]
-  fsLevel: FsLevelSettings
+  defaultPolicy: DefaultPolicy
   /** 现在生效的文件系统级设置按当前存储位置算出的提示，例如保底份数凑不出；没有就是空。 */
   notes?: DraftNote[]
   /** 起了名字的副本要求；后端还没有时不给。 */
@@ -87,13 +87,13 @@ export interface PolicyViewProps {
 }
 
 /** 编辑区里选副本要求的三处。 */
-export type RequirementPart = 'placement' | 'readCache' | 'writeCache'
-const REQUIREMENT_PART_LABEL: Record<RequirementPart, string> = { placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }
+export type RequirementPart = 'durable' | 'readCache' | 'writeCache'
+const REQUIREMENT_PART_LABEL: Record<RequirementPart, string> = { durable: '预期位置', readCache: '读缓存', writeCache: '写缓存' }
 /** 下拉框里“新建副本要求…”的值；副本要求的名字不会是它。 */
 const NEW_REQUIREMENT = '__new__'
 
 const PARTS: { key: keyof PolicyParts; label: string }[] = [
-  { key: 'placement', label: '预期位置' },
+  { key: 'durable', label: '预期位置' },
   { key: 'minCopies', label: '保底份数' },
   { key: 'read', label: '读策略' },
   { key: 'write', label: '写策略' },
@@ -123,7 +123,7 @@ export function PolicyView(p: PolicyViewProps) {
   const bindings = p.bindings ?? []
   const find = (name: string) => requirements.find((x) => x.name === name)
   const fs = p.draftTarget === 'fs'
-  const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.fsLevel.builtin[k]}）。` : '不设置：由排在后面的绑定或文件系统级设置决定。')
+  const offText = (k: keyof PolicyParts) => (fs ? `不设置：用内置默认（${p.defaultPolicy.builtin[k]}）。` : '不设置：由排在后面的绑定或文件系统级设置决定。')
   const options = [...requirements.map((x) => ({ value: x.name, label: x.name })), { value: NEW_REQUIREMENT, label: '新建副本要求…' }]
   const pick = (part: RequirementPart) => (v: string) => (v === NEW_REQUIREMENT ? p.onNewReplicaRequirementFor(part) : set(part, v))
   const live = p.newFileRules.filter((x) => x.orphanedAt === undefined)
@@ -195,7 +195,7 @@ export function PolicyView(p: PolicyViewProps) {
                         </div>
                       </td>
                       <td data-label="文件标签" style={{ whiteSpace: 'nowrap' }}>{tagsText(r.condition)}</td>
-                      {PARTS.map((x) => <td key={x.key} data-label={x.label} style={x.key === 'placement' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
+                      {PARTS.map((x) => <td key={x.key} data-label={x.label} style={x.key === 'durable' ? { whiteSpace: 'nowrap' } : undefined}>{r.parts[x.key] ?? unset}</td>)}
                       <td data-label="命中的文件">
                         <div className="stack" style={{ gap: 4, alignItems: 'flex-start' }}>
                           {r.fileCount.toLocaleString()}
@@ -209,28 +209,28 @@ export function PolicyView(p: PolicyViewProps) {
                     <td style={{ whiteSpace: 'nowrap' }}><b>最后</b></td>
                     <td style={{ whiteSpace: 'nowrap' }}>文件系统级设置</td>
                     {PARTS.map((x) => (
-                      <td key={x.key} data-label={x.label} style={p.fsLevel.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
+                      <td key={x.key} data-label={x.label} style={p.defaultPolicy.parts[x.key] == null ? { whiteSpace: 'nowrap' } : undefined}>
                         <div>
-                          {p.fsLevel.parts[x.key] ?? todo}
-                          {p.fsLevel.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
+                          {p.defaultPolicy.parts[x.key] ?? todo}
+                          {p.defaultPolicy.fromBuiltin.includes(x.key) && <div className="muted">内置默认</div>}
                         </div>
                       </td>
                     ))}
-                    <td data-label="命中的文件" style={{ whiteSpace: 'nowrap' }}>{p.fsLevel.fileCount != null ? <div>{p.fsLevel.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.fsLevel.filesAgo && <><br />{`文件数是 ${p.fsLevel.filesAgo}数的`}</>}</div></div> : todo}</td>
+                    <td data-label="命中的文件" style={{ whiteSpace: 'nowrap' }}>{p.defaultPolicy.fileCount != null ? <div>{p.defaultPolicy.fileCount.toLocaleString()}<div className="muted">一条绑定都没命中{p.defaultPolicy.filesAgo && <><br />{`文件数是 ${p.defaultPolicy.filesAgo}数的`}</>}</div></div> : todo}</td>
                     <td><button type="button" className="btn small" onClick={() => p.onEdit('fs')}>编辑</button></td>
                   </tr>
                 </tbody>
               </table>
             </div>
             {p.notes?.map((x) => <Note key={x.text} kind={x.kind}>{x.text}</Note>)}
-            {p.fsLevel.fallback ? (
+            {p.defaultPolicy.fallback ? (
               <div className="muted">
-                {p.fsLevel.fallback.named
-                  ? `备用存储位置：${namedText(p.fsLevel.fallback.named)}。`
-                  : p.fsLevel.fallback.selector
-                  ? `备用存储位置：${p.fsLevel.fallback.selector}（现在匹配：${p.fsLevel.fallback.matched.join('、') || '没有'}）。`
+                {p.defaultPolicy.fallback.named
+                  ? `备用存储位置：${namedText(p.defaultPolicy.fallback.named)}。`
+                  : p.defaultPolicy.fallback.selector
+                  ? `备用存储位置：${p.defaultPolicy.fallback.selector}（现在匹配：${p.defaultPolicy.fallback.matched.join('、') || '没有'}）。`
                   : '备用存储位置：不用。预期位置和写缓存凑不够保底份数时，写入会失败。'}
-                {p.fsLevel.onFallback && `现在有 ${p.fsLevel.onFallback.objectCount.toLocaleString()} 个 object（${size(p.fsLevel.onFallback.bytes)}）临时放在那里${p.fsLevel.onFallback.ago ? `（${p.fsLevel.onFallback.ago}数的）` : ''}。`}
+                {p.defaultPolicy.onFallback && `现在有 ${p.defaultPolicy.onFallback.objectCount.toLocaleString()} 个 object（${size(p.defaultPolicy.onFallback.bytes)}）临时放在那里${p.defaultPolicy.onFallback.ago ? `（${p.defaultPolicy.onFallback.ago}数的）` : ''}。`}
                 {' 在文件系统级设置里修改。'}
               </div>
             ) : (
@@ -260,9 +260,9 @@ export function PolicyView(p: PolicyViewProps) {
             <div className="stack">
               {!fs && <TagsField label="文件标签条件" kind="file" tags={d.condition} onChange={(v) => set('condition', v)} addLabel="＋ 添加一个条件" hint="文件的标签全部符合才命中。" />}
               <div className="grid2" style={{ gap: 28 }}>
-                <PartSwitch offText={offText('placement')} label="预期位置" on={d.setPlacement} onChange={(v) => set('setPlacement', v)}>
-                  <Select label="用哪个副本要求" value={d.placement} options={d.placement ? options : [{ value: '', label: '选一个副本要求' }, ...options]} onChange={pick('placement')} />
-                  <Picked of={find(d.placement)} />
+                <PartSwitch offText={offText('durable')} label="预期位置" on={d.setDurable} onChange={(v) => set('setDurable', v)}>
+                  <Select label="用哪个副本要求" value={d.durable} options={d.durable ? options : [{ value: '', label: '选一个副本要求' }, ...options]} onChange={pick('durable')} />
+                  <Picked of={find(d.durable)} />
                 </PartSwitch>
                 <PartSwitch offText={offText('minCopies')} label="保底份数" on={d.setMinCopies} onChange={(v) => set('setMinCopies', v)}>
                   <CountField label="至少保有几份" min={1} allowAll={false} value={d.minCopies} onChange={(v) => set('minCopies', v === 'all' ? 1 : v)} hint="持久副本和缓存副本都算。写入要达到它才算写好；淘汰缓存、回收多余的副本都不会让副本少于它。" />
@@ -288,7 +288,7 @@ export function PolicyView(p: PolicyViewProps) {
                     </>
                   )}
                 </PartSwitch>
-                {p.fsLevel.parts.form == null ? (
+                {p.defaultPolicy.parts.form == null ? (
                   <div className="stack" style={{ gap: 12 }}>
                     <b>存储形态</b>
                     <div className="row"><span className="muted">object 最大大小</span>{todo}</div>
@@ -299,8 +299,8 @@ export function PolicyView(p: PolicyViewProps) {
                   </PartSwitch>
                 )}
               </div>
-              {fs && !p.fsLevel.fallback && <div className="row"><span className="muted">备用存储位置</span>{todo}</div>}
-              {fs && p.fsLevel.fallback && (
+              {fs && !p.defaultPolicy.fallback && <div className="row"><span className="muted">备用存储位置</span>{todo}</div>}
+              {fs && p.defaultPolicy.fallback && (
                 <div className="stack" style={{ gap: 6 }}>
                   <LocationSelector label="备用存储位置" selector={d.fallback} named={d.fallbackNamed} locations={p.locations} placeholder="键=值，几个用逗号分隔；留空表示不用" onChange={(v) => p.onDraft({ ...d, fallback: v.selector, fallbackNamed: v.named })} />
                   <small className="hint">预期位置和写缓存凑不够保底份数时（例如存储位置离线或写满），临时把副本放到这里，预期位置补上之后淘汰。不用时凑不够就写入失败。不会自动包括以后新加的存储位置，除非按标签写而标签正好符合。</small>

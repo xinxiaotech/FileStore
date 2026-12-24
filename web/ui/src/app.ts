@@ -88,7 +88,7 @@ export function checkAttention(status: Status): AttentionItem[] {
   if (c && c.lostObjectCount === 0) {
     // 暂缓修复的那些上面已经单独列出。
     const held = status.repairPaused.reduce((n, p) => n + p.missing + p.corrupt, 0)
-    const unhandled = c.corrupt + c.missing - c.repaired - held
+    const unhandled = c.corrupt + c.missing - c.quarantinedCount - held
     if (unhandled > 0) out.push({ level: 'warn', title: `上次检查发现 ${unhandled.toLocaleString()} 份副本损坏或丢失`, detail: '它们的 object 另有好副本，数据还读得出；修复时没有隔离它们（修复前重新核对时情况变了，或者找不到当下通过的另一份），再检查一次。', action })
   }
   if (status.quarantinedCount > 0) {
@@ -104,7 +104,7 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
     if (l.desired === 'offline' || l.desired === 'pending') continue
     if (l.observed === 'offline') {
       const since = l.since ? ` ${span(now - l.since)}` : ''
-      const what = l.uniqueBytes > 0 ? `其上有 ${size(l.uniqueBytes)} 的数据没有别处的副本，相关的文件现在读不了，名字和属性仍可浏览。` : l.objectCount > 0 ? '它上面的数据别处都有副本，读取不受影响。' : ''
+      const what = l.onlyCopyBytes > 0 ? `其上有 ${size(l.onlyCopyBytes)} 的数据没有别处的副本，相关的文件现在读不了，名字和属性仍可浏览。` : l.objectCount > 0 ? '它上面的数据别处都有副本，读取不受影响。' : ''
       // 说清会不会自己回来、要用户做什么，按钮直接带到它的“上线”。
       const soon = l.reachable ? autoBackSoon(l) : null
       const reason = l.lastError ? `原因：${l.lastError}。` : ''
@@ -125,7 +125,7 @@ export function locationAttention(locations: LocationInfo[], now: number): Atten
           ? '现在没有接入它，改期望状态不会接入它，要上线才能使用。'
           : `不会自动恢复，接回后要上线。${reason}`
       out.push({
-        level: l.uniqueBytes > 0 ? 'bad' : 'warn',
+        level: l.onlyCopyBytes > 0 ? 'bad' : 'warn',
         title: stuck ? `${l.name} 正在接入，还没有回应` : failed && soon ? `${l.name} 又能访问了，但自动恢复没有成功` : soon ? `${l.name} 又能访问了，${soon}自动恢复` : l.reachable ? `${l.name} 又能访问了，等你上线` : `${l.name} 离线${since}`,
         detail: how + what,
         action: { label: stuck ? '去查看' : '去上线', page: 'locations', locationId: l.id },

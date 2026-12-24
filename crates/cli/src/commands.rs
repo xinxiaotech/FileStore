@@ -37,7 +37,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         | MaintainCommand::Rewrite { wait },
     )
     | Command::Metadata(MetadataCommand::Snapshot { wait })
-    | Command::Location(LocationCommand::SpeedTest { wait, .. }) = &cli.command
+    | Command::Location(LocationCommand::Benchmark { wait, .. }) = &cli.command
         && wait.no_wait
     {
         return Err(
@@ -212,7 +212,7 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
             let names = locs.iter().map(|l| (l.id, l.name.clone())).collect();
             println!(
                 "预期位置：{}",
-                policy_store::clauses_text(&p.expected_placement, &names)
+                policy_store::clauses_text(&p.durable_requirement, &names)
             );
         }
         FsCommand::Reserve { value, builtin } => {
@@ -271,19 +271,19 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 now.note()
             );
         }
-        FsCommand::ConfirmWindow { value, builtin } => {
-            use filestore_core::confirm_window;
+        FsCommand::CheckValidFor { value, builtin } => {
+            use filestore_core::check_valid_for;
             let meta = open_meta(db, true)?;
             if let Some(v) = value {
-                let ms = confirm_window::parse(&v)?;
-                confirm_window::set(&meta, Some(ms)).map_err(|e| e.to_string())?;
+                let ms = check_valid_for::parse(&v)?;
+                check_valid_for::set(&meta, Some(ms)).map_err(|e| e.to_string())?;
             } else if builtin {
-                confirm_window::set(&meta, None).map_err(|e| e.to_string())?;
+                check_valid_for::set(&meta, None).map_err(|e| e.to_string())?;
             }
-            let now = confirm_window::get(&meta).map_err(|e| e.to_string())?;
+            let now = check_valid_for::get(&meta).map_err(|e| e.to_string())?;
             println!(
                 "删副本前，最近多久内核对过的不再重读：{}{}",
-                confirm_window::describe(now.value),
+                check_valid_for::describe(now.value),
                 now.note()
             );
         }
@@ -310,14 +310,14 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
 
 pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(), Failure> {
     match cmd {
-        LocationCommand::SpeedTest {
+        LocationCommand::Benchmark {
             name, last, yes, ..
         } => {
             if last {
-                crate::speed_cmd::print_last(db, &name)?;
+                crate::benchmark_cmd::print_last(db, &name)?;
             } else {
                 // 有常驻进程时已经转给它了，到这里说明没有：在这个进程里直接做。
-                crate::speed_cmd::location_here(db, &name, yes)?;
+                crate::benchmark_cmd::location_here(db, &name, yes)?;
             }
         }
         LocationCommand::Add {
@@ -993,7 +993,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
                 .filter(|d| d.parent().is_some_and(|p| p.is_dir()))
                 .unwrap_or_else(|| std::env::temp_dir().join("filestore"));
             crate::key_cmd::with_master(master_key_file.as_deref(), |unlock| {
-                filestore_core::snapshot::verify_backup(&path, &beside, unlock)
+                filestore_core::snapshot::check_backup(&path, &beside, unlock)
             })?;
             println!("{} 完整", path.display());
         }
@@ -1428,9 +1428,9 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
         Kind::Recheck | Kind::PeriodicCheck => "份副本",
         Kind::Compact => "个 tile",
         Kind::ApplyRules => "个文件",
-        Kind::DropWaiting => "个 object",
+        Kind::DeleteWaiting => "个 object",
         Kind::Snapshot => "个存储位置",
-        Kind::SpeedTest => "步",
+        Kind::Benchmark => "步",
         Kind::Rewrite => "份副本",
     }
 }
@@ -1605,8 +1605,8 @@ pub(crate) fn print_tasks(
                 c.unreachable,
                 c.lost
             );
-            if c.repaired > 0 {
-                line.push_str(&format!("；隔离了 {} 份", c.repaired));
+            if c.quarantined_count > 0 {
+                line.push_str(&format!("；隔离了 {} 份", c.quarantined_count));
             }
             if !c.unreachable_at.is_empty() {
                 let at: Vec<String> = c.unreachable_at.iter().map(|l| names.show(*l)).collect();
@@ -1710,7 +1710,7 @@ pub(crate) fn maintain_status(
     for s in &survey.short {
         // 按配置（都在线、可写）也凑不满时，调和补不齐：要先改设置或者添加存储位置。
         let how = if s.unfillable {
-            let selectors = s.policy.expected_placement.iter().map(|c| &c.selector);
+            let selectors = s.policy.durable_requirement.iter().map(|c| &c.selector);
             let hint = policy_store::pending_hint(selectors, &live.locations());
             let how = if hint.is_empty() {
                 "先改预期位置（fs policy、fs binding、fs requirement set），或者添加符合条件的存储位置、取消排空"
@@ -1860,7 +1860,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let o = open_all(db, Need::Report)?;
             print_waiting(&o.layer, &o.meta, &mut std::io::stdout().lock())?;
         }
-        MaintainCommand::DropWaiting {
+        MaintainCommand::DeleteWaiting {
             location,
             surplus,
             no_cache,
@@ -1874,13 +1874,13 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let o = open_all(db, need)?;
             let mut out = std::io::stdout().lock();
             let out: &mut dyn std::io::Write = &mut out;
-            let what = drop_waiting_of(
+            let what = delete_waiting_of(
                 &o.layer, &o.meta, &location, !no_cache, surplus, confirm, out,
             )?;
             if let Some(what) = what {
                 let r = o
                     .layer
-                    .drop_waiting_with(&what, &mut |_, _| true)
+                    .delete_waiting_with(&what, &mut |_, _| true)
                     .map_err(|e| e.to_string())?;
                 writeln!(out, "{}", r.message()).map_err(|e| e.to_string())?;
             }
@@ -1890,7 +1890,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             let o = open_all(db, Need::Data)?;
             quarantine(&o.layer, &o.meta, c, &mut std::io::stdout().lock())?;
         }
-        MaintainCommand::LiftRecoveryHold { yes } => {
+        MaintainCommand::ReleaseRecoveryHold { yes } => {
             let meta = open_meta(db, true)?;
             let h = filestore_core::recovery::hold(&meta).map_err(|e| e.to_string())?;
             if let (Some(h), false) = (&h, yes)
@@ -1901,7 +1901,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                     hold_text(&meta)?.unwrap_or_default()
                 ));
             }
-            filestore_core::recovery::lift(&meta).map_err(|e| e.to_string())?;
+            filestore_core::recovery::release(&meta).map_err(|e| e.to_string())?;
             println!("恢复保护已解除：照常回收和移除多余的副本");
         }
         MaintainCommand::ResumeRepair { location } => {
@@ -1914,7 +1914,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 .map_err(|e| e.to_string())?;
             println!(
                 "照常修复 {location}：处理 {} 份暂缓修复的副本，隔离 {}，又通过核对 {}，没有另一份好副本 {}，接入不上 {}",
-                r.checked, r.repaired, r.fine, r.unrepairable, r.unreachable
+                r.checked, r.quarantined_count, r.fine, r.unrepairable, r.unreachable
             );
             if r.unreachable > 0 {
                 println!(
@@ -2064,7 +2064,7 @@ pub(crate) fn end_grace(
             out,
             "旧数据到期前先留 {} 分钟（宽限期），让正在读它们的程序读完。现在就删，这些程序可能读到错误，再读一次就好；正在写入和复制的数据不受影响。\
              这次什么也没有删：确认要删上面这些就加上 --yes --until {last}（只写 --yes 的话，这之后才等着删的也一起删）",
-            layer.gc_grace().as_secs().div_ceil(60)
+            layer.reclaim_grace().as_secs().div_ceil(60)
         )
         .map_err(gone)?;
         return Ok(false);
@@ -2138,7 +2138,7 @@ fn write_check_report(
         r.corrupt.len(),
         r.unreachable,
         r.lost.len(),
-        r.repaired
+        r.quarantined_count
     )];
     for (o, l) in r.missing.iter().chain(r.corrupt.iter()) {
         lines.push(format!("  有问题的副本：object {o} 存储位置 {l}"));
@@ -2171,13 +2171,13 @@ fn write_check_report(
         ));
     }
     match &r.hold {
-        Some(filestore_core::data::HoldOutcome::Lifted) => {
+        Some(filestore_core::data::HoldOutcome::Released) => {
             lines.push("恢复之后的检查查过了全部存储位置：恢复保护解除".into());
         }
         Some(filestore_core::data::HoldOutcome::Waiting(_)) => lines.extend(hold_text(meta)?),
         None => {}
     }
-    if r.repaired > 0 {
+    if r.quarantined_count > 0 {
         lines.push(
             "已隔离的副本不再算数，接着调和从好的副本补一份；用 maintain quarantine list 查看，确认后用 maintain quarantine delete 删除".into(),
         );
@@ -2415,7 +2415,7 @@ pub(crate) fn print_waiting(
                 ""
             };
             lines.push(format!(
-                "  不想等：maintain drop-waiting {}{surplus}",
+                "  不想等：maintain delete-waiting {}{surplus}",
                 names.show(*loc)
             ));
         }
@@ -2431,7 +2431,7 @@ pub(crate) fn print_waiting(
 }
 
 /// 不等 `location` 上线直接删：没有给确认码时说明会删掉什么，返回 `None`；给了的返回要做的事。
-pub(crate) fn drop_waiting_of(
+pub(crate) fn delete_waiting_of(
     layer: &filestore_core::data::DataLayer,
     meta: &Meta,
     location: &str,
@@ -2439,7 +2439,7 @@ pub(crate) fn drop_waiting_of(
     surplus: bool,
     confirm: Option<String>,
     out: &mut dyn std::io::Write,
-) -> Result<Option<filestore_core::data::DropWaiting>, Failure> {
+) -> Result<Option<filestore_core::data::DeleteWaiting>, Failure> {
     use filestore_core::reserve::size_text;
     let id = locations::by_name(meta, location)
         .map_err(|e| e.to_string())?
@@ -2447,7 +2447,7 @@ pub(crate) fn drop_waiting_of(
     if let Some(code) = confirm {
         let confirm = filestore_core::digest::Digest::parse(&code)
             .ok_or("确认码要照抄不带 --confirm 时给出的")?;
-        return Ok(Some(filestore_core::data::DropWaiting {
+        return Ok(Some(filestore_core::data::DeleteWaiting {
             location: id,
             cache,
             surplus,
@@ -2498,7 +2498,7 @@ pub(crate) fn drop_waiting_of(
         lines.push(format!(
             "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force，先看会丢失什么"
         ));
-        let mut again = format!("maintain drop-waiting {location}");
+        let mut again = format!("maintain delete-waiting {location}");
         if surplus {
             again += " --surplus";
         }
@@ -2685,11 +2685,11 @@ pub(crate) fn quarantine(
 }
 
 pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), Failure> {
-    if let files::FileCommand::SpeedTest {
+    if let files::FileCommand::Benchmark {
         dir, mounted: true, ..
     } = &cmd
     {
-        return crate::speed_cmd::os_dir(dir);
+        return crate::benchmark_cmd::os_dir(dir);
     }
     // 只有读写文件内容的命令才需要存储位置；ls、stat、mkdir、rm 等只动元数据。
     let need = if matches!(
@@ -2697,7 +2697,7 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
         files::FileCommand::Put { .. }
             | files::FileCommand::Cat { .. }
             | files::FileCommand::Truncate { .. }
-            | files::FileCommand::SpeedTest { .. }
+            | files::FileCommand::Benchmark { .. }
     ) {
         Need::Data
     } else if matches!(
@@ -2713,8 +2713,8 @@ pub(crate) fn file(db: &Option<PathBuf>, cmd: files::FileCommand) -> Result<(), 
     let layer = o.layer.clone();
     let fs = filestore_core::naming::Fs::new(o.meta, o.layer, Arc::new(SystemClock))
         .map_err(|e| e.to_string())?;
-    if let files::FileCommand::SpeedTest { dir, yes, .. } = &cmd {
-        return crate::speed_cmd::dir_here(&fs, &o.live, dir, *yes);
+    if let files::FileCommand::Benchmark { dir, yes, .. } = &cmd {
+        return crate::benchmark_cmd::dir_here(&fs, &o.live, dir, *yes);
     }
     let result = files::run(
         &fs,

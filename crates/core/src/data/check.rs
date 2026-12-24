@@ -38,7 +38,7 @@ pub struct CheckReport {
     /// 存下的字节完好、却解不开的 object 和原因：每份副本都一样，不是副本坏了，不隔离。
     pub undecodable: Vec<Undecodable>,
     /// 修复时隔离的副本数。
-    pub repaired: usize,
+    pub quarantined_count: usize,
     /// 修复时恢复成算数的副本数：之前被隔离、这次又通过核对的。
     pub restored: usize,
     /// 在别的存储位置上找回、记成副本的（副本表里原来没有）：要判为丢失之前先找一遍。
@@ -69,7 +69,7 @@ pub struct CheckReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldOutcome {
     /// 全部存储位置都查到了，保护解除。
-    Lifted,
+    Released,
     /// 这些存储位置（名字）没查全，保护还在。
     Waiting(Vec<String>),
 }
@@ -88,7 +88,7 @@ impl CheckReport {
 
     /// 检查改动了副本表（隔离、恢复或找回了副本）：要调和补齐或移除多余的副本。
     pub fn changed_replicas(&self) -> bool {
-        self.repaired + self.restored + self.refound.len() > 0
+        self.quarantined_count + self.restored + self.refound.len() > 0
     }
 }
 
@@ -118,7 +118,7 @@ pub struct LastCheck {
     pub lost: usize,
     /// 这次检查发现的有问题的副本里隔离了的份数：检查时修复隔离的，加上之后照常修复隔离的
     /// （暂停期间这次检查发现、暂缓修复的那些）。
-    pub repaired: usize,
+    pub quarantined_count: usize,
     pub unreachable_at: Vec<LocationId>,
 }
 
@@ -133,7 +133,7 @@ impl LastCheck {
             self.missing,
             self.unreachable,
             self.lost,
-            self.repaired,
+            self.quarantined_count,
             at.join(",")
         )
     }
@@ -152,7 +152,7 @@ impl LastCheck {
             missing: n(3)?,
             unreachable: n(4)?,
             lost: n(5)?,
-            repaired: n(6)?,
+            quarantined_count: n(6)?,
             unreachable_at: f[7]
                 .split(',')
                 .filter(|s| !s.is_empty())
@@ -346,7 +346,7 @@ impl DataLayer {
                 missing: report.missing.len(),
                 unreachable: report.unreachable,
                 lost: report.lost.len(),
-                repaired: report.repaired,
+                quarantined_count: report.quarantined_count,
                 unreachable_at: report.unreachable_at.clone(),
             }
             .encode(),
@@ -502,7 +502,7 @@ impl DataLayer {
                     missing: report.missing.len(),
                     unreachable: report.unreachable,
                     lost: report.lost.len(),
-                    repaired: report.repaired,
+                    quarantined_count: report.quarantined_count,
                     unreachable_at: report.unreachable_at.clone(),
                 }
                 .encode(),
@@ -759,7 +759,7 @@ impl DataLayer {
         count(&mut report, &settled.found);
         report.lost = settled.lost;
         report.unopened = settled.unopened;
-        report.repaired = settled.repaired.len();
+        report.quarantined_count = settled.quarantined.len();
         report.restored = settled.restored;
         report.held = settled.held.len();
         report.paused = settled.paused;
@@ -799,7 +799,7 @@ impl DataLayer {
             missing.into_iter().collect(),
         )?;
         Ok(if done {
-            HoldOutcome::Lifted
+            HoldOutcome::Released
         } else {
             HoldOutcome::Waiting(names)
         })

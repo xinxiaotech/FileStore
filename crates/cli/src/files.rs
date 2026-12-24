@@ -70,7 +70,7 @@ pub enum FileCommand {
     Tag(TagCommand),
     /// 测速：在一个目录里建临时子目录，经过整个文件系统写、读、删一些文件，再直接测放了副本的存储
     /// 位置，看慢在盘还是慢在系统。要一两分钟，测完删掉
-    SpeedTest {
+    Benchmark {
         dir: String,
         /// 要用到的存储位置在网络上时，确认可以占用流量（不加时说明最多要多少，不开始）
         #[arg(long)]
@@ -424,8 +424,8 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                 }
             }
         },
-        // 要用到存储位置，由调用方处理（见 `speed_cmd`）。
-        FileCommand::SpeedTest { .. } => return Err("测速不能这样执行".into()),
+        // 要用到存储位置，由调用方处理（见 `benchmark_cmd`）。
+        FileCommand::Benchmark { .. } => return Err("测速不能这样执行".into()),
         FileCommand::Rule(r) => crate::rules_cmd::run(fs, r, io)?,
         FileCommand::Xattr(x) => match x {
             XattrCommand::Get { path, name } => {

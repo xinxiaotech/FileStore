@@ -22,7 +22,7 @@ import type { WaitingAt } from '../model/waiting'
 import { DesiredChip, ObservedChips } from './LocationChips'
 import { PendingHere } from './PendingDelete'
 import { SpaceUse, spaceNote } from './SpaceUse'
-import { SpeedTestSection } from './SpeedTest'
+import { BenchmarkSection } from './Benchmark'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
 import { WaitingHere } from './WaitingView'
 
@@ -58,7 +58,7 @@ export interface LocationsViewProps {
   /** 等存储位置上线才能删的副本；没有时是空的。 */
   waiting?: WaitingAt[]
   /** 不等了，直接删（对话框由调用方弹出）。 */
-  onDropWaiting: (w: WaitingAt) => void
+  onDeleteWaiting: (w: WaitingAt) => void
 }
 
 export function LocationsView(p: LocationsViewProps) {
@@ -112,7 +112,7 @@ export function LocationsView(p: LocationsViewProps) {
                           {l.pendingDelete && <div className="muted" style={{ marginTop: 4 }}>{`另有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等待删除`}</div>}
                         </div>
                       </td>
-                      <td className="num" data-label="唯一副本">{l.uniqueBytes > 0 ? size(l.uniqueBytes) : <span className="muted">0 B</span>}</td>
+                      <td className="num" data-label="唯一副本">{l.onlyCopyBytes > 0 ? size(l.onlyCopyBytes) : <span className="muted">0 B</span>}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -120,16 +120,16 @@ export function LocationsView(p: LocationsViewProps) {
             </div>
             {ago && <p className="muted" style={{ margin: '10px 0 0' }}>{`副本很多，份数和大小隔一会儿才重新数一次：现在显示的是 ${ago}的。`}</p>}
           </Card>
-          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDropWaiting={p.onDropWaiting} graceMs={p.graceMs} held={p.held} onDeleteNow={p.onDeleteNow} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
+          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDeleteWaiting={p.onDeleteWaiting} graceMs={p.graceMs} held={p.held} onDeleteNow={p.onDeleteNow} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDropWaiting, graceMs, held, onDeleteNow }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDropWaiting' | 'graceMs' | 'held' | 'onDeleteNow'>) {
+function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDeleteWaiting, graceMs, held, onDeleteNow }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDeleteWaiting' | 'graceMs' | 'held' | 'onDeleteNow'>) {
   const why = writeBlock(l)
-  const unique = l.uniqueBytes > 0
+  const unique = l.onlyCopyBytes > 0
   const ago = countedAgo(l.countedAt, now)
   const saved = l.contentBytes != null && savedText(l.contentBytes, l.bytes)
   return (
@@ -238,12 +238,12 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
           <div>
             <div className="label">唯一副本（这里不可用时读不到{ago && `；${ago}数的`}）</div>
             {unique ? (
-              <Chip kind="bad">{size(l.uniqueBytes) + (l.uniqueFileCount == null ? '' : ` · ${l.uniqueFileCount.toLocaleString()} 个文件`)}</Chip>
+              <Chip kind="bad">{size(l.onlyCopyBytes) + (l.onlyCopyFileCount == null ? '' : ` · ${l.onlyCopyFileCount.toLocaleString()} 个文件`)}</Chip>
             ) : (
               <Chip kind="ok">没有，别处都有副本</Chip>
             )}
           </div>
-          {waiting && <WaitingHere w={waiting} onDrop={() => onDropWaiting(waiting)} />}
+          {waiting && <WaitingHere w={waiting} onDrop={() => onDeleteWaiting(waiting)} />}
           {l.fallbackReplicaCount != null && l.fallbackReplicaCount > 0 && (
             <div>
               <div className="label">备用副本（凑不够保底份数时临时放在这里）</div>
@@ -251,7 +251,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
               <div className="muted" style={{ marginTop: 6 }}>预期位置补上之后，这些副本由淘汰去掉；文件详情里写着各自为什么放在这里。</div>
             </div>
           )}
-          <SpeedTestSection l={l} now={now} onAction={onAction} />
+          <BenchmarkSection l={l} now={now} onAction={onAction} />
           <dl className="kv">
             <dt>最近错误</dt>
             <dd>{l.lastError ? <span>{l.lastError}{(l.lastErrorAt != null || l.lastErrorResolved) && <span className="muted">{l.lastErrorAt != null ? ` · ${span(Math.max(0, now - l.lastErrorAt))}前` : ''}{l.lastErrorResolved ? ' · 之后的操作已经成功' : ''}</span>}</span> : <span className="muted">没有</span>}</dd>

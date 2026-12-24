@@ -15,7 +15,7 @@ pub const BUILTIN_MS: u64 = DAY_MS;
 /// 核对就不起作用了。
 pub const MAX_MS: u64 = 30 * DAY_MS;
 
-const PARAM_KEY: &str = "confirm_window";
+const PARAM_KEY: &str = "check_valid_for";
 
 /// 现在的设置（毫秒）。0 是每次都重读。
 pub fn get(meta: &Meta) -> Result<Setting<u64>, DataError> {
@@ -134,7 +134,7 @@ mod tests {
         // 读不懂的按每次都重读。
         meta.with(|c| {
             c.execute(
-                "INSERT INTO param(key, value) VALUES('confirm_window', '坏')",
+                "INSERT INTO param(key, value) VALUES('check_valid_for', '坏')",
                 [],
             )?;
             Ok(())

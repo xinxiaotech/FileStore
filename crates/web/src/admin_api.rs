@@ -44,9 +44,9 @@ pub(crate) fn db_check_json(svc: &Services) -> String {
 
 /// 检查元数据库的完整性。另开一个只读连接来查，不挡住正在进行的读写。
 /// 检查出问题不算请求失败：结果在回应里，也记在状态里。
-pub(crate) fn metadata_verify(svc: &Services, req: &Request) -> R {
+pub(crate) fn metadata_check(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    let result = Meta::verify(Path::new(&svc.db_path));
+    let result = Meta::check(Path::new(&svc.db_path));
     let check = DbCheck {
         at: now_ms(),
         ok: result.is_ok(),

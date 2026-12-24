@@ -19,7 +19,7 @@
 ## 待删除表
 
 ```
-gc_queue(object_id, location_id, key_id, due_at, claimed, lease, file_size, trusted)
+reclaim_queue(object_id, location_id, key_id, due_at, claimed, lease, file_size, trusted)
 ```
 
 一条记录表示"到了 `due_at` 就物理删除这个存储位置上、用这把密钥加密的这个 object"。`key_id` 是数据密钥的编号，全 0 是没有加密：同一个 object 换一把密钥重写时，新旧两份在存储位置上是两个文件，各有各的记录；下面说的“这个 object 的副本行”都连密钥一起比。所有垃圾都通过它回收。`lease` 标出按第 1 条为进行中的写入或复制做的登记（租约）：操作成功时它取消，文件成为副本，不会腾出空间；其余的记录对应要删的文件，估计回收会腾出多少空间时只算这些。复制放弃时，它的登记改成要删的文件。`trusted` 是用户说了“不等了”的那个离线的存储位置，没有说过时为空（见第 6 条）。

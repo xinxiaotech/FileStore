@@ -312,7 +312,7 @@ impl RecoveryHold {
             );
         }
         format!(
-            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。{}；确定不等它们了，运行 maintain lift-recovery-hold",
+            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复保护）。{}；确定不等它们了，运行 maintain release-recovery-hold",
             unchecked.join("；"),
             then.join("；")
         )
@@ -385,7 +385,7 @@ fn clear(meta: &Meta) -> Result<(), DataError> {
 }
 
 /// 用户决定不等没查到的存储位置：解除保护。恢复之后还没有做完过检查时拒绝。返回解除前的保护。
-pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
+pub fn release(meta: &Meta) -> Result<RecoveryHold, DataError> {
     let h = hold(meta)?.ok_or_else(|| DataError::NotNow("现在没有恢复保护，不用解除".into()))?;
     if h.checked.is_none() {
         return Err(DataError::NotNow(
@@ -443,12 +443,15 @@ pub(crate) fn begin(meta: &Meta, origin: Origin, data_at_ms: Option<u64>) -> Res
         // 做到一半的写入、复制的登记不要：那些文件之后可能写成了，更新的快照里记着它们。重写到一半的留着，
         // 回收会先看清哪一份是好的。
         tx.execute(
-            "DELETE FROM gc_queue WHERE lease=1 AND NOT EXISTS (
-               SELECT 1 FROM replica r WHERE r.object_id=gc_queue.object_id
-                                         AND r.location_id=gc_queue.location_id)",
+            "DELETE FROM reclaim_queue WHERE lease=1 AND NOT EXISTS (
+               SELECT 1 FROM replica r WHERE r.object_id=reclaim_queue.object_id
+                                         AND r.location_id=reclaim_queue.location_id)",
             [],
         )?;
-        tx.execute("UPDATE gc_queue SET lease=0, claimed=0, trusted=NULL", [])?;
+        tx.execute(
+            "UPDATE reclaim_queue SET lease=0, claimed=0, trusted=NULL",
+            [],
+        )?;
         // 每个存储位置都要查过才说得准：解除保护不去掉这个（见 [`crate::unchecked`]）。
         for loc in crate::locations::ids(&tx)? {
             crate::unchecked::mark(&tx, loc)?;

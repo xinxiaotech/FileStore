@@ -283,7 +283,7 @@ fn record_late_write(
             && alive.is_some()
             && replica.is_none_or(|k| k == w.key)
             && tx.execute(
-                "DELETE FROM gc_queue
+                "DELETE FROM reclaim_queue
                  WHERE object_id=?1 AND location_id=?2 AND key_id=?3 AND claimed=0",
                 file,
             )? > 0;
@@ -310,7 +310,7 @@ fn record_late_write(
             if replica != Some(w.key) && exists {
                 // 写已经结束，登记不再是进行中的写入：成了要删的文件。
                 tx.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, key_id, due_at, claimed, file_size)
+                    "INSERT INTO reclaim_queue(object_id, location_id, key_id, due_at, claimed, file_size)
                      VALUES(?1, ?2, ?3, 0, 0, ?4)
                      ON CONFLICT(object_id, location_id, key_id) DO UPDATE SET lease=0",
                     params![
@@ -577,7 +577,7 @@ mod tests {
             }
             for loc in registered_at {
                 c.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 99, 0)",
+                    "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 99, 0)",
                     params![object.0.as_slice(), loc.0.as_slice()],
                 )?;
             }
@@ -610,7 +610,10 @@ mod tests {
             Err(StorageError::NoSpace),
         );
         // 它自己不动元数据库。
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (0, 2)
+        );
         let p = w.wait(|_| false, |_| false);
         assert_eq!(p.done, vec![Written::durable(lid(1))]);
         assert_eq!(p.failed, vec![(lid(2), StorageError::NoSpace)]);
@@ -647,22 +650,31 @@ mod tests {
             Written::durable(lid(2)),
             Err(StorageError::Unavailable),
         );
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (1, 1));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (1, 1)
+        );
     }
 
     #[test]
     fn a_late_write_records_nothing_without_its_registration_or_its_object() {
         // 登记已经被回收认领：文件随时会被删，不能记成副本。
         let meta = meta_with_object(oid(1), &[lid(1)]);
-        meta.with(|c| Ok(c.execute("UPDATE gc_queue SET claimed=1", [])?))
+        meta.with(|c| Ok(c.execute("UPDATE reclaim_queue SET claimed=1", [])?))
             .unwrap();
         let w = in_flight(oid(1), 3);
         Committing::begin([&w].into_iter()).finish(true);
         w.finished(&meta, Written::durable(lid(1)), Ok(()));
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 1));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (0, 1)
+        );
         // 登记已经不在（写得比租约还久，回收来过了）：文件是这之后才写下的，补一条登记。
         w.finished(&meta, Written::durable(lid(2)), Ok(()));
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 2));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (0, 2)
+        );
         // 登记不在是因为调和器已经把这份文件记成了副本：不能再登记删除。
         meta.with(|c| {
             Ok(c.execute(
@@ -672,7 +684,10 @@ mod tests {
         })
         .unwrap();
         w.finished(&meta, Written::durable(lid(3)), Ok(()));
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (1, 2));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (1, 2)
+        );
 
         // object 已经被整理或删除：登记留给回收。
         let meta = meta_with_object(oid(2), &[lid(1)]);
@@ -681,7 +696,10 @@ mod tests {
         let w = in_flight(oid(2), 1);
         Committing::begin([&w].into_iter()).finish(true);
         w.finished(&meta, Written::durable(lid(1)), Ok(()));
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 1));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (0, 1)
+        );
     }
 
     #[test]
@@ -699,19 +717,25 @@ mod tests {
         let w = in_flight(oid(1), 1);
         w.abandon();
         w.finished(&meta, Written::durable(lid(3)), Ok(()));
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 3));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (0, 3)
+        );
         // 放弃的刷出，登记又过了租约被回收用掉：晚写下的文件补一条登记。
         let w = in_flight(oid(1), 2);
         w.abandon();
         w.finished(&meta, Written::durable(lid(4)), Ok(()));
-        assert_eq!((count(&meta, "replica"), count(&meta, "gc_queue")), (0, 4));
+        assert_eq!(
+            (count(&meta, "replica"), count(&meta, "reclaim_queue")),
+            (0, 4)
+        );
         // 写失败的没有留下文件，不用登记。
         w.finished(
             &meta,
             Written::durable(lid(5)),
             Err(StorageError::Unavailable),
         );
-        assert_eq!(count(&meta, "gc_queue"), 4);
+        assert_eq!(count(&meta, "reclaim_queue"), 4);
         // 放弃不会改掉已经提交的。
         let w = in_flight(oid(1), 1);
         Committing::begin([&w].into_iter()).finish(true);

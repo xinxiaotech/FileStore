@@ -63,12 +63,12 @@ fn nothing_is_deleted_or_dropped_until_a_check_saw_every_location() {
     m.set_policy(copies(2));
     m.layer.reconcile().unwrap();
     // 没有做完过检查时不能解除；取消的检查不解除。
-    assert!(recovery::lift(&m.meta).is_err());
+    assert!(recovery::release(&m.meta).is_err());
     assert!(m.layer.check_with(&mut |n, _| n < 1).unwrap().cancelled);
     assert!(m.layer.recovery_hold().unwrap().is_some());
     // 全部查到：解除，请求一次全量调和，之后照常移除和回收。
     let r = m.layer.check().unwrap();
-    assert_eq!(r.hold, Some(HoldOutcome::Lifted));
+    assert_eq!(r.hold, Some(HoldOutcome::Released));
     assert!(m.layer.recovery_hold().unwrap().is_none());
     assert!(m.layer.full_reconcile_requested());
     m.clock.advance(Duration::from_secs(24 * 3600));
@@ -109,7 +109,7 @@ fn a_location_that_was_not_seen_keeps_the_hold_and_its_objects_are_not_called_lo
     m.set_offline(t, false);
     let r = m.layer.check().unwrap();
     assert_eq!(r.refound, vec![(object, lid(t))]);
-    assert_eq!(r.hold, Some(HoldOutcome::Lifted));
+    assert_eq!(r.hold, Some(HoldOutcome::Released));
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
 }
 
@@ -126,7 +126,7 @@ fn the_recorded_copy_may_be_out_of_reach_while_another_one_is_found() {
     assert_eq!(m.layer.check().unwrap().refound, vec![(object, lid(t))]);
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     // 确定不等那个存储位置了：查过一次之后可以解除。
-    recovery::lift(&m.meta).unwrap();
+    recovery::release(&m.meta).unwrap();
     assert!(m.layer.recovery_hold().unwrap().is_none());
 }
 
@@ -142,7 +142,7 @@ fn a_recovered_pending_deletion_never_deletes_the_file() {
         .with(|c| {
             c.execute("UPDATE replica SET location_id=?1", [to.0])?;
             c.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at) VALUES(?1, ?2, 0)",
+                "INSERT INTO reclaim_queue(object_id, location_id, due_at) VALUES(?1, ?2, 0)",
                 [object.0, from.0],
             )?;
             Ok(())

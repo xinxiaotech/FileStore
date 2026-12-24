@@ -211,7 +211,7 @@ pub enum FsCommand {
     /// 查看或设置确认有效期：删一份副本之前要确认别的副本完好，最近这么久之内核对过的不再重读
     /// （不带参数时显示当前的）。写成天数（1d 或 1）、小时数（12h），0 表示每次都重读，最长 30 天。
     /// 重读要把整份数据读出来：网盘上是流量和时间
-    ConfirmWindow {
+    CheckValidFor {
         #[arg(value_name = "时长", conflicts_with = "builtin")]
         value: Option<String>,
         /// 改回内置默认（1 天）
@@ -383,7 +383,7 @@ pub enum LocationCommand {
     Online { name: String },
     /// 测速：直接在这个存储位置上写、读一些临时数据，看大文件和小文件的读写大约有多快、适合放什么。
     /// 一般不到一分钟，测完删掉
-    SpeedTest {
+    Benchmark {
         name: String,
         /// 只显示上次测速的结果，不测
         #[arg(long)]
@@ -529,7 +529,7 @@ pub enum MaintainCommand {
     /// 先读出来核对。默认只删到期的缓存副本。不带 --confirm 时只说明会删掉什么、删完之后多少文件只剩
     /// 那个存储位置上的副本，并给出确认码。那个存储位置已经坏了的，不要用它，应当强制移除
     /// （location remove --force）。serve 或 mount 在运行时交给它作为后台任务执行
-    DropWaiting {
+    DeleteWaiting {
         /// 不等哪个存储位置
         #[arg(value_name = "存储位置")]
         location: String,
@@ -549,7 +549,7 @@ pub enum MaintainCommand {
     /// 解除恢复保护，不等没查到的存储位置。元数据库从快照或备份恢复之后，整体检查查过全部存储位置
     /// 之前不删除任何 object 文件、不移除任何副本；有存储位置再也接不上时用它。不带 --yes 时只说明
     /// 后果，不解除
-    LiftRecoveryHold {
+    ReleaseRecoveryHold {
         /// 确认解除
         #[arg(long)]
         yes: bool,
@@ -632,7 +632,7 @@ impl Command {
                 | S::Reserve { .. }
                 | S::CheckEvery { .. }
                 | S::Compression { .. }
-                | S::ConfirmWindow { .. }
+                | S::CheckValidFor { .. }
                 | S::Policy { .. }
                 | S::Requirement(Q::List | Q::Add { .. } | Q::Set { .. } | Q::Rm { .. })
                 | S::Binding(N::List | N::Add { .. } | N::Set { .. } | N::Mv { .. } | N::Rm { .. }),
@@ -656,7 +656,7 @@ impl Command {
                 | L::Rename { .. }
                 | L::CancelDrain { .. }
                 | L::Set { dry_run: false, .. }
-                | L::SpeedTest { last: true, .. },
+                | L::Benchmark { last: true, .. },
             ) => Here,
             Self::Location(
                 L::Status
@@ -671,7 +671,7 @@ impl Command {
             ) => Daemon,
             Self::Location(L::Remove { .. }) => HereAlone,
             // 测速往存储位置里写临时数据。
-            Self::Location(L::Encrypt { .. } | L::SpeedTest { last: false, .. }) => DaemonOrAlone,
+            Self::Location(L::Encrypt { .. } | L::Benchmark { last: false, .. }) => DaemonOrAlone,
             Self::Metadata(
                 D::Path
                 | D::Restore { .. }
@@ -684,12 +684,12 @@ impl Command {
             // 往存储位置里放快照、清理更早的。
             Self::Metadata(D::Snapshot { .. }) => DaemonOrAlone,
             // 解除恢复保护只改一个设置。
-            Self::Maintain(M::LiftRecoveryHold { .. }) => Here,
+            Self::Maintain(M::ReleaseRecoveryHold { .. }) => Here,
             Self::Maintain(
                 M::Status
                 | M::Tasks
                 | M::Waiting
-                | M::DropWaiting { confirm: None, .. }
+                | M::DeleteWaiting { confirm: None, .. }
                 | M::Reclaim {
                     now: true,
                     yes: false,
@@ -698,7 +698,7 @@ impl Command {
                 | M::Quarantine(QuarantineCommand::List),
             ) => Daemon,
             Self::Maintain(
-                M::DropWaiting { .. }
+                M::DeleteWaiting { .. }
                 | M::Reclaim { .. }
                 | M::Reconcile { .. }
                 | M::Check { .. }
@@ -712,7 +712,7 @@ impl Command {
                 DaemonOrAlone
             }
             // 测这台机器上的普通目录：和元数据库没有关系。
-            Self::File(F::SpeedTest { mounted: true, .. }) => Here,
+            Self::File(F::Benchmark { mounted: true, .. }) => Here,
             Self::File(
                 F::Ls { .. }
                 | F::Stat { .. }
@@ -732,7 +732,7 @@ impl Command {
                 | F::Truncate { .. }
                 | F::Xattr(A::Set { .. } | A::Rm { .. })
                 | F::Tag(T::Set { .. } | T::Rm { .. })
-                | F::SpeedTest { mounted: false, .. }
+                | F::Benchmark { mounted: false, .. }
                 | F::Rule(
                     R::Set { .. }
                     | R::Rm { .. }

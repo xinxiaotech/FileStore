@@ -9,7 +9,7 @@ import { useSubmit } from '../components/useSubmit'
 import { countedAgo, size } from '../format'
 import { useLoad } from '../hooks'
 import { DESIRED_LABEL, OBSERVED_LABEL, type LocationInfo } from '../model/location'
-import { laterText, type BindingDraft, type BindingRow, type DraftNote, type FsLevelParts, type FsLevelSettings, type NamedLocation, type PendingChange, type PolicyParts, type PolicyPreview, type ReplicaRequirement } from '../model/policy'
+import { laterText, type BindingDraft, type BindingRow, type DraftNote, type DefaultPolicyParts, type DefaultPolicy, type NamedLocation, type PendingChange, type PolicyParts, type PolicyPreview, type ReplicaRequirement } from '../model/policy'
 import { tagsProblem, tagsText } from '../model/tag'
 import { durationText, type Duration } from '../model/units'
 import { LoadFailed, Loading } from '../views/parts'
@@ -23,7 +23,7 @@ import { openApply, useRuleEditor } from './rulesOps'
 const DAY = 24 * 3600
 
 /** 内置默认：文件系统级设置没有设置某一部分时用它，和后端一致。 */
-const BUILTIN: FsLevelParts = { placement: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' }
+const BUILTIN: DefaultPolicyParts = { durable: '1 份，任意存储位置', minCopies: '1 份', read: '不建缓存', write: '同时写全部' }
 
 /** 秒数写成表单里的“数 + 单位”：能整除就用大的单位。 */
 function toDuration(seconds: number): Duration {
@@ -36,7 +36,7 @@ const toSeconds = (d: Duration) => (d.value ?? 0) * { minute: 60, hour: 3600, da
 /** 各部分在表格里的短摘要；没有给出的部分是 undefined。 */
 function summary(p: ApiParts, name: (id: number) => string): PolicyParts {
   const out: PolicyParts = {}
-  if (p.expectedPlacement != null) out.placement = name(p.expectedPlacement)
+  if (p.durableRequirement != null) out.durable = name(p.durableRequirement)
   if (p.minCopies) out.minCopies = `${p.minCopies.copies} 份${p.minCopies.countBy ? `，按 ${p.minCopies.countBy} 计` : ''}`
   if (p.read) out.read = p.read.cache != null ? `读缓存 ${name(p.read.cache)} · ${durationText(toDuration(p.read.ttl))}` : '不建缓存'
   if (p.write) {
@@ -92,8 +92,8 @@ const present = (named: NamedLocation[], locations: LocationInfo[]) => locations
 function toDraft(p: ApiParts, condition: BindingDraft['condition'], fallback: { selector: string; named?: NamedLocation[] }, name: (id: number) => string): BindingDraft {
   return {
     condition,
-    setPlacement: p.expectedPlacement != null,
-    placement: p.expectedPlacement != null ? name(p.expectedPlacement) : '',
+    setDurable: p.durableRequirement != null,
+    durable: p.durableRequirement != null ? name(p.durableRequirement) : '',
     setMinCopies: p.minCopies != null,
     minCopies: p.minCopies?.copies ?? 1,
     countBy: p.minCopies?.countBy ?? '',
@@ -116,11 +116,11 @@ const NO_FALLBACK = { selector: '' }
 /** 编辑区填的内容对应的几个部分；填得不完整时给出原因。 */
 function fromDraft(d: BindingDraft, id: (name: string) => number | undefined): ApiParts | string {
   const ref = (name: string) => (name ? id(name) ?? null : null)
-  if (d.setPlacement && ref(d.placement) == null) return '预期位置要选一个副本要求。'
+  if (d.setDurable && ref(d.durable) == null) return '预期位置要选一个副本要求。'
   if (d.setRead && d.readCache && !(toSeconds(d.readTtl) > 0)) return '读缓存的有效期要填一个大于零的数。'
   if (d.setWrite && d.writeCache && !(toSeconds(d.writeTtl) > 0)) return '写缓存的有效期要填一个大于零的数。'
   return {
-    expectedPlacement: d.setPlacement ? ref(d.placement) : null,
+    durableRequirement: d.setDurable ? ref(d.durable) : null,
     minCopies: d.setMinCopies ? { copies: d.minCopies, countBy: d.countBy.trim() || null } : null,
     read: d.setRead ? { cache: ref(d.readCache), ttl: d.readCache ? toSeconds(d.readTtl) : 7 * DAY } : null,
     write: d.setWrite ? { concurrentCopies: d.concurrentCopies, cache: ref(d.writeCache), ttl: d.writeCache ? toSeconds(d.writeTtl) : 7 * DAY } : null,
@@ -226,7 +226,7 @@ export function PolicyPage() {
       typeof parts === 'string' ? parts
       : bindingProblem ? bindingProblem
       : t.kind === 'fs' && draft.d.fallbackNamed?.length === 0 ? '备用存储位置点名时至少选一个；不用备用存储位置就换成按标签、留空。'
-      : t.kind === 'fs' ? { op: 'set_fs_level', parts, fallback: draft.d.fallbackNamed ? '' : draft.d.fallback.trim(), fallbackNamed: draft.d.fallbackNamed?.map((x) => x.id) ?? [] }
+      : t.kind === 'fs' ? { op: 'set_default_policy', parts, fallback: draft.d.fallbackNamed ? '' : draft.d.fallback.trim(), fallbackNamed: draft.d.fallbackNamed?.map((x) => x.id) ?? [] }
       : t.kind === 'new' ? { op: 'add_binding', condition: tagsText(draft.d.condition), parts }
       : { op: 'update_binding', id: t.id, condition: tagsText(draft.d.condition), parts }
   }
@@ -273,12 +273,12 @@ export function PolicyPage() {
     })
   }
 
-  const fsParts = summary(data.fsLevel, name)
-  const fsLevel: FsLevelSettings = {
+  const fsParts = summary(data.defaultPolicy, name)
+  const defaultPolicy: DefaultPolicy = {
     parts: { ...BUILTIN, ...fsParts },
-    fromBuiltin: (['placement', 'minCopies', 'read', 'write'] as const).filter((k) => fsParts[k] === undefined),
+    fromBuiltin: (['durable', 'minCopies', 'read', 'write'] as const).filter((k) => fsParts[k] === undefined),
     builtin: BUILTIN,
-    fileCount: data.fsLevelFileCount,
+    fileCount: data.defaultPolicyFileCount,
     filesAgo: countedAgo(data.filesCountedAt, app.now),
     fallback: { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed), matched: data.fallbackMatched },
     onFallback: data.fallbackObjectCount > 0 ? { objectCount: data.fallbackObjectCount, bytes: data.fallbackBytes, ago: countedAgo(data.fallbackCountedAt, app.now) } : null,
@@ -357,7 +357,7 @@ export function PolicyPage() {
     <>
     <PolicyView
       bindings={bindings}
-      fsLevel={fsLevel}
+      defaultPolicy={defaultPolicy}
       notes={draft ? undefined : data.warnings.map((w) => ({ kind: 'warn', text: w.text }))}
       replicaRequirements={requirements}
       draft={draft?.d}
@@ -385,12 +385,12 @@ export function PolicyPage() {
       onNewBinding={() => {
         setFailed(undefined)
         setPending(undefined)
-        setDraft({ target: { kind: 'new' }, d: toDraft({ expectedPlacement: null, minCopies: null, read: null, write: null }, [], NO_FALLBACK, name) })
+        setDraft({ target: { kind: 'new' }, d: toDraft({ durableRequirement: null, minCopies: null, read: null, write: null }, [], NO_FALLBACK, name) })
       }}
       onEdit={(id) => {
         setFailed(undefined)
         setPending(undefined)
-        if (id === 'fs') return setDraft({ target: { kind: 'fs' }, d: toDraft(data.fsLevel, [], { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed) }, name) })
+        if (id === 'fs') return setDraft({ target: { kind: 'fs' }, d: toDraft(data.defaultPolicy, [], { selector: data.fallback ?? '', named: toNamed(data.fallbackNamed) }, name) })
         const i = data.bindings.findIndex((b) => String(b.id) === id)
         const b = data.bindings[i]
         if (b) setDraft({ target: { kind: 'binding', id: b.id, number: i + 1 }, d: toDraft(b.parts, b.condition, NO_FALLBACK, name) })

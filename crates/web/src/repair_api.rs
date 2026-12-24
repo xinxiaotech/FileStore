@@ -55,9 +55,9 @@ pub(crate) fn hold_json(svc: &Services) -> Result<String, (u16, String)> {
 }
 
 /// 解除恢复保护，不等没查全的存储位置。没有保护、恢复之后还没有做完过检查时拒绝。
-pub(crate) fn lift_hold(svc: &Services, req: &Request) -> R {
+pub(crate) fn release_hold(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    filestore_core::recovery::lift(&svc.meta).map_err(fs_err)?;
+    filestore_core::recovery::release(&svc.meta).map_err(fs_err)?;
     svc.events
         .push("用户解除了恢复保护，不再等没查全的存储位置：照常回收和移除多余的副本".into());
     Ok(crate::ok())

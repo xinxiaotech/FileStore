@@ -1,7 +1,7 @@
 import { shortSpan, size } from '../format'
 import type { Clause } from './policy'
 import type { PendingDelete } from './pendingDelete'
-import type { SpeedTestInfo } from './speedTest'
+import type { BenchmarkInfo } from './benchmark'
 import type { Reserve } from './units'
 
 /** 匹配到某个存储位置的副本要求：名字、全部条目，和其中匹配到它的条目（序号）。 */
@@ -120,9 +120,9 @@ export interface LocationInfo {
   /** 这些副本压缩之前一共多大。没有时可以不给。 */
   contentBytes?: number
   /** 只有这里有副本的数据：这个存储位置不可用时读不到。 */
-  uniqueBytes: number
+  onlyCopyBytes: number
   /** 涉及的文件数；后端还没有时不给。 */
-  uniqueFileCount?: number
+  onlyCopyFileCount?: number
   /** 这里被隔离的副本数（检查时发现损坏或丢失的，不算副本，不在 objectCount 里）；不挡移除，移除时记录一并丢掉。没有时可以不给。 */
   quarantinedCount?: number
   /** 这里等着删除的旧数据（删掉的文件、搬走的副本）：过了宽限期才删，删之前还占着空间，也还不能移除这个存储位置。没有时不给。 */
@@ -144,7 +144,7 @@ export interface LocationInfo {
   /** 进行中的任务和排队的待删除项，一句话一条；后端还没有时不给。 */
   tasks?: string[]
   /** 测速：上次的结果、正在测的、现在能不能测；后端还没有时不给。 */
-  speedTest?: SpeedTestInfo
+  benchmark?: BenchmarkInfo
   /** 把它用作写缓存的绑定，例如“第 4 条绑定（用途=录制）”；它不接收新数据时，这些文件改为直接写持久副本。没有就不写。 */
   writeCacheOf?: string[]
 }
@@ -170,8 +170,8 @@ export type LocationAction =
   | 'toggle-auto-online'
   /** 启用或停用加密（现在加密就停用）。 */
   | 'toggle-encryption'
-  | 'speed-test'
-  | 'cancel-speed-test'
+  | 'benchmark'
+  | 'cancel-benchmark'
 
 export const DESIRED_LABEL: Record<DesiredState, string> = {
   pending: '待启用',
@@ -207,8 +207,8 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'set-check-every': '设置定期检查',
   'toggle-auto-online': '打开或关掉自动恢复',
   'toggle-encryption': '启用或停用加密',
-  'speed-test': '测速',
-  'cancel-speed-test': '取消测速',
+  'benchmark': '测速',
+  'cancel-benchmark': '取消测速',
 }
 
 /** 意外离线后自动恢复：打开和关掉各是什么意思，设置的地方要说明。 */

@@ -132,7 +132,7 @@ fn a_damaged_compressed_copy_is_found_and_replaced_without_decompressing() {
         assert_eq!(m.layer.read_at(id, 0, 6 * KIB).unwrap(), data);
     }
     let r = m.layer.check().unwrap();
-    assert_eq!((r.corrupt, r.repaired), (vec![(o, lid(bad))], 1));
+    assert_eq!((r.corrupt, r.quarantined_count), (vec![(o, lid(bad))], 1));
     m.layer.reconcile().unwrap();
     let now = m.replicas().remove(&o).unwrap();
     assert!(now.len() == 2 && !now.contains(&lid(bad)));

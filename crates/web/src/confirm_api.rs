@@ -1,7 +1,7 @@
 //! 删副本前的核对：确认有效期的设置，等待确认的副本，不等了直接删。
 
-use filestore_core::confirm_window;
-use filestore_core::data::{CHANGED, DropWaiting, WaitingAt};
+use filestore_core::check_valid_for;
+use filestore_core::data::{CHANGED, DeleteWaiting, WaitingAt};
 use filestore_core::digest::Digest;
 use filestore_core::locations;
 use filestore_core::naming::path::files_of_blobs;
@@ -10,7 +10,7 @@ use filestore_core::storage::LocationId;
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, counts, flag, fs_err, json, need_post, param};
 
-/// `/api/fs/confirm-window`：查看（GET）或设置（POST，`ms`，0 是每次都重读；或 `builtin=1` 改回内置
+/// `/api/fs/check-valid-for`：查看（GET）或设置（POST，`ms`，0 是每次都重读；或 `builtin=1` 改回内置
 /// 默认）确认有效期。回答里带上是不是用户设的、内置默认和上限。
 pub(crate) fn window(svc: &Services, req: &Request) -> R {
     if req.method == "POST" {
@@ -20,21 +20,21 @@ pub(crate) fn window(svc: &Services, req: &Request) -> R {
             let ms: u64 = param(req, "ms")?
                 .parse()
                 .map_err(|_| bad("ms 要是毫秒数（0 表示每次都重读）"))?;
-            if ms > confirm_window::MAX_MS {
+            if ms > check_valid_for::MAX_MS {
                 return Err(bad("最长 30 天"));
             }
             Some(ms)
         };
-        confirm_window::set(&svc.meta, ms).map_err(fs_err)?;
+        check_valid_for::set(&svc.meta, ms).map_err(fs_err)?;
     }
-    let window = confirm_window::get(&svc.meta).map_err(fs_err)?;
+    let window = check_valid_for::get(&svc.meta).map_err(fs_err)?;
     Ok(Response::json(
         200,
         json::object(&[
             ("ms", window.value.to_string()),
             ("set", (!window.builtin).to_string()),
-            ("builtin", confirm_window::BUILTIN_MS.to_string()),
-            ("max", confirm_window::MAX_MS.to_string()),
+            ("builtin", check_valid_for::BUILTIN_MS.to_string()),
+            ("max", check_valid_for::MAX_MS.to_string()),
         ]),
     ))
 }
@@ -132,10 +132,10 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
     ))
 }
 
-/// `/api/waiting/drop`：不等 `location` 上线，把看过的那一批删掉。`cache=1`、`surplus=1` 说删哪几类，
+/// `/api/waiting/delete`：不等 `location` 上线，把看过的那一批删掉。`cache=1`、`surplus=1` 说删哪几类，
 /// `confirm` 是 `/api/waiting` 给的那一批的摘要；和现在的不一样时回答 409，请用户重新看。立刻返回任务
 /// 编号。
-pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
+pub(crate) fn delete_waiting(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let name = param(req, "location")?;
     let location = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
@@ -143,7 +143,7 @@ pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     let shown = Digest::parse(param(req, "confirm")?)
         .ok_or_else(|| bad("confirm 要照抄 /api/waiting 给的"))?;
     let (cache, surplus) = (flag(req, "cache")?, flag(req, "surplus")?);
-    let what = DropWaiting {
+    let what = DeleteWaiting {
         location,
         cache,
         surplus,
@@ -159,6 +159,6 @@ pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     }
     let submitted = svc
         .tasks
-        .start_drop_waiting(&svc.layer, &svc.events, name, what);
+        .start_delete_waiting(&svc.layer, &svc.events, name, what);
     Ok(crate::tasks_api::submitted_json(submitted))
 }

@@ -35,7 +35,7 @@ fn damage_and_quarantine(m: &Multi, object: ObjectId, loc: LocationId) {
 
 fn pending_deletes(m: &Multi) -> i64 {
     m.meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
         .unwrap()
 }
 
@@ -285,7 +285,7 @@ fn check_and_verify_do_not_report_quarantined_replicas_again() {
     let r = m.layer.check().unwrap();
     assert_eq!((r.checked, r.good), (1, 1));
     assert!(r.corrupt.is_empty() && r.missing.is_empty() && r.lost.is_empty());
-    assert_eq!((r.repaired, r.restored), (0, 0));
+    assert_eq!((r.quarantined_count, r.restored), (0, 0));
     assert_eq!(m.quarantined().len(), 1);
     // 核对单个文件只读算数的副本。
     let runs = crate::data::VerifyRuns::default();
@@ -317,7 +317,7 @@ fn a_quarantined_replica_whose_file_is_good_again_is_restored_and_then_extra() {
     assert_eq!(m.quarantined().len(), 1);
     // 修复时恢复：它又算数了，记下核对时间；被隔离的副本列表里没有它了。
     let r = m.layer.check().unwrap();
-    assert_eq!((r.restored, r.repaired), (1, 0));
+    assert_eq!((r.restored, r.quarantined_count), (1, 0));
     assert!(m.quarantined().is_empty());
     assert_eq!(m.replicas()[&object].len(), 3);
     assert!(m.verified_times()[&(object, bad)].is_some());
@@ -337,7 +337,7 @@ fn a_replica_quarantined_as_missing_is_restored_when_its_file_is_put_back() {
     let original = control.read_directly(object).unwrap();
     assert!(control.remove_directly(object));
     let r = m.layer.check().unwrap();
-    assert_eq!((r.missing.len(), r.repaired), (1, 1));
+    assert_eq!((r.missing.len(), r.quarantined_count), (1, 1));
     assert_eq!(
         m.quarantined().into_values().collect::<Vec<_>>(),
         [QuarantineReason::Missing]
@@ -368,7 +368,7 @@ fn a_restored_replica_can_be_the_good_one_that_lets_another_be_quarantined() {
     m.controls[Multi::index_of(b)].overwrite_directly(object, b"garbage".to_vec());
     let r = m.layer.check().unwrap();
     assert!(r.lost.is_empty(), "A 这次通过了，数据还在");
-    assert_eq!((r.restored, r.repaired), (1, 1));
+    assert_eq!((r.restored, r.quarantined_count), (1, 1));
     assert_eq!(
         m.quarantined().into_keys().collect::<Vec<_>>(),
         [(object, b)]
@@ -391,7 +391,7 @@ fn a_quarantined_replica_is_not_restored_while_its_file_is_due_for_deletion() {
     m.meta
         .with(|c| {
             Ok(c.execute(
-                "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 1)",
+                "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, 1)",
                 rusqlite::params![object.0.as_slice(), bad.0.as_slice()],
             )?)
         })
@@ -643,7 +643,7 @@ fn a_replica_that_reads_fine_again_before_the_repair_is_not_quarantined() {
         })
         .unwrap();
     assert_eq!(r.corrupt, vec![(object, loc)], "扫描时是坏的");
-    assert_eq!(r.repaired, 0, "修复前重新读一遍，好了就不隔离");
+    assert_eq!(r.quarantined_count, 0, "修复前重新读一遍，好了就不隔离");
     assert!(m.quarantined().is_empty());
     assert_eq!(m.replicas()[&object].len(), 2);
 }
@@ -722,7 +722,7 @@ fn a_replica_is_never_quarantined_on_the_strength_of_itself() {
     let r = m.layer.check().unwrap();
     assert_eq!(r.corrupt, vec![(object, a)]);
     // 修复时当下通过核对的只有 A 自己，不能拿它当好副本把它隔离。
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert!(m.quarantined().is_empty());
 }
 
@@ -746,7 +746,7 @@ fn nothing_is_quarantined_when_the_good_replica_cannot_be_read_at_repair_time() 
         .unwrap();
     assert_eq!(r.corrupt, vec![(object, bad)]);
     assert!(r.lost.is_empty());
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert!(m.quarantined().is_empty());
 }
 
@@ -766,7 +766,7 @@ fn a_bad_cache_replica_is_quarantined_when_another_cache_replica_passes() {
     m.controls[Multi::index_of(locs[0])].overwrite_directly(object, b"garbage".to_vec());
     let r = m.layer.check().unwrap();
     assert_eq!(r.corrupt, vec![(object, locs[0])]);
-    assert_eq!(r.repaired, 1);
+    assert_eq!(r.quarantined_count, 1);
     assert_eq!(
         m.quarantined().into_keys().collect::<Vec<_>>(),
         [(object, locs[0])]
@@ -791,7 +791,7 @@ fn the_last_counted_replica_is_never_quarantined() {
     }
     let r = m.layer.check().unwrap();
     assert_eq!(r.lost, vec![object]);
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert!(m.quarantined().is_empty());
 }
 
@@ -809,7 +809,7 @@ fn a_bad_durable_replica_is_quarantined_when_the_good_one_is_a_cache_replica() {
         })
         .unwrap();
     m.controls[Multi::index_of(locs[0])].overwrite_directly(object, b"garbage".to_vec());
-    assert_eq!(m.layer.check().unwrap().repaired, 1);
+    assert_eq!(m.layer.check().unwrap().quarantined_count, 1);
     assert_eq!(m.quarantined().len(), 1);
     m.clock.advance(Duration::from_secs(3600));
     assert_eq!(m.layer.evict_expired().unwrap(), 0, "唯一算数的副本不淘汰");

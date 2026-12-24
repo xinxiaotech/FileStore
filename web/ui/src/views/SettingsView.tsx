@@ -34,7 +34,7 @@ const CONFIRM_MAX_DAYS = 30
 
 export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
-  const window = f ? durationMs(f.confirmWindow) : 0
+  const window = f ? durationMs(f.checkValidFor) : 0
   const windowOk = window != null && window >= 0 && window <= CONFIRM_MAX_DAYS * 24 * 3600_000
   const m = d.metadata
   // 有近期的快照时，没有另外备份不算问题。
@@ -93,8 +93,8 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               )}
               <DurationField
                 label="删副本前，最近多久内核对过的不再重读"
-                value={f.confirmWindow}
-                onChange={(v) => onDefaults({ ...f, confirmWindow: v })}
+                value={f.checkValidFor}
+                onChange={(v) => onDefaults({ ...f, checkValidFor: v })}
                 hint={`删一份副本之前，会先确认别的副本还在、内容没坏：最近核对过的直接算，别的整份读一遍。调长些读得少，但刚坏的可能发现不了；填 0 表示每次都重读，网盘上要花流量和时间。默认 1 天，最长 ${CONFIRM_MAX_DAYS} 天。`}
               />
               {!windowOk && <Note kind="bad">{`要填 0 到 ${CONFIRM_MAX_DAYS} 天。`}</Note>}

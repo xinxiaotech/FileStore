@@ -158,7 +158,7 @@ impl DataLayer {
             )?;
             let claimed: Option<bool> = tx
                 .query_row(
-                    "SELECT claimed FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    "SELECT claimed FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                     file,
                     |r| r.get(0),
                 )
@@ -167,7 +167,7 @@ impl DataLayer {
                 return Ok(false);
             }
             tx.execute(
-                "DELETE FROM gc_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                 file,
             )?;
             tx.execute(

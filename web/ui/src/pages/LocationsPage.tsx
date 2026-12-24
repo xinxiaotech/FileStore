@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, errorText, failText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startSpeedTest, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startBenchmark, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
 import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
@@ -9,7 +9,7 @@ import { getWaiting } from '../api/waiting'
 import { takeIntent, useApp } from '../app'
 import { AddLocationFlow } from '../components/AddLocationFlow'
 import { DeleteNow } from '../components/DeleteNow'
-import { DropWaiting } from '../components/DropWaiting'
+import { DeleteWaiting } from '../components/DeleteWaiting'
 import { EnableLocation } from '../components/EnableLocation'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
@@ -25,14 +25,14 @@ import { navigate } from '../route'
 import { CheckEveryDialog, DrainDialog, EditLocationTagsDialog, ForceRemoveDialog, OnlineRejectedDialog, RemoveDialog, RenameLocationDialog, ReserveDialog, TakeOfflineDialog, type RefusedRemoval } from '../views/LocationDialogs'
 import { namedText } from '../views/clause'
 import { LocationsView } from '../views/LocationsView'
-import { SpeedTestDialog } from '../views/SpeedTest'
+import { BenchmarkDialog } from '../views/Benchmark'
 
 /** 要先确认的操作。 */
 type ConfirmKind = 'take-offline' | 'drain' | 'remove' | 'force-remove'
 /** 要填东西的操作：保存失败时对话框不关，原因写在里面。 */
 type EditKind = 'rename' | 'edit-tags' | 'set-reserve' | 'set-check-every'
 
-type Open = { kind: 'add' } | { kind: 'toggle-encryption'; id: string } | { kind: ConfirmKind | EditKind | 'enable' | 'speed-test'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
+type Open = { kind: 'add' } | { kind: 'toggle-encryption'; id: string } | { kind: ConfirmKind | EditKind | 'enable' | 'benchmark'; id: string } | { kind: 'online-rejected'; id: string; rejected: OnlineRejected }
 
 /** 排空前的确认：先预览。设置了备用存储位置时，对话框问这次排空可不可以用它，所以还要读放置策略。 */
 function DrainConfirm({ l, busy, error, onCancel, onConfirm }: { l: LocationInfo; busy: boolean; error?: string; onCancel: () => void; onConfirm: (allowFallback: boolean) => void }) {
@@ -118,7 +118,7 @@ function CountedConfirm({ kind, l, busy, error, onCancel, onConfirm }: { kind: '
   const { now } = useApp()
   const { usage, uncounted, again } = useFreshUsage(l.name)
   if (!usage && !uncounted) return null
-  const counted: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, uniqueBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
+  const counted: LocationInfo = usage ? { ...l, objectCount: usage.replicaCount, onlyCopyBytes: usage.onlyCopyBytes, quarantinedCount: usage.quarantinedCount } : l
   const common = { l: counted, uncounted, onRecount: again, busy, error, onCancel, onConfirm }
   return kind === 'take-offline' ? <TakeOfflineDialog {...common} countedAgo={countedAgo(usage?.countedAt, now)} /> : <RemoveDialog {...common} pendingDeleteCount={usage?.pendingDeleteCount} />
 }
@@ -145,34 +145,34 @@ const BACK = {
 } as const
 
 /** 从这个页面开始的测速：编号 → 存储位置的名字。记在页面之外，切到别的页面再回来仍然会报告结果。 */
-const speedTests = new Map<number, string>()
+const benchmarks = new Map<number, string>()
 
 /** 正在测速时勤一点重读，看得到进度；这里开始的做完了，在页面顶部报告。 */
-function useSpeedTests() {
+function useBenchmarks() {
   const { locations, notify, reload } = useApp()
-  const running = locations.some((l) => l.speedTest?.running != null)
-  const [started, setStarted] = useState(speedTests.size)
+  const running = locations.some((l) => l.benchmark?.running != null)
+  const [started, setStarted] = useState(benchmarks.size)
   const waiting = running || started > 0
   useEffect(() => {
     if (!waiting) return
     let reading = false
     const t = setInterval(() => {
       reload()
-      if (reading || speedTests.size === 0) return
+      if (reading || benchmarks.size === 0) return
       reading = true
       getTasks()
         .then((list) => {
           for (const f of list.finished) {
-            const name = speedTests.get(f.id)
+            const name = benchmarks.get(f.id)
             if (name == null) continue
-            speedTests.delete(f.id)
+            benchmarks.delete(f.id)
             if (f.interrupted || !f.ok) notify('bad', `“${name}”的测速：${f.message}`)
             else notify('ok', f.cancelled ? `“${name}”的测速已取消，临时数据已经清理。` : `“${name}”测完了，结果在它的详情里。`)
           }
           // 记录已经不在了的不再等。
           const alive = new Set([...list.running, ...list.queued].map((x) => x.id))
-          for (const id of [...speedTests.keys()]) if (!alive.has(id)) speedTests.delete(id)
-          setStarted(speedTests.size)
+          for (const id of [...benchmarks.keys()]) if (!alive.has(id)) benchmarks.delete(id)
+          setStarted(benchmarks.size)
         }, () => {})
         .finally(() => {
           reading = false
@@ -182,9 +182,9 @@ function useSpeedTests() {
   }, [waiting, notify, reload])
   return async (l: LocationInfo, acceptTraffic: boolean) => {
     try {
-      const { id } = await startSpeedTest(l.name, acceptTraffic)
-      speedTests.set(id, l.name)
-      setStarted(speedTests.size)
+      const { id } = await startBenchmark(l.name, acceptTraffic)
+      benchmarks.set(id, l.name)
+      setStarted(benchmarks.size)
     } catch (e) {
       notify('bad', errorText(e))
     } finally {
@@ -206,7 +206,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
   const shown = useMemo(() => locations.map((l) => ({ ...l, encryptionLeft: encryption?.locations.find((e) => e.id === l.id)?.leftCount })), [locations, encryption])
   const [dropping, setDropping] = useState<WaitingAt>()
   const [deletingNow, setDeletingNow] = useState<LocationInfo>()
-  const speedTest = useSpeedTests()
+  const benchmark = useBenchmarks()
 
   // 每次打开或关掉对话框加一：晚到的结果只管自己那个对话框。
   const turn = useRef(0)
@@ -305,11 +305,11 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
           () => setAutoOnline(l.name, !l.autoOnline),
           l.autoOnline ? `“${l.name}”意外离线后不再自动恢复：又能访问之后等你点“上线”。` : `“${l.name}”意外离线后会自动恢复：又能访问、确认还是原来那块盘，过一会儿就恢复使用。`,
         )
-      case 'speed-test':
+      case 'benchmark':
         // 占用流量的先问。
-        return l.speedTest?.network ? show({ kind: 'speed-test', id: l.id }) : void speedTest(l, false)
-      case 'cancel-speed-test': {
-        const id = l.speedTest?.running?.id
+        return l.benchmark?.network ? show({ kind: 'benchmark', id: l.id }) : void benchmark(l, false)
+      case 'cancel-benchmark': {
+        const id = l.benchmark?.running?.id
         if (id != null) cancelTask(id).then(reload, (e: unknown) => notify('bad', failText('取消测速没有成功', e)))
         return
       }
@@ -379,12 +379,12 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
       const r = (o as { rejected: OnlineRejected }).rejected
       return <OnlineRejectedDialog expected={{ name: l.name, id: r.expectedId }} actual={{ name: r.foundName ?? undefined, id: r.foundId }} dir={r.path ?? undefined} autoBack={l.autoBack != null} onClose={close} onRetry={() => void online(l)} />
     }
-    if (kind === 'speed-test') {
+    if (kind === 'benchmark') {
       const start = () => {
         close()
-        void speedTest(l, true)
+        void benchmark(l, true)
       }
-      return <SpeedTestDialog l={l} maxBytes={l.speedTest?.maxBytes ?? 0} onCancel={close} onConfirm={start} />
+      return <BenchmarkDialog l={l} maxBytes={l.benchmark?.maxBytes ?? 0} onCancel={close} onConfirm={start} />
     }
     if (kind === 'enable') return <EnableLocation name={l.name} onCancel={close} onEnabled={close} />
     if (kind === 'rename') return <RenameLocationDialog l={l} taken={locations.filter((x) => x.id !== l.id).map((x) => x.name)} busy={busy} error={error} onCancel={close} onSave={(name) => rename(l, name)} />
@@ -418,15 +418,15 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         onAdd={() => show({ kind: 'add' })}
         onOpenRequirement={() => navigate('policy')}
         onOpenPolicy={() => navigate('policy')}
-        graceMs={status.gcGrace}
+        graceMs={status.reclaimGrace}
         held={status.recoveryHold != null}
         onDeleteNow={setDeletingNow}
         waiting={waiting.data?.locations}
-        onDropWaiting={setDropping}
+        onDeleteWaiting={setDropping}
       />
       {deletingNow?.pendingDelete && <DeleteNow location={deletingNow.name} count={deletingNow.pendingDelete.count} until={deletingNow.pendingDelete.lastDueAt} onClose={() => setDeletingNow(undefined)} />}
       {dropping && (
-        <DropWaiting
+        <DeleteWaiting
           w={dropping}
           onClose={() => setDropping(undefined)}
           onStarted={() => {

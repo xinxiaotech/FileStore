@@ -26,7 +26,7 @@ function LocationsStory({ locations, waiting, first, badges = { locations: 3, ta
         waiting={waiting}
         graceMs={5 * 60_000}
         onDeleteNow={(l) => setLast(`现在就删：${l.name}`)}
-        onDropWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)}
+        onDeleteWaiting={(w) => setLast(`不等 ${w.location} 了，直接删`)}
       />
     </Framed>
   )

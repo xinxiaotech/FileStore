@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::forecast::RoomViews;
 use super::replica_stream::{ReplicaStream, id_at};
 use super::{BlobId, DataError, DataLayer, MinCopiesStatus, ObjectReplicas};
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 use crate::locations::Occupancy;
 use crate::meta::Meta;
 use crate::placement::{
@@ -132,7 +132,8 @@ fn tally(
     meta.read(|c| {
         let mut out = Tally::default();
         let mut numbers: HashMap<ObjectReplicas, u32> = HashMap::new();
-        let mut pending = c.prepare("SELECT location_id, COUNT(*) FROM gc_queue GROUP BY 1")?;
+        let mut pending =
+            c.prepare("SELECT location_id, COUNT(*) FROM reclaim_queue GROUP BY 1")?;
         let mut rows = pending.query([])?;
         while let Some(r) = rows.next()? {
             let n = r.get::<_, i64>(1)? as usize;
@@ -394,7 +395,7 @@ impl DrainWaits {
                 add(&mut self.unplaced, size);
                 if by_name() {
                     add(&mut self.named, size);
-                    let placement = &policy.expected_placement;
+                    let placement = &policy.durable_requirement;
                     if !self.named_placements.contains(placement) {
                         self.named_placements.push(placement.clone());
                     }

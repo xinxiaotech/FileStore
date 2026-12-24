@@ -5,7 +5,7 @@ export interface SettingsDefaults {
   /** null：文件系统级没设置，用内置默认（一个小的固定值，不是零）。 */
   reserve: Reserve | null
   /** 确认有效期：删一份副本之前要确认别的副本完好，最近这么久之内核对过的不再重读；0 是每次都重读。 */
-  confirmWindow: Duration
+  checkValidFor: Duration
   /** 以后写入的数据先试着压缩，省得多才压着存。 */
   compression: boolean
   /** 连续失败几次、且持续几秒，两个都满足才判定离线。后端还没有时不给。 */

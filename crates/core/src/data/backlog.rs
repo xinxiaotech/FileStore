@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::{DataError, DataLayer};
 use crate::clock::Timestamp;
 use crate::storage::{LocationId, ObjectId};
-use crate::{confirm_window, policy_store};
+use crate::{check_valid_for, policy_store};
 
 /// 最多记这么多份（每份约 20 字节），再多的每次照常判断。
 const MAX: usize = 2_000_000;
@@ -89,7 +89,7 @@ impl DataLayer {
         }
         let policy = self
             .meta
-            .with(|c| Ok((policy_store::version(c)?, confirm_window::load(c)?.value)))?;
+            .with(|c| Ok((policy_store::version(c)?, check_valid_for::load(c)?.value)))?;
         policy.hash(&mut h);
         self.invalidated.lock().unwrap().last().hash(&mut h);
         self.unreadable

@@ -6,6 +6,7 @@
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod admin_api;
+mod benchmark_api;
 mod confirm_api;
 mod counts;
 mod dav;
@@ -22,7 +23,6 @@ mod quarantine_api;
 mod repair_api;
 pub mod rules_api;
 mod snapshot_api;
-mod speed_api;
 mod tasks_api;
 mod webdav_api;
 
@@ -691,7 +691,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
-        "/api/location/speed-test" => speed_api::start(svc, req),
+        "/api/location/benchmark" => benchmark_api::start(svc, req),
         "/api/location/preview" => location_api::get(svc, req),
         "/api/location/preview/progress" => location_api::progress(svc, req),
         "/api/location/preview/cancel" => location_api::cancel(svc, req),
@@ -793,9 +793,9 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 ]),
             ))
         }
-        "/api/fs/confirm-window" => confirm_api::window(svc, req),
+        "/api/fs/check-valid-for" => confirm_api::window(svc, req),
         "/api/waiting" => confirm_api::waiting(svc, req),
-        "/api/waiting/drop" => confirm_api::drop_waiting(svc, req),
+        "/api/waiting/delete" => confirm_api::delete_waiting(svc, req),
         "/api/periodic-check" => periodic_api::periodic(svc, req),
         "/api/location/check-every" => periodic_api::location(svc, req),
         // 意外离线后自动恢复：`state` 是 on 或 off，要明说。
@@ -911,7 +911,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/quarantine" => quarantine_api::list(svc),
         "/api/quarantine/delete" => quarantine_api::delete(svc, req),
         "/api/repair/resume" => repair_api::resume(svc, req),
-        "/api/recovery-hold/lift" => repair_api::lift_hold(svc, req),
+        "/api/recovery-hold/release" => repair_api::release_hold(svc, req),
         "/api/ls" => files_api::ls(svc, req),
         "/api/file" => files_api::file(svc, req),
         "/api/file/tags" => files_api::set_tags(svc, req),
@@ -970,7 +970,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 .map_err(fs_err)?;
             Ok(ok())
         }
-        "/api/metadata/verify" => admin_api::metadata_verify(svc, req),
+        "/api/metadata/check" => admin_api::metadata_check(svc, req),
         "/api/metadata/backup" => admin_api::metadata_backup(svc, req),
         "/api/metadata/snapshots" => snapshot_api::snapshots(svc, req),
         "/api/metadata/snapshot/settings" => snapshot_api::settings(svc, req),
@@ -1109,7 +1109,10 @@ fn status(svc: &Services) -> Response {
                 filestore_core::meta::SCHEMA_VERSION.to_string(),
             ),
             // 不再用的数据留多久才删（毫秒）。
-            ("gc_grace", svc.layer.gc_grace().as_millis().to_string()),
+            (
+                "reclaim_grace",
+                svc.layer.reclaim_grace().as_millis().to_string(),
+            ),
             ("backup", admin_api::backup_json(svc)),
             ("snapshot", snapshot_api::brief_json(svc)),
             ("db_check", admin_api::db_check_json(svc)),
@@ -1386,7 +1389,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 occ.fallback_replica_bytes.to_string(),
             ),
             // 测速：上次的结果、正在测的、现在能不能测。
-            ("speed_test", speed_api::of_location(svc, r.id, &r.name)),
+            ("benchmark", benchmark_api::of_location(svc, r.id, &r.name)),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
             // 和它在同一块盘上、因此共用上面两个数的别的存储位置。离线的、驱动给不出的不知道，不在里面。

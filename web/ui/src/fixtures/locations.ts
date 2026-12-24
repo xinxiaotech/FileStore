@@ -1,6 +1,6 @@
 import type { LocationInfo } from '../model/location'
 import type { PendingDelete } from '../model/pendingDelete'
-import type { SpeedResult, SpeedTestInfo } from '../model/speedTest'
+import type { BenchmarkResult, BenchmarkInfo } from '../model/benchmark'
 import { matchedRequirements } from './requirements'
 
 const MiB = 1024 ** 2
@@ -21,8 +21,8 @@ const base = {
   matched: [],
   lastError: null,
   tasks: [],
-  uniqueBytes: 0,
-  uniqueFileCount: 0,
+  onlyCopyBytes: 0,
+  onlyCopyFileCount: 0,
   reserveFrom: 'global',
   reserveSetting: null,
   // 定期检查跟随文件系统级设置（每 30 天）。
@@ -31,11 +31,11 @@ const base = {
   checkEverySetting: null,
   autoOnline: true,
   checkDue: { count: 1_240, bytes: 18 * GiB },
-  speedTest: { last: null, running: null, blocked: null, maxBytes: 387 * MiB, network: false },
+  benchmark: { last: null, running: null, blocked: null, maxBytes: 387 * MiB, network: false },
 } satisfies Partial<LocationInfo>
 
 /** 一块机械硬盘测过之后的样子。 */
-export const hddSpeed: SpeedResult = {
+export const hddSpeed: BenchmarkResult = {
   at: ago(2 * DAY),
   roundCount: 3,
   write: { low: 82 * MiB, high: 118 * MiB },
@@ -47,7 +47,7 @@ export const hddSpeed: SpeedResult = {
 }
 
 /** 换掉一个存储位置的测速状态。 */
-export const withSpeed = (l: LocationInfo, s: Partial<SpeedTestInfo>): LocationInfo => ({ ...l, speedTest: { last: null, running: null, blocked: null, maxBytes: 387 * MiB, network: false, ...s } })
+export const withSpeed = (l: LocationInfo, s: Partial<BenchmarkInfo>): LocationInfo => ({ ...l, benchmark: { last: null, running: null, blocked: null, maxBytes: 387 * MiB, network: false, ...s } })
 
 export const ssd: LocationInfo = {
   ...base,
@@ -68,8 +68,8 @@ export const ssd: LocationInfo = {
   bytes: 125 * GiB,
   contentBytes: 141 * GiB,
   // 写缓存里还没有持久副本的 1.8 GiB（受保护的缓存副本，算唯一副本）。
-  uniqueBytes: 1.8 * GiB,
-  uniqueFileCount: 4,
+  onlyCopyBytes: 1.8 * GiB,
+  onlyCopyFileCount: 4,
   matched: matchedRequirements('a1d0…53be', { media: 'ssd', disk: 'nvme0' }),
 }
 
@@ -88,8 +88,8 @@ export const seagate: LocationInfo = {
   objectCount: 239_614,
   bytes: 1.6 * TiB,
   // WD-8T 离线这 3 天里写入的：另一块可用的机械硬盘只有它（旧盘在排空），第二份要等。
-  uniqueBytes: 6.4 * GiB,
-  uniqueFileCount: 1_204,
+  onlyCopyBytes: 6.4 * GiB,
+  onlyCopyFileCount: 1_204,
   matched: matchedRequirements('21b7…0d44', { media: 'hdd', disk: 'usb1' }),
 }
 
@@ -110,8 +110,8 @@ export const wd8t: LocationInfo = {
   objectCount: 232_158,
   bytes: 1.55 * TiB,
   // 4 天前导入的原片：第二份还没复制完，它就离线了。
-  uniqueBytes: 4.2 * GiB,
-  uniqueFileCount: 612,
+  onlyCopyBytes: 4.2 * GiB,
+  onlyCopyFileCount: 612,
   matched: matchedRequirements('8f3c…a91e', { media: 'hdd', disk: 'usb2' }),
   history: [
     { at: ago(3 * DAY), text: '在线 → 离线（连续访问失败）' },
@@ -222,7 +222,7 @@ const draining: PendingDelete = { count: 7_420, bytes: 53 * GiB, unsizedCount: 0
 export const oldDiskDeleting: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, free: 427 * GiB, pendingDelete: draining }
 
 /** 删完了，可以移除。 */
-export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, uniqueBytes: 0, uniqueFileCount: 0, free: 480 * GiB }
+export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, onlyCopyBytes: 0, onlyCopyFileCount: 0, free: 480 * GiB }
 
 export const fresh: LocationInfo = {
   ...base,
@@ -243,15 +243,15 @@ export const fresh: LocationInfo = {
 
 /** 几块盘都正常，也没有触到保留空间。 */
 export const healthy: LocationInfo[] = [
-  { ...ssd, free: 120 * GiB, uniqueBytes: 0, uniqueFileCount: 0 },
-  { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 },
+  { ...ssd, free: 120 * GiB, onlyCopyBytes: 0, onlyCopyFileCount: 0 },
+  { ...seagate, onlyCopyBytes: 0, onlyCopyFileCount: 0 },
   {
     ...wd8t,
     observed: 'online',
     since: undefined,
     free: 6.4 * TiB,
-    uniqueBytes: 0,
-    uniqueFileCount: 0,
+    onlyCopyBytes: 0,
+    onlyCopyFileCount: 0,
     history: [],
     lastError: null,
     tasks: [],
@@ -274,7 +274,7 @@ export const ssdFallback: LocationInfo = {
   fallbackReplicaCount: 1_204,
   fallbackReplicaBytes: 6.4 * GiB,
 }
-export const withFallback: LocationInfo[] = mixed.map((l) => (l.id === ssd.id ? ssdFallback : l.id === seagate.id ? { ...seagate, uniqueBytes: 0, uniqueFileCount: 0 } : l))
+export const withFallback: LocationInfo[] = mixed.map((l) => (l.id === ssd.id ? ssdFallback : l.id === seagate.id ? { ...seagate, onlyCopyBytes: 0, onlyCopyFileCount: 0 } : l))
 
 /** 一块盘上放了两个存储位置，另有一个驱动给不出剩余空间的。 */
 export const sameDisk: LocationInfo[] = [

@@ -95,7 +95,7 @@ fn one_on(meta: &Meta, name: &str, tier: &str) -> i64 {
 
 fn placement(id: i64) -> PolicyParts {
     PolicyParts {
-        expected_placement: Some(id),
+        durable_requirement: Some(id),
         ..PolicyParts::default()
     }
 }
@@ -122,7 +122,7 @@ fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
     let root = Ctx::root();
     let hdd = one_on(&meta, "机械盘一份", "hdd");
     let ssd = one_on(&meta, "固态盘一份", "ssd");
-    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    policy_store::change(&meta, &ConfigChange::SetDefaultPolicy(placement(hdd))).unwrap();
     policy_store::change(
         &meta,
         &ConfigChange::AddBinding {
@@ -166,7 +166,7 @@ fn a_file_is_placed_by_its_tags_and_follows_changes_to_tags_and_settings() {
 
     // 设置改了（版本号变了，内存里的一套重读），全量调和让所有文件按新的设置放。
     fs.data.persist_invalidated().unwrap();
-    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(ssd))).unwrap();
+    policy_store::change(&meta, &ConfigChange::SetDefaultPolicy(placement(ssd))).unwrap();
     assert!(fs.data.full_reconcile_requested());
     fs.data.reconcile().unwrap();
     for b in [plain, hot_blob, orphan] {
@@ -197,7 +197,7 @@ fn a_preview_tells_what_reconcile_then_does() {
     let root = Ctx::root();
     let hdd = one_on(&meta, "机械盘一份", "hdd");
     let ssd = one_on(&meta, "固态盘一份", "ssd");
-    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    policy_store::change(&meta, &ConfigChange::SetDefaultPolicy(placement(hdd))).unwrap();
     let cli = TagOrigin::new(Entry::Cli);
     let mut blobs = Vec::new();
     for (name, tag) in [("a", Some("热")), ("b", Some("热")), ("c", None)] {
@@ -290,7 +290,7 @@ fn a_preview_of_named_locations_tells_what_reconcile_then_does() {
     let (meta, fs, locations) = world_with_locations();
     let root = Ctx::root();
     let hdd = one_on(&meta, "一份", "hdd");
-    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    policy_store::change(&meta, &ConfigChange::SetDefaultPolicy(placement(hdd))).unwrap();
     let ino = fs.create(&root, ROOT, "f", 0o644, 0).unwrap().ino;
     fs.write(&root, ino, 0, b"0123456789").unwrap();
     fs.flush(ino).unwrap();
@@ -395,7 +395,7 @@ fn applying_new_file_rules_replans_the_files_as_its_preview_said() {
     let root = Ctx::root();
     let hdd = one_on(&meta, "机械盘一份", "hdd");
     let ssd = one_on(&meta, "固态盘一份", "ssd");
-    policy_store::change(&meta, &ConfigChange::SetFsLevel(placement(hdd))).unwrap();
+    policy_store::change(&meta, &ConfigChange::SetDefaultPolicy(placement(hdd))).unwrap();
     policy_store::change(
         &meta,
         &ConfigChange::AddBinding {

@@ -41,7 +41,11 @@ fn a_moved_object_is_found_and_recorded_before_it_is_called_lost() {
     let r = m.layer.check().unwrap();
     assert_eq!(r.refound, vec![(object, to)]);
     assert!(r.lost.is_empty());
-    assert_eq!((r.missing.len(), r.repaired), (1, 1), "原来那份照常隔离");
+    assert_eq!(
+        (r.missing.len(), r.quarantined_count),
+        (1, 1),
+        "原来那份照常隔离"
+    );
     assert!(r.changed_replicas());
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     // 再检查一遍：没有要找的了。
@@ -116,7 +120,7 @@ fn a_file_made_to_have_the_same_size_and_crc32_is_a_damaged_copy() {
     m.controls[0].overwrite_directly(object, b"abcdef".to_vec());
     assert_eq!(m.layer.read_at(id, 0, 6).unwrap(), b"abcdef");
     let r = m.layer.check().unwrap();
-    assert_eq!((r.corrupt.len(), r.repaired), (1, 1), "{r:?}");
+    assert_eq!((r.corrupt.len(), r.quarantined_count), (1, 1), "{r:?}");
 }
 
 #[test]

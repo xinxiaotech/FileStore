@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::params;
 
-use crate::confirm_window::Recent;
+use crate::check_valid_for::Recent;
 use crate::data::forecast::{Forecast, RoomViews, forecast};
 use crate::data::{BlobId, DataError, replicas_judged};
 use crate::meta::Meta;
@@ -253,9 +253,9 @@ pub fn preview(
         let (mut out, mut new_policies) = estimate(c, &old, &new, &changed, crate::util::now_ms())?;
         out.files = files;
         // 文件系统级设置总在用（没有标签的文件、没有文件的 blob），它的矛盾也列出。
-        let fs_level = after.fs_level_policy()?;
-        if !new_policies.contains(&fs_level) {
-            new_policies.push(fs_level);
+        let default_policy = after.resolved_default_policy()?;
+        if !new_policies.contains(&default_policy) {
+            new_policies.push(default_policy);
         }
         conflicts(&mut out, &new_policies, locations, fallback);
         out.conflicts
@@ -518,7 +518,7 @@ fn conflicts(
     let ideal = crate::placement::by_configuration(locations);
     for p in policies {
         let plan = crate::placement::plan(p, &ideal, &[]);
-        for (clause, cp) in p.expected_placement.iter().zip(&plan.clauses) {
+        for (clause, cp) in p.durable_requirement.iter().zip(&plan.clauses) {
             if cp.no_match || cp.assigned < cp.needed {
                 let hint = policy_store::pending_hint([&clause.selector], locations);
                 let text = format!(
@@ -571,7 +571,7 @@ pub fn preview_tag_changes(
         count += 1;
         let caches = [&new.read_cache, &new.write.cache].into_iter().flatten();
         let clauses = caches.flat_map(|c| &c.clauses);
-        for clause in new.expected_placement.iter().chain(clauses) {
+        for clause in new.durable_requirement.iter().chain(clauses) {
             named.extend(clause.selector.named_ids());
         }
         if let Some(b) = blob {

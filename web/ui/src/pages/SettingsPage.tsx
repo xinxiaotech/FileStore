@@ -2,9 +2,9 @@ import { useState } from 'react'
 import { errorText, failText } from '../api'
 import { getEncryption } from '../api/encryption'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
-import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, verifyMetadata } from '../api/settings'
+import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, checkMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
-import { getConfirmWindow, setConfirmWindow } from '../api/waiting'
+import { getCheckValidFor, setCheckValidFor } from '../api/waiting'
 import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
@@ -57,11 +57,11 @@ export function SettingsPage() {
 
   // 文件系统级设置里保留空间、确认有效期和压缩接上了后端；判定离线的阈值、离线时通知，以及多机访问的节点都还没有，不给，视图标“未实现”。
   const fsReserve = useLoad(getFsReserve, [])
-  const confirmWindow = useLoad(getConfirmWindow, [])
+  const checkValidFor = useLoad(getCheckValidFor, [])
   const compression = useLoad(getCompression, [])
-  const saved: SettingsDefaults | undefined = fsReserve.data && confirmWindow.data && compression.data && {
+  const saved: SettingsDefaults | undefined = fsReserve.data && checkValidFor.data && compression.data && {
     reserve: fsReserve.data.setting && toReserve(fsReserve.data.setting),
-    confirmWindow: toDuration(confirmWindow.data.ms),
+    checkValidFor: toDuration(checkValidFor.data.ms),
     compression: compression.data.on,
   }
   // 正在改的文件系统级设置；没改过时跟着保存着的值。
@@ -72,7 +72,7 @@ export function SettingsPage() {
     if (busy || !defaults || !saved) return
     setBusy(true)
     setSaveError(undefined)
-    const { reserve: r, confirmWindow: w } = defaults
+    const { reserve: r, checkValidFor: w } = defaults
     const done: string[] = []
     try {
       if (JSON.stringify(r) !== JSON.stringify(saved.reserve)) {
@@ -80,8 +80,8 @@ export function SettingsPage() {
         done.push(r == null ? '文件系统级的保留空间改回内置默认。' : `文件系统级的保留空间设为${reserveText(r) === '不保留' ? '不保留' : ` ${reserveText(r)}`}。`)
       }
       const ms = durationMs(w)
-      if (ms != null && ms !== durationMs(saved.confirmWindow)) {
-        await setConfirmWindow(ms)
+      if (ms != null && ms !== durationMs(saved.checkValidFor)) {
+        await setCheckValidFor(ms)
         done.push(ms === 0 ? '删副本前每次都重读别的副本核对。' : `删副本前，最近 ${durationText(w)}内核对过的不再重读。`)
       }
       if (defaults.compression !== saved.compression) {
@@ -89,14 +89,14 @@ export function SettingsPage() {
         done.push(defaults.compression ? '以后写入的数据先试着压缩。' : '以后写入的数据不压缩，已经压缩的照样读得出来。')
       }
       if (done.length > 0) notify('ok', done.join(''))
-      await Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
+      await Promise.all([fsReserve.reload(), checkValidFor.reload(), compression.reload()])
       // 保存期间又改过的留着。
       setEditing((cur) => (cur === defaults ? undefined : cur))
       reload()
     } catch (e) {
       setSaveError(`${done.length > 0 ? `前面的已经保存：${done.join('')}其余` : ''}${failText('没有保存', e)}`)
       // 有的已经保存了，或者不知道保存了没有：读出现在的。
-      void Promise.all([fsReserve.reload(), confirmWindow.reload(), compression.reload()])
+      void Promise.all([fsReserve.reload(), checkValidFor.reload(), compression.reload()])
     } finally {
       setBusy(false)
     }
@@ -135,7 +135,7 @@ export function SettingsPage() {
     snapshot: snapshots.data ? snapshots.data.info : snapshots.error ? { error: snapshots.error } : undefined,
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
     defaults: saved,
-    defaultsError: fsReserve.error ?? confirmWindow.error ?? compression.error,
+    defaultsError: fsReserve.error ?? checkValidFor.error ?? compression.error,
     builtinReserve: fsReserve.data && toReserve(fsReserve.data.builtin),
   }
 
@@ -147,7 +147,7 @@ export function SettingsPage() {
   const verify = () => {
     if (busy) return
     setBusy(true)
-    verifyMetadata()
+    checkMetadata()
       .then(
         (r) => notify(r.ok ? 'ok' : 'bad', r.ok ? '元数据库完好。' : `元数据库有问题：${r.message}。请尽快恢复：停止服务，把它连同旁边的 -wal、-shm 文件挪开留着，再用命令行 metadata recover 从存储位置里的快照恢复，或者用 metadata restore 从备份恢复。`),
         (e: unknown) => notify('bad', `检查元数据库失败：${errorText(e)}`),

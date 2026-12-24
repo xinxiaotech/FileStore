@@ -80,8 +80,8 @@ impl Multi {
     }
 
     /// 指定登记的租约和回收的宽限期。
-    pub fn with_times(n: usize, policy: Policy, lease: Duration, gc_grace: Duration) -> Self {
-        Self::build(n, policy, lease, gc_grace, 64 << 20, 1)
+    pub fn with_times(n: usize, policy: Policy, lease: Duration, reclaim_grace: Duration) -> Self {
+        Self::build(n, policy, lease, reclaim_grace, 64 << 20, 1)
     }
 
     /// 同 [`Multi::new`]，tile 和 object 放大 `unit` 倍（见 [`super::stretch`]）。
@@ -106,7 +106,7 @@ impl Multi {
         n: usize,
         policy: Policy,
         lease: Duration,
-        gc_grace: Duration,
+        reclaim_grace: Duration,
         max_background_write_bytes: u64,
         unit: u64,
     ) -> Self {
@@ -141,7 +141,7 @@ impl Multi {
             max_dirty_per_blob: u64::MAX,
             max_dirty_total: u64::MAX,
             lease,
-            gc_grace,
+            reclaim_grace,
             max_background_write_bytes,
             // 模型按副本现在读不读得到判断，不让读过的留在内存里。
             memory_cache_bytes: 0,
@@ -432,7 +432,7 @@ impl Multi {
         }
         let queued: i64 = self
             .meta
-            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
             .unwrap();
         if queued != 0 {
             return Err(format!("待删除表还有 {queued} 条"));
@@ -937,7 +937,7 @@ fn reclaim_leaves_a_file_alone_when_the_location_records_a_replica_of_the_object
         .with(|c| {
             for (loc, claimed) in [(lid(0), 0), (lid(1), 1)] {
                 c.execute(
-                    "INSERT INTO gc_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, ?3)",
+                    "INSERT INTO reclaim_queue(object_id, location_id, due_at, claimed) VALUES(?1, ?2, 0, ?3)",
                     rusqlite::params![object.0.as_slice(), loc.0.as_slice(), claimed],
                 )?;
             }
@@ -1366,7 +1366,7 @@ pub(super) fn policy_variant(k: usize) -> Policy {
         14 => {
             let mut p = cached(true, true);
             let named = |i| vec![ReplicaRequirementClause::n_of(1, Selector::named([lid(i)]))];
-            p.expected_placement = named(2);
+            p.durable_requirement = named(2);
             p.read_cache.as_mut().unwrap().clauses = named(3);
             p.write.cache.as_mut().unwrap().clauses = named(0);
             p
@@ -2078,7 +2078,7 @@ pub(super) fn preview_change_at(
         m.meta
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT (SELECT COUNT(*) FROM replica), (SELECT COUNT(*) FROM gc_queue),
+                    "SELECT (SELECT COUNT(*) FROM replica), (SELECT COUNT(*) FROM reclaim_queue),
                             total_changes()",
                     [],
                     |r| {
@@ -2457,7 +2457,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     assert_eq!(fixed.missing, vec![(*o1, a)]);
     assert_eq!(fixed.corrupt, vec![(*o2, b)]);
     assert!(fixed.lost.is_empty());
-    assert_eq!(fixed.repaired, 2);
+    assert_eq!(fixed.quarantined_count, 2);
     assert_eq!(
         m.quarantined(),
         BTreeMap::from([
@@ -2468,7 +2468,7 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     assert!(m.controls[b.0[0] as usize - 1].contains(*o2));
     let pending: i64 = m
         .meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(pending, 0);
     // 调和在第三个存储位置上补一份，不碰被隔离的那份。
@@ -2482,7 +2482,11 @@ fn check_finds_missing_and_corrupt_replicas_and_repair_quarantines_them_for_reco
     // 再检查：被隔离的照旧是坏的，不再报告；其余都好；修复是幂等的。
     let again = m.layer.check().unwrap();
     assert_eq!(
-        (again.missing.len(), again.corrupt.len(), again.repaired),
+        (
+            again.missing.len(),
+            again.corrupt.len(),
+            again.quarantined_count
+        ),
         (0, 0, 0)
     );
     assert_eq!(m.quarantined().len(), 2);
@@ -2499,7 +2503,7 @@ fn a_quarantined_file_in_the_way_stays_until_deleted_and_then_the_daemon_refills
     let (object, _) = m.replicas().into_iter().next().unwrap();
     m.controls[0].overwrite_directly(object, b"garbage".to_vec());
     // 修复把它隔离：不算数，文件留着。
-    assert_eq!(m.layer.check().unwrap().repaired, 1);
+    assert_eq!(m.layer.check().unwrap().quarantined_count, 1);
     assert_eq!(replica_sets(&m), vec![BTreeSet::from([1])]);
     // 按常驻进程的节奏过很久：调和不往那里放新副本，回收不删被隔离的文件。
     m.run_like_the_daemon(Duration::from_secs(60 * 60));
@@ -2535,7 +2539,7 @@ fn check_reports_lost_objects_and_leaves_their_records_alone() {
     assert!(m.controls[l.0[0] as usize - 1].remove_directly(o));
     let r = m.layer.check().unwrap();
     assert_eq!(r.lost, vec![o]);
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert_eq!(m.replicas()[&o].len(), 1);
     assert!(m.quarantined().is_empty());
     assert!(matches!(
@@ -2556,7 +2560,7 @@ fn check_does_not_call_an_object_lost_while_a_location_is_unreachable() {
     let r = m.layer.check().unwrap();
     assert!(r.lost.is_empty());
     assert_eq!(
-        r.repaired, 0,
+        r.quarantined_count, 0,
         "唯一核对过的是坏的，另一份读不到，不能动记录"
     );
     assert!(r.unreachable >= 1);
@@ -2640,7 +2644,7 @@ pub(super) fn cached(read: bool, write: bool) -> Policy {
         ttl: Duration::from_secs(100),
     };
     Policy {
-        expected_placement: vec![ReplicaRequirementClause::n_of(
+        durable_requirement: vec![ReplicaRequirementClause::n_of(
             1,
             Selector::tag("disk", "b"),
         )],
@@ -3032,7 +3036,7 @@ fn an_expired_cache_replica_stays_while_min_copies_needs_it() {
     assert_eq!((r.copied, r.removed, r.protected), (0, 0, 0));
     assert_eq!(roles(&m), vec![(1, 1)]);
     // 别处补够了（这里是预期位置改成两份）之后照常淘汰。
-    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+    p.durable_requirement = vec![ReplicaRequirementClause::n_of(
         2,
         Selector::tag("disk", "b"),
     )];
@@ -3049,7 +3053,7 @@ fn eviction_counts_copies_by_the_count_key() {
     // 保底 2 份按盘计。持久副本在 b 盘两个存储位置上各一份，写缓存在 a 盘。
     let mut p = cached(false, true);
     p.write.concurrent_copies = Count::All;
-    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+    p.durable_requirement = vec![ReplicaRequirementClause::n_of(
         2,
         Selector::tag("disk", "b"),
     )];
@@ -3482,7 +3486,7 @@ fn placement_status_reports_min_copies_by_the_count_key_and_how_much_of_it_is_ca
     assert_eq!(m.layer.survey().unwrap().protected_cache.0, 1);
 
     // 按盘计、预期位置两份都在 b 盘：三份副本只算两份，a 盘那份靠缓存副本。
-    p.expected_placement = vec![ReplicaRequirementClause::n_of(
+    p.durable_requirement = vec![ReplicaRequirementClause::n_of(
         2,
         Selector::tag("disk", "b"),
     )];
@@ -3816,7 +3820,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert_eq!(r.checked, 3);
     // 只看了一部分，不能说哪个 object 丢了，也不修复。
     assert!(r.lost.is_empty());
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
     assert_eq!(m.replicas(), before);
     assert!(m.quarantined().is_empty());
     // 没做完的检查不算“上次检查”。
@@ -3827,7 +3831,7 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
     assert!(!r.cancelled);
     assert_eq!((r.checked, r.good, r.corrupt.len()), (8, 5, 3));
     assert_eq!(r.lost, vec![a]);
-    assert_eq!(r.repaired, 1);
+    assert_eq!(r.quarantined_count, 1);
     // 丢失的那个 object 两份都不动；另一个的坏副本被隔离。
     assert_eq!(
         m.quarantined(),
@@ -3839,14 +3843,14 @@ fn a_cancelled_check_reports_what_it_read_and_draws_no_conclusions() {
         (last.good, last.corrupt, last.missing, last.unreachable),
         (5, 3, 0, 0)
     );
-    assert_eq!((last.lost, last.repaired), (1, 1));
+    assert_eq!((last.lost, last.quarantined_count), (1, 1));
     assert!(last.unreachable_at.is_empty());
 }
 
 /// 待删除表里的记录数。
 fn queued(m: &Multi) -> i64 {
     m.meta
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?))
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?))
         .unwrap()
 }
 
@@ -3949,11 +3953,11 @@ fn a_cancelled_reclaim_leaves_the_rest_of_the_records_for_next_time() {
     let claimed: i64 = m
         .meta
         .with(|c| {
-            Ok(
-                c.query_row("SELECT COUNT(*) FROM gc_queue WHERE claimed=1", [], |r| {
-                    r.get(0)
-                })?,
-            )
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM reclaim_queue WHERE claimed=1",
+                [],
+                |r| r.get(0),
+            )?)
         })
         .unwrap();
     assert_eq!(claimed, 0);

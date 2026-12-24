@@ -403,16 +403,16 @@ impl Service {
         } = self;
         let mountpoint_at = |p: &std::path::Path| mounts::normalize(&client.path(p)?);
         match command {
-            Command::File(files::FileCommand::SpeedTest {
+            Command::File(files::FileCommand::Benchmark {
                 dir,
                 yes,
                 mounted: _,
             }) => {
                 // 读完（空的）标准输入，之后才看得出命令行还在不在：不在了就停下、清理。
                 let _ = std::io::copy(io.stdin, &mut std::io::sink());
-                crate::speed_cmd::dir_in_daemon(fs, live, tasks, &dir, yes, io.out, client)
+                crate::benchmark_cmd::dir_in_daemon(fs, live, tasks, &dir, yes, io.out, client)
             }
-            Command::Location(LocationCommand::SpeedTest {
+            Command::Location(LocationCommand::Benchmark {
                 name,
                 last: _,
                 yes,
@@ -420,7 +420,7 @@ impl Service {
             }) => {
                 // 可能刚添加，下一次探测还没到：先接入。
                 live.attach_added(layer, drivers);
-                crate::speed_cmd::location_in_daemon(
+                crate::benchmark_cmd::location_in_daemon(
                     meta, tasks, layer, live, events, &name, yes, wait, io.out,
                 )
             }
@@ -625,18 +625,18 @@ impl Service {
             Command::Maintain(MaintainCommand::Waiting) => {
                 crate::commands::print_waiting(layer, meta, io.out)
             }
-            Command::Maintain(MaintainCommand::DropWaiting {
+            Command::Maintain(MaintainCommand::DeleteWaiting {
                 location,
                 surplus,
                 no_cache,
                 confirm,
             }) => {
-                let what = crate::commands::drop_waiting_of(
+                let what = crate::commands::delete_waiting_of(
                     layer, meta, &location, !no_cache, surplus, confirm, io.out,
                 )?;
                 let Some(what) = what else { return Ok(()) };
-                let s = tasks.start_drop_waiting(layer, events, &location, what);
-                crate::commands::follow_to_end(tasks, s, Kind::DropWaiting, io.out)
+                let s = tasks.start_delete_waiting(layer, events, &location, what);
+                crate::commands::follow_to_end(tasks, s, Kind::DeleteWaiting, io.out)
             }
             Command::Maintain(MaintainCommand::Quarantine(c)) => {
                 crate::commands::quarantine(layer, meta, c, io.out)
@@ -688,7 +688,7 @@ impl Service {
                 | LocationCommand::Set { dry_run: false, .. }
                 | LocationCommand::Remove { .. },
             )
-            | Command::Maintain(MaintainCommand::LiftRecoveryHold { .. })
+            | Command::Maintain(MaintainCommand::ReleaseRecoveryHold { .. })
             | Command::Metadata(
                 MetadataCommand::Path
                 | MetadataCommand::Restore { .. }
@@ -740,7 +740,7 @@ pub(crate) fn start_daemon(
             .map_err(|e| e.to_string())?,
     );
     // 上次目录测速中途退出留下的临时子目录。
-    if let Err(e) = filestore_core::speed::dir::clean_leftover(&fs) {
+    if let Err(e) = filestore_core::benchmark::dir::clean_leftover(&fs) {
         eprintln!("注意：上次测速留下的临时目录没能删掉，下次启动时再试：{e}");
     }
     // 后台任务的登记处：不开网页界面时也有，维护循环、网页和命令行接口共用。
@@ -1015,7 +1015,7 @@ mod tests {
         });
         assert_eq!(slow.object_count(), 1);
         let db = dir.path().join("fs.db");
-        assert_eq!((count(&db, "replica"), count(&db, "gc_queue")), (2, 0));
+        assert_eq!((count(&db, "replica"), count(&db, "reclaim_queue")), (2, 0));
         assert_eq!(count(&db, "replica WHERE verified_at NOT NULL"), 1);
         assert!(!temp.exists() && !remote::endpoint_path(&db).exists());
     }

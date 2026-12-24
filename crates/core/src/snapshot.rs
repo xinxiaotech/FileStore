@@ -779,7 +779,7 @@ fn content_digest(path: &Path) -> Result<String, DataError> {
     let tables: Vec<String> = c
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='table'
-               AND name NOT IN ('task_record', 'event', 'gc_queue') AND name NOT LIKE 'sqlite_%'
+               AND name NOT IN ('task_record', 'event', 'reclaim_queue') AND name NOT LIKE 'sqlite_%'
              ORDER BY name",
         )?
         .query_map([], |r| r.get(0))?
@@ -1659,7 +1659,7 @@ fn open_backup(
         OpenError::Write(e) => RecoverError::Other(format!("{}：{e}", tmp.0.display())),
         e => RecoverError::Other(at(&e)),
     })?;
-    Meta::verify(&tmp.0).map_err(|e| at(&e))?;
+    Meta::check(&tmp.0).map_err(|e| at(&e))?;
     Ok((tmp, opened, fs_id))
 }
 
@@ -1679,9 +1679,9 @@ pub fn restore_backup(source: &Path, target: &Path, unlock: &Unlock) -> Result<(
 }
 
 /// 核对一份备份能不能用；加密的要主密钥，解开的临时文件放在 `beside` 旁边，用完就删。
-pub fn verify_backup(source: &Path, beside: &Path, unlock: &Unlock) -> Result<(), RecoverError> {
+pub fn check_backup(source: &Path, beside: &Path, unlock: &Unlock) -> Result<(), RecoverError> {
     if !is_encrypted_backup(source).map_err(|e| format!("{}：{e}", source.display()))? {
-        return Meta::verify(source).map_err(|e| format!("{}：{e}", source.display()).into());
+        return Meta::check(source).map_err(|e| format!("{}：{e}", source.display()).into());
     }
     open_backup(source, beside, unlock).map(drop)
 }

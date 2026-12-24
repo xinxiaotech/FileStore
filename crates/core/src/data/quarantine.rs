@@ -331,7 +331,7 @@ impl DataLayer {
         which: &QuarantineSelection,
     ) -> Result<QuarantineDeleted, DataError> {
         crate::recovery::refuse_while_held(&self.meta)?;
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         self.meta.with(|c| {
             let tx = c.transaction()?;
             let targets: Vec<(ObjectId, LocationId)> = match which {

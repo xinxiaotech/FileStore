@@ -33,7 +33,7 @@ object(object_id, size, stored_size, checksum, codec, live_bytes, incompressible
 replica(object_id, location_id, key_id, expire_at, verified_at, quarantined_at, quarantine_reason, fallback)   -- key_id 是加密这份副本的数据密钥的编号，全 0 是没有加密；expire_at 为空表示无有效期；verified_at 为空表示没有核对过；quarantined_at 非空表示这份副本被隔离；fallback 为 1 表示是放在备用存储位置上的备用副本
     索引 (location_id, object_id)，只含被隔离的行
 location(location_id, name, tags, limits, ...)   -- 由存储位置管理维护，数据层通过存储位置视图读取
-gc_queue(object_id, location_id, key_id, due_at, claimed, lease, file_size, trusted)   -- 待物理删除的文件，详见回收设计；key_id 同副本表，和前两列一起是主键；lease 为 1 表示进行中的写入或复制的登记；file_size 是文件的大小，不知道时为空；trusted 是用户说了不等的存储位置，没有说过时为空
+reclaim_queue(object_id, location_id, key_id, due_at, claimed, lease, file_size, trusted)   -- 待物理删除的文件，详见回收设计；key_id 同副本表，和前两列一起是主键；lease 为 1 表示进行中的写入或复制的登记；file_size 是文件的大小，不知道时为空；trusted 是用户说了不等的存储位置，没有说过时为空
 repair_held(object_id, location_id, reason, found_at)   -- 暂缓修复的副本：所在的存储位置暂停了自动修复、因而没有隔离的有问题的副本，详见完整性设计
     主键 (location_id, object_id)
 ```

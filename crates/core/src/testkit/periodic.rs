@@ -175,10 +175,10 @@ fn a_round_repairs_like_a_check_but_not_when_cancelled() {
         .layer
         .periodic_check_with(&mut |done, total| done + 1 < total)
         .unwrap();
-    assert!(r.cancelled && r.repaired == 0);
+    assert!(r.cancelled && r.quarantined_count == 0);
     assert!(m.quarantined().is_empty());
     let (r, _) = round(&m);
-    assert_eq!((r.corrupt.len(), r.repaired), (1, 1));
+    assert_eq!((r.corrupt.len(), r.quarantined_count), (1, 1));
     assert_eq!(
         m.quarantined().into_iter().collect::<Vec<_>>(),
         [((o, bad), QuarantineReason::Corrupt)]
@@ -205,7 +205,10 @@ fn a_round_can_pause_repair_but_never_lifts_a_pause() {
         .collect();
     // 一轮里 A 上 12 份都丢失：暂停，一份也不隔离。
     let (r, _) = round(&m);
-    assert_eq!((r.missing.len(), r.repaired, r.paused), (12, 0, vec![a]));
+    assert_eq!(
+        (r.missing.len(), r.quarantined_count, r.paused),
+        (12, 0, vec![a])
+    );
     assert!(m.layer.repair_paused_at(a).unwrap());
     // 文件放回去之后的一轮都通过了，也不解除暂停：它只看了一部分（这里是全部，规则一样）。
     for (o, d) in files {
@@ -238,7 +241,7 @@ fn a_bad_due_replica_is_judged_on_all_replicas_of_its_object() {
     let (r, read) = round(&m);
     // B 也读了：object 没有丢失，A 被隔离。
     assert!(r.lost.is_empty(), "{r:?}");
-    assert_eq!((r.corrupt.len(), r.repaired, r.good), (1, 1, 1));
+    assert_eq!((r.corrupt.len(), r.quarantined_count, r.good), (1, 1, 1));
     // A 的核对时间也变了：清空了。
     assert_eq!(read, BTreeSet::from([(o, a), (o, b)]));
     assert_eq!(m.verified_times()[&(o, a)], None);

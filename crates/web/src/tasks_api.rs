@@ -10,16 +10,16 @@ use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
 
 /// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
 /// 核对只由常驻进程发起；对已有文件应用新文件规则要先列出改动、带着挑选开始，走
-/// `/api/rules/apply/plan` 和 `/api/rules/apply/start`；测速走 `/api/location/speed-test`。
+/// `/api/rules/apply/plan` 和 `/api/rules/apply/start`；测速走 `/api/location/benchmark`。
 pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     match Kind::parse(param(req, "task")?) {
         Some(Kind::ResumeRepair) => Err(bad("照常修复要指定存储位置，用 /api/repair/resume")),
-        Some(Kind::DropWaiting) => Err(bad("不等了直接删要说是哪一批，用 /api/waiting/drop")),
+        Some(Kind::DeleteWaiting) => Err(bad("不等了直接删要说是哪一批，用 /api/waiting/delete")),
         Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由常驻进程自己发起")),
         Some(Kind::ApplyRules) => Err(bad(
             "对已有文件应用新文件规则要先列出改动再挑选开始，用 /api/rules/apply/plan 和 /api/rules/apply/start",
         )),
-        Some(Kind::SpeedTest) => Err(bad("测速要指定存储位置，用 /api/location/speed-test")),
+        Some(Kind::Benchmark) => Err(bad("测速要指定存储位置，用 /api/location/benchmark")),
         Some(k) => Ok(k),
         None => Err(bad("未知任务")),
     }
@@ -142,7 +142,7 @@ pub(crate) fn check_json(
             ("missing", c.missing.to_string()),
             ("unreachable", c.unreachable.to_string()),
             ("lost_object_count", c.lost.to_string()),
-            ("repaired", c.repaired.to_string()),
+            ("quarantined_count", c.quarantined_count.to_string()),
             (
                 "unreachable_at",
                 json::array(

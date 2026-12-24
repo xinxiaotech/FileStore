@@ -416,7 +416,7 @@ fn a_stale_pending_deletion_does_not_delete_the_last_copy_after_recovery() {
             let why = fails(&r.db, &args);
             assert!(why.contains("恢复保护") && !why.contains("预览"), "{why}");
         }
-        fails(&r.db, &["maintain", "lift-recovery-hold", "--yes"]);
+        fails(&r.db, &["maintain", "release-recovery-hold", "--yes"]);
         assert!(file(1).is_some());
         let out = ok(&r.db, &["maintain", "check"]);
         assert!(out.contains("找回了 1 份"), "{out}");
@@ -637,19 +637,19 @@ fn the_hold_is_lifted_from_the_web_only_after_a_check() {
     assert!(r.recover(&[1], &[]).status.success());
     let s = Serve::start(&r.db);
     // 刚启动，检查还没做完：不能解除。
-    let (code, body) = s.http("POST", "/api/recovery-hold/lift");
+    let (code, body) = s.http("POST", "/api/recovery-hold/release");
     assert_eq!(code, 409, "{body}");
     s.wait_hold("检查做完", |h| h.contains("\"missing\":[\"d2\"]"));
-    assert_eq!(s.http("GET", "/api/recovery-hold/lift").0, 405);
-    assert!(fails(&r.db, &["maintain", "lift-recovery-hold"]).contains("--yes"));
-    let (code, body) = s.http("POST", "/api/recovery-hold/lift");
+    assert_eq!(s.http("GET", "/api/recovery-hold/release").0, 405);
+    assert!(fails(&r.db, &["maintain", "release-recovery-hold"]).contains("--yes"));
+    let (code, body) = s.http("POST", "/api/recovery-hold/release");
     assert_eq!(code, 200, "{body}");
     assert!(
         s.http("GET", "/api/status")
             .1
             .contains("\"recovery_hold\":null")
     );
-    assert_eq!(s.http("POST", "/api/recovery-hold/lift").0, 409);
+    assert_eq!(s.http("POST", "/api/recovery-hold/release").0, 409);
 }
 
 /// 用户自己起的名字（日期最常见）和程序的临时文件再像也不删：取快照、启动、从快照恢复、从备份恢复

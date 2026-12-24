@@ -256,7 +256,8 @@ impl Env {
                 };
                 let objects = ids("SELECT object_id FROM object")?;
                 let replicas = ids("SELECT object_id FROM replica")?;
-                let queued: i64 = c.query_row("SELECT COUNT(*) FROM gc_queue", [], |r| r.get(0))?;
+                let queued: i64 =
+                    c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| r.get(0))?;
                 Ok((objects, replicas, queued))
             })
             .map_err(|e| e.to_string())?;

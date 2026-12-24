@@ -211,8 +211,8 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         | Kind::PeriodicCheck
         | Kind::Compact
         | Kind::ApplyRules
-        | Kind::DropWaiting
-        | Kind::SpeedTest => None,
+        | Kind::DeleteWaiting
+        | Kind::Benchmark => None,
     }
 }
 
@@ -740,8 +740,8 @@ fn auto_worker(
                 | Report::PeriodicCheck(_)
                 | Report::Compact(_)
                 | Report::ApplyRules(_)
-                | Report::DropWaiting(_)
-                | Report::SpeedTest(_),
+                | Report::DeleteWaiting(_)
+                | Report::Benchmark(_),
             ) => {
                 unreachable!("执行线程不做这些")
             }
@@ -1035,7 +1035,7 @@ mod tests {
         layer.write_at(id, 0, b"0123456789").unwrap();
         layer.flush(id).unwrap();
         // 策略提高到三份：只能放两份，等第三个存储位置。
-        policy.lock().unwrap().expected_placement =
+        policy.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(3, Selector::any())];
 
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -1110,7 +1110,7 @@ mod tests {
             move |e| log.lock().unwrap().push(e),
         );
         std::thread::sleep(Duration::from_millis(200));
-        policy.lock().unwrap().expected_placement =
+        policy.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(2, Selector::any())];
         wait_for("崩溃之后的调和补上第二份", || {
             controls.iter().all(|c| c.object_count() == 1)
@@ -1139,7 +1139,7 @@ mod tests {
             .meta()
             .with(|c| {
                 c.execute(
-                    "INSERT OR REPLACE INTO gc_queue(object_id, location_id, due_at, claimed)
+                    "INSERT OR REPLACE INTO reclaim_queue(object_id, location_id, due_at, claimed)
                      VALUES(x'00112233445566778899aabbccddeeff', ?1, 0, 0)",
                     rusqlite::params![[1u8; 16].as_slice()],
                 )?;
@@ -1224,7 +1224,7 @@ mod tests {
         let id = layer.create().unwrap();
         layer.write_at(id, 0, b"0123456789abcdefghij").unwrap();
         layer.flush(id).unwrap();
-        policy.lock().unwrap().expected_placement =
+        policy.lock().unwrap().durable_requirement =
             vec![ReplicaRequirementClause::n_of(3, Selector::any())];
         id
     }
@@ -1648,7 +1648,7 @@ mod tests {
             .run(&layer, Kind::Check, Origin::Manual)
             .unwrap()
             .unwrap();
-        assert!(matches!(&r, Report::Check(c) if c.repaired == 1));
+        assert!(matches!(&r, Report::Check(c) if c.quarantined_count == 1));
         wait_for("检查之后马上调和", || {
             tasks
                 .finished()
@@ -1720,11 +1720,9 @@ mod tests {
         let recheck = f.iter().find(|f| f.kind == Kind::Recheck).unwrap();
         assert_eq!(recheck.origin, Origin::Auto);
         assert!(recheck.message.contains("隔离 1"), "{}", recheck.message);
-        assert!(
-            events.lock().unwrap().iter().any(
-                |e| matches!(e, Event::Rechecked(r) if r.repaired == 1 && r.corrupt.len() == 1)
-            )
-        );
+        assert!(events.lock().unwrap().iter().any(
+            |e| matches!(e, Event::Rechecked(r) if r.quarantined_count == 1 && r.corrupt.len() == 1)
+        ));
         let now = layer.tile_detail(id, 0).unwrap().objects[0].clone();
         assert_eq!(now.replicas.len(), 2);
         assert!(now.replicas.iter().all(|r| r.location != bad));

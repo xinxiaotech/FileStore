@@ -565,7 +565,7 @@ impl DataLayer {
                 let have_available = c.have - c.have_unavailable.min(c.have);
                 if first {
                     clauses.push(ClauseStatus {
-                        clause: policy.expected_placement[i].clone(),
+                        clause: policy.durable_requirement[i].clone(),
                         needed: c.needed,
                         have: c.have,
                         available: have_available,
@@ -718,7 +718,7 @@ impl DataLayer {
             .filter(|l| {
                 l.participates()
                     && policy
-                        .expected_placement
+                        .durable_requirement
                         .iter()
                         .chain(cache)
                         .any(|c| c.selector.matches(l))

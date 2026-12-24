@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { applyNothing, applyRecordings, impactOf } from '../../fixtures/applyRules'
-import { bindings, bindingsNow, draftConflict, draftFs, draftFsNamed, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, fsLevel, fsLevelNow, manyOrphans, matchingLocations, newFileRules, pendingDelete, pendingMove, pickable, preview, previewConflict, previewNoSpace, replicaRequirements, requirementNamesRemoved, requirementNamesRemovedDraining, requirementNamesRemovedMet, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../../fixtures/policy'
+import { bindings, bindingsNow, draftConflict, draftFs, draftFsNamed, draftRecording, draftRecordingOffsite, draftWriteCache, draftZeroNoCache, defaultPolicy, defaultPolicyNow, manyOrphans, matchingLocations, newFileRules, pendingDelete, pendingMove, pickable, preview, previewConflict, previewNoSpace, replicaRequirements, requirementNamesRemoved, requirementNamesRemovedDraining, requirementNamesRemovedMet, requirementPreview, writeCacheNotes, zeroNoCacheNotes } from '../../fixtures/policy'
 import { ReattachRulesDialog } from '../../views/FileTagDialogs'
 import type { BindingDraft, DraftNote, NewFileRules, PendingChange, PolicyPreview, ReplicaRequirement } from '../../model/policy'
 import { PolicyView, type PolicyViewProps, type RequirementPart } from '../../views/PolicyView'
@@ -38,7 +38,7 @@ function PolicyStory({ requirements = replicaRequirements, draft: first, target:
     <Framed active="policy" last={last}>
       <PolicyView
         bindings={rows}
-        fsLevel={now ? fsLevelNow : fsLevel}
+        defaultPolicy={now ? defaultPolicyNow : defaultPolicy}
         replicaRequirements={reqs}
         focusRequirement={focus}
         newFileRules={rules ?? newFileRules}
@@ -62,7 +62,7 @@ function PolicyStory({ requirements = replicaRequirements, draft: first, target:
         onCancel={() => { setDraft(undefined); setLast('取消') }}
         onDelete={draft && target === 'binding' && label ? () => { setDraft(undefined); setPending({ change: { ...pendingDelete, title: `删除${label}绑定` }, apply: () => {} }); setLast('删除绑定：先预览') } : undefined}
         onNewReplicaRequirement={() => { setEditing(blank()); setFillsIn(undefined); setLast('新建副本要求') }}
-        onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ placement: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
+        onNewReplicaRequirementFor={(part) => { setEditing(blank()); setFillsIn(part); setLast(`新建副本要求，保存后填回${{ durable: '预期位置', readCache: '读缓存', writeCache: '写缓存' }[part]}`) }}
         replicaRequirementFor={editing ? fillsIn : undefined}
         notEncrypted={['内置 SSD']}
         fallbackMatched={draft ? matchingLocations(draft.fallback) : undefined}
@@ -134,13 +134,13 @@ export default {
     { id: 'pol-now', title: '现在的后端', desc: '后端现在给得出的样子：绑定、副本要求、文件系统级设置和命中的文件数都有；绑定的“预期位置是否达成”、存储形态标“未实现”。备用存储位置和现在放在那里的副本写在表格下面。', el: <PolicyStory now /> },
     { id: 'pol-move', title: '调整顺序：先看预览', desc: '点 ↑↓ 不马上改，先在表格下面给出保存后会怎样，确认后才保存。这两条设置的部分不重叠，换顺序不影响任何文件。', el: <PolicyStory pending={pendingMove} /> },
     { id: 'pol-delete', title: '删除绑定：先看预览', desc: '删除也先给出预览：命中的文件改用排在后面的绑定或文件系统级设置，持久副本变少时单独提醒。', el: <PolicyStory pending={pendingDelete} /> },
-    { id: 'pol-placement-preview', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和回收的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
-    { id: 'pol-placement', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
-    { id: 'pol-placement-named', title: '编辑副本要求：点名存储位置', desc: '不写标签条件，从列表里勾选：记的是存储位置本身，之后改名不受影响。现在不能写的注明状态。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '随身和网盘')!} /> },
-    { id: 'pol-placement-named-removed', title: '编辑副本要求：点名的已经移除', desc: '点名的存储位置里有一个被强制移除了：显示“已移除的存储位置”，只能去掉；每个各一份的条目算未达成。', el: <PolicyStory requirement={requirementNamesRemoved} /> },
+    { id: 'pol-requirement-preview', title: '编辑副本要求：保存后会怎样', desc: '改一个正在用的副本要求，编辑器下面给出用到它的文件要复制和回收的数据；目标空间不够时提醒，照样可以保存。', el: <PolicyStory requirement={{ ...replicaRequirements.find((r) => r.name === '异地')!, clauses: [...replicaRequirements.find((r) => r.name === '异地')!.clauses, { n: 1, selector: 'media=ssd', spreadBy: '', matched: ['内置 SSD'] }] }} requirementPreview={requirementPreview} /> },
+    { id: 'pol-requirement', title: '编辑副本要求', desc: '每个条目一句填空的话；有一个条目的选择器没有匹配到任何存储位置。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '磁带归档')!} /> },
+    { id: 'pol-requirement-named', title: '编辑副本要求：点名存储位置', desc: '不写标签条件，从列表里勾选：记的是存储位置本身，之后改名不受影响。现在不能写的注明状态。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '随身和网盘')!} /> },
+    { id: 'pol-requirement-named-removed', title: '编辑副本要求：点名的已经移除', desc: '点名的存储位置里有一个被强制移除了：显示“已移除的存储位置”，只能去掉；每个各一份的条目算未达成。', el: <PolicyStory requirement={requirementNamesRemoved} /> },
     { id: 'pol-list-named-removed', title: '副本要求点名的已经移除（列表）', desc: '强制移除之后，列表里照样看得出哪个副本要求还点名它：每个各一份的算未达成；挑一份的剩下的够，只提示去掉或换掉，剩下的在排空就也算未达成；窄屏上这句说明折行，不撑宽页面。', el: <PolicyStory requirements={[requirementNamesRemoved, requirementNamesRemovedMet, requirementNamesRemovedDraining, ...replicaRequirements]} /> },
     { id: 'pol-fs-named', title: '编辑文件系统级设置：备用存储位置点名', desc: '备用存储位置也可以从列表里勾选。', el: <PolicyStory draft={draftFsNamed} target="fs" /> },
-    { id: 'pol-placement-used', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
+    { id: 'pol-requirement-used', title: '编辑副本要求：还在用的不能删', desc: '被预期位置或缓存引用着，“删除”不可点，并说明要先改掉引用。', el: <PolicyStory requirement={replicaRequirements.find((r) => r.name === '异地')!} /> },
     { id: 'pol-focus', title: '从存储位置详情点了一个副本要求', desc: '存储位置详情里“匹配的副本要求”只写名字（悬停看完整定义），点了到这里，那个副本要求加底色；滚到它由切换页面的外层做。', el: <PolicyStory focus="异地" /> },
     { id: 'pol-orphans', title: '失效的规则很多', desc: '超过 3 条时折叠起来，只显示条数，点开再看。', el: <PolicyStory rules={manyOrphans} /> },
     { id: 'apply-rules', title: '对已有文件应用：确认改动', desc: '改动按组、按子目录汇总；“覆盖非规则的标签”和“硬链接的各条路径算出的不同”（只在有这样的文件时列出）默认不选。可以按组、子目录或单个文件取消（展开 2024 看文件）；改了选择后放置影响要重新算，算完才能开始。', el: <ApplyRulesStory data={applyRecordings} open={['add:2024']} /> },

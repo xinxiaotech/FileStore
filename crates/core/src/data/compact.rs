@@ -272,7 +272,7 @@ impl DataLayer {
             v.dedup();
             v
         };
-        let grace_due = ts(self.clock.now().plus(self.options.gc_grace));
+        let grace_due = ts(self.clock.now().plus(self.options.reclaim_grace));
         // 提交期间结束的后台写要等提交有了结果才知道怎么记。
         let committing = Committing::begin(uploaded.iter().map(|u| &*u.writes));
         let outcome = self.meta.with(|c| {
@@ -501,7 +501,7 @@ impl DataLayer {
             Err(e @ (DataError::BlobNotFound | DataError::Meta(_))) => return Err(e),
             Err(e) => return Ok(Recoded::NotWritten(e)),
         };
-        let due = ts(self.clock.now().plus(self.options.gc_grace));
+        let due = ts(self.clock.now().plus(self.options.reclaim_grace));
         let committing = Committing::begin(std::iter::once(&*u.writes));
         let outcome = self.meta.with(|c| {
             let tx = c.transaction()?;

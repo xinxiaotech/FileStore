@@ -204,7 +204,7 @@ fn from_every_stage(absent: bool, fresh: bool) {
                     std::fs::rename(w.location_dir("a"), &away).unwrap();
                     w.start();
                     w.r().layer.check().unwrap();
-                    crate::recovery::lift(&w.r().meta).unwrap();
+                    crate::recovery::release(&w.r().meta).unwrap();
                     encryption::upkeep(&w.r().layer);
                     w.stop();
                     std::fs::rename(&away, w.location_dir("a")).unwrap();
@@ -332,7 +332,7 @@ fn a_leak_while_a_location_is_away_never_makes_it_plain_after_a_restore() {
             let _ = std::fs::remove_dir_all(w.location_dir("a"));
             w.start();
             w.r().layer.check().unwrap();
-            crate::recovery::lift(&w.r().meta).unwrap();
+            crate::recovery::release(&w.r().meta).unwrap();
             assert!(
                 encryption::status(&w.r().meta).unwrap().leak.is_some(),
                 "{what}"
@@ -642,7 +642,7 @@ fn the_old_master_key_is_needed_until_snapshots_and_manual_backups_are_replaced(
         dir: Some(w.config.clone()),
         given: vec![],
     };
-    snapshot::verify_backup(&x, &w.db(), &here).unwrap();
+    snapshot::check_backup(&x, &w.db(), &here).unwrap();
     w.stop();
     std::fs::rename(&away, w.location_dir("b")).unwrap();
     w.start();

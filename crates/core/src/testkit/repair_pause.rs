@@ -62,7 +62,7 @@ fn many_missing_on_one_location_pause_its_repair_and_nothing_there_is_quarantine
     let at = m.clock.now().0;
     let r = m.layer.check().unwrap();
     assert_eq!((r.missing.len(), r.corrupt.len()), (11, 1));
-    assert_eq!(r.repaired, 0, "暂停期间损坏的副本也不隔离");
+    assert_eq!(r.quarantined_count, 0, "暂停期间损坏的副本也不隔离");
     assert_eq!((r.held, r.paused.clone()), (12, vec![a]));
     assert!(m.quarantined().is_empty());
     assert_eq!(m.replicas().values().filter(|l| l.contains(&a)).count(), 12);
@@ -90,7 +90,7 @@ fn objects_missing_on_a_paused_location_are_not_called_lost() {
     assert_eq!(r.paused, vec![a]);
     assert!(r.lost.is_empty());
     // B 上那份坏的照常修复不了（没有当下通过的另一份），也不被隔离。
-    assert_eq!(r.repaired, 0);
+    assert_eq!(r.quarantined_count, 0);
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn fewer_missing_than_the_threshold_are_repaired_as_usual() {
     remove_files(&m, a, &objs);
     let r = m.layer.check().unwrap();
     assert!(r.paused.is_empty());
-    assert_eq!((r.repaired, r.held), (PAUSE_MIN_MISSING - 1, 0));
+    assert_eq!((r.quarantined_count, r.held), (PAUSE_MIN_MISSING - 1, 0));
     assert!(m.layer.repair_pauses().unwrap().is_empty());
 }
 
@@ -122,7 +122,7 @@ fn the_next_check_decides_again_and_an_offline_location_keeps_its_pause() {
     // A 离线时检查：一份都没核对到，暂停照旧。
     m.set_offline(0, true);
     let r = m.layer.check().unwrap();
-    assert_eq!((r.paused.clone(), r.repaired), (vec![a], 0));
+    assert_eq!((r.paused.clone(), r.quarantined_count), (vec![a], 0));
     m.set_offline(0, false);
     // 路径修好了（文件都回来了）：重新检查按这次的结果判定，暂停解除。
     put_back(&m, a, files);
@@ -144,7 +144,7 @@ fn a_check_that_finds_few_missing_lifts_the_pause_and_repairs_them() {
     put_back(&m, a, files.into_iter().skip(2).collect());
     let r = m.layer.check().unwrap();
     assert!(r.paused.is_empty());
-    assert_eq!(r.repaired, 2);
+    assert_eq!(r.quarantined_count, 2);
     assert_eq!(
         m.quarantined().into_values().collect::<Vec<_>>(),
         [QuarantineReason::Missing, QuarantineReason::Missing]
@@ -263,14 +263,14 @@ fn resuming_repair_quarantines_the_held_replicas_and_lifts_the_pause() {
     // 用户照常修复之前，有两份又回来了：重新读通过的不隔离。
     put_back(&m, a, files.into_iter().take(2).collect());
     let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
-    assert_eq!((r.checked, r.repaired, r.fine), (12, 10, 2));
+    assert_eq!((r.checked, r.quarantined_count, r.fine), (12, 10, 2));
     assert_eq!((r.unrepairable, r.unreachable, r.cancelled), (0, 0, false));
     assert!(r.changed_replicas());
     assert_eq!(m.quarantined().len(), 10);
     assert!(m.layer.repair_pauses().unwrap().is_empty());
     // 上次检查发现的那些里隔离了几份，记进上次检查的结果：界面据此算还有几份没有隔离。
     let last = m.layer.last_check().unwrap().unwrap();
-    assert_eq!((last.missing, last.repaired), (12, 10));
+    assert_eq!((last.missing, last.quarantined_count), (12, 10));
     // 调和从 B 补齐；之后的检查不再暂停。
     m.layer.reconcile().unwrap();
     let r = m.layer.check().unwrap();
@@ -287,7 +287,7 @@ fn resuming_repair_on_an_unreachable_location_keeps_the_pause() {
     m.layer.check().unwrap();
     m.set_offline(0, true);
     let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
-    assert_eq!((r.unreachable, r.repaired), (12, 0));
+    assert_eq!((r.unreachable, r.quarantined_count), (12, 0));
     assert!(!r.changed_replicas());
     assert_eq!(m.layer.repair_pauses().unwrap()[0].missing, 12);
     assert!(m.quarantined().is_empty());
@@ -305,7 +305,7 @@ fn a_cancelled_resume_keeps_the_rest_held() {
         .resume_repair_with(a, &mut |done, _| done < 3)
         .unwrap();
     assert!(r.cancelled);
-    assert_eq!((r.checked, r.repaired), (3, 3));
+    assert_eq!((r.checked, r.quarantined_count), (3, 3));
     assert_eq!(m.layer.repair_pauses().unwrap()[0].missing, 9);
 }
 
@@ -320,7 +320,11 @@ fn replicas_with_no_other_copy_are_called_lost_after_resuming_and_do_not_pause_a
     assert_eq!(r.paused, vec![a]);
     assert!(r.lost.is_empty(), "暂停时不判为丢失");
     let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
-    assert_eq!((r.repaired, r.unrepairable), (0, 12), "最后一份不隔离");
+    assert_eq!(
+        (r.quarantined_count, r.unrepairable),
+        (0, 12),
+        "最后一份不隔离"
+    );
     assert!(!r.changed_replicas());
     assert!(m.layer.repair_pauses().unwrap().is_empty());
     assert!(m.quarantined().is_empty());
@@ -353,13 +357,13 @@ fn a_corrupt_replica_met_while_reading_is_rechecked_under_the_pause_rule() {
     assert!(m.layer.has_suspects());
     // 取消的核对什么都不改，记下的留着下次再核对。
     let r = m.layer.recheck_suspects_with(&mut |_, _| false).unwrap();
-    assert!(r.cancelled && r.repaired == 0);
+    assert!(r.cancelled && r.quarantined_count == 0);
     assert!(m.layer.has_suspects());
     let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
     assert!(!m.layer.has_suspects());
     assert_eq!((r.checked, r.corrupt.len()), (2, 1));
     // A 暂停着：不隔离，记成暂缓修复；只看了一个 object，也不解除暂停。
-    assert_eq!((r.repaired, r.held), (0, 1));
+    assert_eq!((r.quarantined_count, r.held), (0, 1));
     assert!(m.quarantined().is_empty());
     assert_eq!(m.layer.repair_pauses().unwrap()[0].location, a);
     assert_eq!(m.layer.last_check().unwrap(), last, "不算上次检查");
@@ -367,7 +371,7 @@ fn a_corrupt_replica_met_while_reading_is_rechecked_under_the_pause_rule() {
     m.controls[1].overwrite_directly(objs[1], b"garbage".to_vec());
     m.layer.note_suspect(objs[1], &[b]);
     let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
-    assert_eq!(r.repaired, 1);
+    assert_eq!(r.quarantined_count, 1);
     assert_eq!(
         m.quarantined().into_iter().collect::<Vec<_>>(),
         [((objs[1], b), QuarantineReason::Corrupt)]
@@ -392,7 +396,10 @@ fn reading_a_corrupt_replica_notes_its_object() {
     }
     let bad = noted.expect("读取没有碰到损坏的副本");
     let r = m.layer.recheck_suspects_with(&mut |_, _| true).unwrap();
-    assert_eq!((r.corrupt.clone(), r.repaired), (vec![(objs[0], bad)], 1));
+    assert_eq!(
+        (r.corrupt.clone(), r.quarantined_count),
+        (vec![(objs[0], bad)], 1)
+    );
 }
 
 /// 读得出的 blob 个数。
@@ -481,7 +488,7 @@ fn replicas_deleted_during_a_check_do_not_count_as_missing() {
     assert!(r.paused.is_empty(), "检查期间删掉的副本让 A 暂停了");
     assert_eq!(r.missing, vec![(objs[29], a)]);
     assert!(r.lost.is_empty(), "检查期间删掉的文件被判为丢失");
-    assert_eq!(r.repaired, 1);
+    assert_eq!(r.quarantined_count, 1);
     assert_eq!(m.layer.last_check().unwrap().unwrap().missing, 1);
 }
 
@@ -524,7 +531,7 @@ fn a_file_check_finishing_during_a_resume_does_not_hold_again() {
         std::thread::sleep(Duration::from_millis(100));
         release.send(()).unwrap();
         let r = resume.join().unwrap();
-        assert_eq!((r.repaired, r.fine), (11, 1));
+        assert_eq!((r.quarantined_count, r.fine), (11, 1));
         settle.join().unwrap();
     });
     // 单个文件的核对在照常修复之后才下结论：暂停已经解除，它重新读 `x` 也是好的，不再暂缓。
@@ -670,8 +677,11 @@ fn resuming_counts_only_what_the_last_check_found_into_its_record() {
         1
     );
     let r = m.layer.resume_repair_with(a, &mut |_, _| true).unwrap();
-    assert_eq!(r.repaired, 13);
+    assert_eq!(r.quarantined_count, 13);
     // 记进上次检查的只是它发现的那 12 份。
     let last = m.layer.last_check().unwrap().unwrap();
-    assert_eq!((last.missing, last.corrupt, last.repaired), (12, 0, 12));
+    assert_eq!(
+        (last.missing, last.corrupt, last.quarantined_count),
+        (12, 0, 12)
+    );
 }

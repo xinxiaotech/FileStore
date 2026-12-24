@@ -1,7 +1,7 @@
 //! 删副本前的核对：还在用的 object 的一份副本被删之前，确认剩下的副本里有够保底份数的几份是完好的。
 //!
 //! 副本记录说有的文件可能已经没了、坏了，只数记录就删可能删掉最后一份好的。最近（确认有效期之内，
-//! 见 [`crate::confirm_window`]）核对过的直接算，其余的读出来核对，够了就不再读。在线的加上最近核对过
+//! 见 [`crate::check_valid_for`]）核对过的直接算，其余的读出来核对，够了就不再读。在线的加上最近核对过
 //! 的离线的全都完好也不够时一份也不读，等离线的上线。读出有问题的，这一轮不删，记下来交给读到损坏
 //! 之后的核对去隔离、修复。读的时候不占着元数据库；删记录的事务里再看一次确认过的还算不算数。
 //!
@@ -24,8 +24,8 @@ use super::verify::ReplicaCheck;
 use super::{
     BlobId, Checksum, DataError, DataLayer, ObjectReplicas, is_intact, replicas_judged, ts,
 };
+use crate::check_valid_for::Recent;
 use crate::clock::Timestamp;
-use crate::confirm_window::Recent;
 use crate::keys::KeyId;
 use crate::placement::{CopyGroup, DesiredState, LocationInfo, MinCopies, Policy};
 use crate::storage::{LocationId, ObjectId, StorageError};
@@ -326,7 +326,7 @@ impl DataLayer {
                 .optional()?;
             let trusted: Option<Vec<u8>> = c
                 .prepare_cached(
-                    "SELECT trusted FROM gc_queue
+                    "SELECT trusted FROM reclaim_queue
                      WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                 )?
                 .query_row(file, |r| r.get(0))
@@ -455,7 +455,7 @@ impl DataLayer {
     fn unclaim(&self, object: ObjectId, loc: LocationId, key: KeyId) -> Result<(), DataError> {
         self.meta.with(|c| {
             c.execute(
-                "UPDATE gc_queue SET claimed=0, trusted=NULL
+                "UPDATE reclaim_queue SET claimed=0, trusted=NULL
                  WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
                 params![object.0.as_slice(), loc.0.as_slice(), key.0.as_slice()],
             )?;

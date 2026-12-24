@@ -408,11 +408,11 @@ fn policy_json(svc: &Services, names: &Names, ino: Ino) -> Result<String, (u16, 
                         policy_store::part_text(&config, &b.parts, *part, &names.0),
                     )
                 }
-                PartOrigin::FsLevel => (
-                    "fs_level",
+                PartOrigin::DefaultPolicy => (
+                    "default_policy",
                     "null".into(),
                     "null".into(),
-                    policy_store::part_text(&config, &config.fs_level, *part, &names.0),
+                    policy_store::part_text(&config, &config.default_policy, *part, &names.0),
                 ),
                 PartOrigin::Builtin => ("builtin", "null".into(), "null".into(), None),
             };

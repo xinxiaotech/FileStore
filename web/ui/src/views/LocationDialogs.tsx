@@ -19,7 +19,7 @@ function Failed({ error }: { error?: string }) {
 
 /**
  * 下线前的检查：列出唯一副本在这里的数据，由用户确认。
- * affected：这些数据按目录或文件列出；后端还没有时不给，这时只按 l.uniqueBytes 说有多少，列表处标“未实现”。
+ * affected：这些数据按目录或文件列出；后端还没有时不给，这时只按 l.onlyCopyBytes 说有多少，列表处标“未实现”。
  */
 /** 现数的还没有：正在统计，或者没有数出来（可以重新数）。what 是在数什么。 */
 function UncountedNote({ u, what, onRecount }: { u: Uncounted; what: string; onRecount?: () => void }) {
@@ -48,7 +48,7 @@ export function TakeOfflineDialog(p: {
   // 勾的是哪一种：说不等统计的，数完之后不算看过了数字。
   const [ok, setOk] = useState<'blind' | 'seen' | null>(null)
   const ask = p.uncounted ? 'blind' : 'seen'
-  const risky = p.uncounted ? true : p.affected ? p.affected.length > 0 : p.l.uniqueBytes > 0
+  const risky = p.uncounted ? true : p.affected ? p.affected.length > 0 : p.l.onlyCopyBytes > 0
   return (
     <Dialog
       title={`下线“${p.l.name}”前的检查`}
@@ -80,7 +80,7 @@ export function TakeOfflineDialog(p: {
             </>
           ) : (
             <>
-              <Note kind="bad">这里有 <b>{size(p.l.uniqueBytes)}</b> 的数据<b>没有别处的副本</b>，下线后在上线前读不到。</Note>
+              <Note kind="bad">这里有 <b>{size(p.l.onlyCopyBytes)}</b> 的数据<b>没有别处的副本</b>，下线后在上线前读不到。</Note>
               <div><Pending state="未实现">按目录或文件列出这些数据</Pending></div>
             </>
           )}

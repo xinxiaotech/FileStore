@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { failText } from '../api'
-import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, liftRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
+import { cancelTask, deleteQuarantined, limitable, pauseAllTasks, pauseTask, setTaskLimit, getEvents, getPeriodic, getQuarantine, getTasks, releaseRecoveryHold, nextRun, resumeRepair, setPeriodic, startTask, startedHere, taskGroup, type FinishedTaskInfo, type MaintainTask, type QueuedTaskInfo, type RunningTaskInfo, type ScheduledTaskInfo, type Submitted, type TaskList } from '../api/tasks'
 import { getWaiting } from '../api/waiting'
 import { useApp } from '../app'
 import { DeleteNow } from '../components/DeleteNow'
-import { DropWaiting } from '../components/DropWaiting'
+import { DeleteWaiting } from '../components/DeleteWaiting'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
 import { dateTime, size, span } from '../format'
@@ -14,7 +14,7 @@ import type { PendingDeleteAt } from '../model/pendingDelete'
 import { summarize, type MaintainAction, type PeriodicCheckInfo, type QueuedTask, type RunningTask, type TasksData } from '../model/tasks'
 import type { WaitingAt } from '../model/waiting'
 import { navigate } from '../route'
-import { DeleteQuarantinedDialog, LiftRecoveryHoldDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
+import { DeleteQuarantinedDialog, ReleaseRecoveryHoldDialog, PeriodicCheckDialog, TaskLimitDialog, TasksView } from '../views/TasksView'
 
 /**
  * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
@@ -41,8 +41,8 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
     unit: (d, t) => `已处理 ${d} / ${t} 个存储位置`,
     auto: { name: '元数据库快照', desc: (every) => `常驻进程每 ${every}一次：取一份元数据库的一致快照，放到每个能接收新数据的存储位置` },
   },
-  'drop-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
-  'speed-test': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
+  'delete-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
+  'benchmark': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
   rewrite: { name: '重写副本', desc: '启用、停用加密或换了密钥之后，把以前写的副本一份份换过来；新的读回核对过，旧的才删', unit: (d, t) => `已处理 ${d} / ${t} 份副本` },
   'resume-repair': { name: '照常修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
@@ -157,7 +157,7 @@ export function TasksPage() {
   const [lifting, setLifting] = useState<{ busy?: boolean; error?: string } | null>(null)
   const confirmLift = () => {
     setLifting({ busy: true })
-    liftRecoveryHold().then(
+    releaseRecoveryHold().then(
       () => {
         setLifting(null)
         app.notify('ok', '恢复保护已解除：照常回收和移除多余的副本。')
@@ -174,7 +174,7 @@ export function TasksPage() {
     const name = taskName(t.task, t.origin, t.target)
     if (t.interrupted) app.notify('bad', `${name}：${t.message}`)
     else if (!t.ok) app.notify('bad', `${name}失败：${t.message}`)
-    else if (t.task === 'snapshot' || t.task === 'apply-rules' || (t.task === 'drop-waiting' && !t.cancelled)) app.notify('ok', t.message)
+    else if (t.task === 'snapshot' || t.task === 'apply-rules' || (t.task === 'delete-waiting' && !t.cancelled)) app.notify('ok', t.message)
     else {
       // 有的结果自己就以任务的名字开头：前面已经写了名字，不重复。
       const result = t.message.replace(/^(已取消，)?(调和|整理|照常修复|重写副本)：/, '$1')
@@ -216,7 +216,7 @@ export function TasksPage() {
     waiting: waiting.data?.locations,
     unread: waiting.data?.unread,
     pendingDeletes: pendingDeletes(app.locations),
-    graceMs: app.status.gcGrace,
+    graceMs: app.status.reclaimGrace,
     // 检查做完就修复；给不出受影响的文件。加速模式、孤儿检查都还没有，不给，视图标“未实现”。
     periodic: periodic.data && withRound(periodic.data, list?.running.find((t) => t.task === 'periodic-check')),
     check: list && {
@@ -226,7 +226,7 @@ export function TasksPage() {
       unreachable: last?.unreachable ?? 0,
       lostObjects: last?.lostObjectCount ?? 0,
       at: last?.at ?? null,
-      quarantinedNow: last?.repaired ?? 0,
+      quarantinedNow: last?.quarantinedCount ?? 0,
       unreachableLocations: last?.unreachableAt ?? [],
     },
   }
@@ -353,7 +353,7 @@ export function TasksPage() {
       onMaintain={onMaintain}
       onTask={onTask}
       onDeleteQuarantined={(which) => setDeleting({ which })}
-      onDropWaiting={setDropping}
+      onDeleteWaiting={setDropping}
       onDeleteNow={() => {
         const online = data.pendingDeletes.filter((p) => !p.offline)
         setDeletingNow({ count: online.reduce((n, p) => n + p.count, 0), until: Math.max(...online.map((p) => p.lastDueAt)) })
@@ -368,7 +368,7 @@ export function TasksPage() {
     />
     {deletingNow && <DeleteNow {...deletingNow} onClose={() => setDeletingNow(undefined)} onStarted={tasks.reload} />}
     {dropping && (
-      <DropWaiting
+      <DeleteWaiting
         w={dropping}
         onClose={() => setDropping(undefined)}
         onStarted={() => {
@@ -391,7 +391,7 @@ export function TasksPage() {
     )}
     {lifting && app.status.recoveryHold && (
       <Overlay onClose={() => setLifting(null)}>
-        <LiftRecoveryHoldDialog missing={app.status.recoveryHold.missing} busy={lifting.busy} error={lifting.error} onCancel={() => setLifting(null)} onConfirm={confirmLift} />
+        <ReleaseRecoveryHoldDialog missing={app.status.recoveryHold.missing} busy={lifting.busy} error={lifting.error} onCancel={() => setLifting(null)} onConfirm={confirmLift} />
       </Overlay>
     )}
     {deleting && deletingSummary && (

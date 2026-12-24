@@ -6,9 +6,9 @@ import type { PeriodicCheckInfo, QuarantinedCopy, QuarantineSummary } from '../m
 
 /**
  * 后台任务的种类。recheck（读到损坏之后的核对）和 periodic-check（一轮定期检查）只由常驻进程发起；resume-repair 用 resumeRepair 开始；
- * apply-rules（对已有文件应用新文件规则）在它的确认页里开始；speed-test（测速）在存储位置的详情里开始。
+ * apply-rules（对已有文件应用新文件规则）在它的确认页里开始；benchmark（测速）在存储位置的详情里开始。
  */
-export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'drop-waiting' | 'speed-test' | 'rewrite'
+export type MaintainTask = 'reconcile' | 'reclaim' | 'evict' | 'check' | 'resume-repair' | 'recheck' | 'periodic-check' | 'compact' | 'apply-rules' | 'snapshot' | 'delete-waiting' | 'benchmark' | 'rewrite'
 
 /**
  * 这个网页开始的任务的编号：它们结束时在任务页顶部报告结果。记在页面之外，
@@ -74,7 +74,7 @@ export interface LastCheckInfo {
   unreachable: number
   lostObjectCount: number
   /** 这次检查做完修复时隔离的份数。 */
-  repaired: number
+  quarantinedCount: number
   /** 接入不上的副本所在的存储位置的名字。 */
   unreachableAt: string[]
 }
@@ -166,7 +166,7 @@ export const pauseAllTasks = (paused: boolean) => post('/api/tasks/pause-all', p
 export const setTaskLimit = (task: MaintainTask, bytesPerSec: number | null) => post('/api/tasks/limit', { task, bytes: bytesPerSec ?? 0 })
 
 /** 能限速的任务：读写数据的（淘汰缓存在删之前要读出别的副本核对）。回收只删东西，对已有文件应用新文件规则只改标签，测速限了就测不出来。 */
-export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules' && task !== 'speed-test'
+export const limitable = (task: MaintainTask) => task !== 'reclaim' && task !== 'apply-rules' && task !== 'benchmark'
 
 /** 常驻进程最近记下的后台事件（记在元数据库里，重启后还在，最多留五百条），一条一句话，带着记下的时间（毫秒），旧的在前。 */
 export const getEvents = () => get<{ at: number; text: string }[]>('/api/events')
@@ -231,7 +231,7 @@ function toPeriodic(p: ApiPeriodic): PeriodicCheckInfo {
     offlineDueCount: p.offlineDueCount,
     nextAt: p.nextAt,
     gap: p.gap,
-    last: l && { at: l.at, good: l.good, corrupt: l.corrupt, missing: l.missing, unreachable: l.unreachable, lostObjects: l.lostObjectCount, quarantined: l.repaired },
+    last: l && { at: l.at, good: l.good, corrupt: l.corrupt, missing: l.missing, unreachable: l.unreachable, lostObjects: l.lostObjectCount, quarantined: l.quarantinedCount },
   }
 }
 
@@ -243,4 +243,4 @@ export const setPeriodic = async (setting: CheckEvery | null) =>
   toPeriodic(await post<ApiPeriodic>('/api/periodic-check', setting == null ? { builtin: true } : { every: checkEveryQuery(setting) }))
 
 /** 解除恢复保护，不等没查全的存储位置。恢复之后还没有做完过检查时服务端拒绝。 */
-export const liftRecoveryHold = () => post('/api/recovery-hold/lift')
+export const releaseRecoveryHold = () => post('/api/recovery-hold/release')

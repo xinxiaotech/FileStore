@@ -131,7 +131,7 @@ impl Unreadable {
             self.times_online(r.loc).hash(&mut h);
         }
         (&replicas.quarantined, replicas.any_held).hash(&mut h);
-        let asked = (&policy.expected_placement, &policy.min_copies);
+        let asked = (&policy.durable_requirement, &policy.min_copies);
         format!("{asked:?}").hash(&mut h);
         h.finish()
     }
