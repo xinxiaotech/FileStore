@@ -158,7 +158,7 @@ pub fn prepare() {
 }
 
 /// 挂载点的规范写法：Linux 和 macOS 是绝对路径，Windows 的盘符写成 `Z:`。
-/// 命令行和常驻进程的当前目录不同，所以发请求之前要先规范化。
+/// 命令行给的相对路径，常驻进程先按命令行的当前目录算好（见 [`crate::remote::Client::path`]），再给这里。
 pub fn normalize(p: &Path) -> Result<PathBuf, String> {
     sys::normalize(p)
 }

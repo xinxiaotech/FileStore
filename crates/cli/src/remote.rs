@@ -13,7 +13,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -87,19 +87,33 @@ impl Client<'_> {
 
     /// 它给的一个本机路径：相对的按它的当前目录算。
     pub fn path(&self, p: &Path) -> Result<PathBuf, String> {
-        if self.dir.as_os_str().is_empty() && !p.has_root() {
-            return Err(format!(
-                "不知道现在在哪个目录，请写完整的路径：{}",
-                p.display()
-            ));
-        }
-        Ok(self.dir.join(p))
+        path_in(&self.dir, p)
     }
 
     /// 告诉它进行到哪里了。
     pub fn note(&self, text: &str) {
         let _ = write_frame(&mut &*self.stream, NOTE, text.as_bytes());
     }
+}
+
+/// `p` 按命令行的当前目录 `dir`（不知道时是空的）算是哪里。
+fn path_in(dir: &Path, p: &Path) -> Result<PathBuf, String> {
+    // Windows 的 `C:文件` 是 C 盘自己的当前目录里的，这里不知道那是哪个目录。只有盘符的是挂载点。
+    let mut parts = p.components();
+    let on_drive = matches!(parts.next(), Some(Component::Prefix(_))) && !p.has_root();
+    if on_drive && parts.next().is_some() {
+        return Err(format!(
+            "{} 的盘符后面没有反斜杠，不知道是那个盘的哪个目录里的，请写完整的路径",
+            p.display()
+        ));
+    }
+    if dir.as_os_str().is_empty() && !p.has_root() {
+        return Err(format!(
+            "不知道现在在哪个目录，请写完整的路径：{}",
+            p.display()
+        ));
+    }
+    Ok(dir.join(p))
 }
 
 pub struct Listener {
@@ -363,5 +377,19 @@ pub fn call(
             }
             _ => return Err("常驻进程的回应无法理解".into()),
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_relative_to_a_drive_is_refused() {
+        let at = |p: &str| path_in(Path::new(r"D:\work"), Path::new(p));
+        assert!(at("C:foo").unwrap_err().contains("完整的路径"));
+        assert_eq!(at("foo"), Ok(PathBuf::from(r"D:\work\foo")));
+        assert_eq!(at(r"C:\foo"), Ok(PathBuf::from(r"C:\foo")));
+        assert_eq!(at("Z:"), Ok(PathBuf::from("Z:")));
     }
 }
