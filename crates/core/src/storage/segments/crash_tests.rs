@@ -177,7 +177,12 @@ impl Play {
                 if self.sim.is_off() {
                     return Ok(());
                 }
-                self.open().map_err(|e| format!("重新接入：{e}"))?;
+                // 出错的那一次正好在接入时：不接入，再试一次就行。
+                let opened = self.open().or_else(|_| self.open());
+                if self.sim.is_off() {
+                    return Ok(());
+                }
+                opened.map_err(|e| format!("重新接入：{e}"))?;
                 let e = self.engine.take().unwrap();
                 self.model.check(&e, true)?;
                 self.engine = Some(e);
@@ -319,6 +324,33 @@ fn a_power_cut_at_every_step_loses_nothing_confirmed() {
     }
     println!("断电 {cuts} 次");
     assert!(cuts > 4000);
+}
+
+/// 在每一步进程被杀掉、系统还在：接入时从缓存里读得到没有落盘的，这时再断电，它们可能不在。
+#[test]
+fn a_killed_process_and_then_a_power_cut_while_opening_lose_nothing_confirmed() {
+    for seed in 300..308 {
+        let steps = steps_of(seed, 40);
+        for kill in 1..=steps {
+            for cut in 1..=5 {
+                let sim = Sim::new(seed);
+                sim.cut_after(kill);
+                let mut p = Play::new(sim, seed);
+                let r = match p.open() {
+                    Ok(()) => p.run(40),
+                    Err(_) => Ok(()),
+                };
+                p.engine = None;
+                p.sim = p.sim.restarted();
+                p.sim.cut_after(cut);
+                let _ = p.open();
+                r.and_then(|()| p.recover(Unsynced::Mixed, kill << 8 | cut))
+                    .unwrap_or_else(|e| {
+                        panic!("种子 {seed}，第 {kill} 步被杀，再过 {cut} 步断电：{e}")
+                    });
+            }
+        }
+    }
 }
 
 /// 在每一步出一次错（设备错误、写满）：说没写成的读不到，以前的都在，之后照常能用；然后断电、只是进程没了、

@@ -480,6 +480,10 @@ fn remove_merged(
         merged.extend(s.sources.iter().flatten().copied());
     }
     let old = |s: &Seen| merged.get(&s.id).is_some_and(|len| s.len <= *len);
+    if write && seen.iter().any(old) {
+        // 上次进程死在改名和落盘之间的话，新的名字还只在缓存里：先落盘，才能删掉旧的。
+        files.sync_dir().map_err(|e| classify(&e))?;
+    }
     let mut removed = false;
     for s in seen.extract_if(.., |s| old(s)) {
         if write && files.remove(&path(&s.name)).is_ok() {
