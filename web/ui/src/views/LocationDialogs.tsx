@@ -295,7 +295,7 @@ const LOCAL_DRIVERS = ['local-dir', SEGMENTS]
 function LocalChoice({ segments }: { segments: boolean }) {
   return (
     <>
-      {segments && <Note kind="warn"><b>坏一个文件丢得更多：</b>一个大文件里最多有约 1 GiB 的 object。重要的数据另放一份在别的盘上。</Note>}
+      {segments && <Note kind="warn"><b>试验性，坏一个文件也丢得更多：</b>还没有在真的机械硬盘、exFAT 盘上长期用过；一个大文件里最多有约 1 GiB 的 object。重要的数据另放一份在别的存储位置上。</Note>}
       <details>
         <summary>本地目录有两种存法，用哪一种？</summary>
         <table className="narrow" style={{ minWidth: 0, marginTop: 8 }}>

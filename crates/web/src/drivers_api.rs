@@ -58,7 +58,7 @@ fn setting_json(s: &Setting) -> String {
 /// 内置驱动给人看的名字。
 fn title(driver: &str) -> &'static str {
     match driver {
-        "local-segments" => "本地目录（合成大文件）",
+        "local-segments" => "本地目录（合成大文件，试验性）",
         _ => "本地目录",
     }
 }

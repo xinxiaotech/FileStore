@@ -178,7 +178,7 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 ## 文档
 
-教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)、[加密和主密钥](docs/guide/encryption.md)、[机械硬盘上小文件很多：合成大文件](docs/guide/segment-files.md)。
+教程：[把 FileStore 共享给局域网里的电脑和 k3s](docs/guide/nfs.md)、[加密和主密钥](docs/guide/encryption.md)、[机械硬盘上小文件很多：合成大文件（试验性）](docs/guide/segment-files.md)。
 
 设计文档在 [docs/design](docs/design/README.md)，实现状态在 [docs/design/status.md](docs/design/status.md)。给 agent 的工作约定见 [AGENTS.md](AGENTS.md)。
 

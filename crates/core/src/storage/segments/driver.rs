@@ -107,7 +107,8 @@ impl Driver for SegmentDriver {
             name: Layout::Segments.driver().into(),
             description:
                 "把 object 都接着写进本地目录下的少数几个大文件（段文件）：适合机械硬盘上的\
-                 大量小文件和 exFAT 盘。坏一个文件丢得更多；删掉的内容要等后台合并之后才腾出空间"
+                 大量小文件和 exFAT 盘。坏一个文件丢得更多；删掉的内容要等后台合并之后才腾出空间。\
+                 试验性：还没有在真的机械硬盘、exFAT 盘上长期用过，重要的数据另放一份在别的存储位置上"
                     .into(),
             default_limits: default_limits(),
             capabilities: Capabilities::default(),
