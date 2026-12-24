@@ -1,7 +1,6 @@
 //! 暂停了自动修复的存储位置：列出（任务页和整体状态都给），照常修复。恢复保护：查看和解除。
 
 use filestore_core::locations;
-use filestore_core::tasks::{Kind, Origin, Report};
 
 use crate::http::Request;
 use crate::{R, Services, fs_err, json, need_post, param};
@@ -71,27 +70,9 @@ pub(crate) fn lift_hold(svc: &Services, req: &Request) -> R {
 pub(crate) fn resume(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let name = param(req, "location")?;
-    let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
-    if !svc.layer.repair_paused_at(id).map_err(fs_err)? {
-        return Err((409, format!("{name} 没有暂停自动修复")));
-    }
-    let (layer, events) = (svc.layer.clone(), svc.events.clone());
-    let target = name.to_string();
-    let name = target.clone();
-    let submitted = svc.tasks.submit(
-        Kind::ResumeRepair,
-        Origin::Manual,
-        Some(target),
-        Box::new(move |task| {
-            let result = layer
-                .resume_repair_with(id, &mut |done, total| task.progress(done, total))
-                .map(Report::ResumeRepair);
-            events.push(match &result {
-                Ok(r) => format!("{name}：{}", r.message()),
-                Err(e) => format!("照常修复 {name} 失败：{e}"),
-            });
-            result
-        }),
-    );
+    let submitted = svc
+        .tasks
+        .start_resume_repair(&svc.layer, &svc.events, name)
+        .map_err(fs_err)?;
     Ok(crate::tasks_api::submitted_json(submitted))
 }

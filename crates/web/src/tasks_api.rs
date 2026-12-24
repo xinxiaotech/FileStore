@@ -3,7 +3,7 @@
 //! 任务本身登记在核心库的 `tasks` 里。
 
 use filestore_core::locations;
-use filestore_core::tasks::{Kind, NotRunning, Origin, Status, Submitted, execute};
+use filestore_core::tasks::{Kind, NotRunning, Status, Submitted};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
@@ -28,7 +28,7 @@ pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
 /// 执行一个任务并等它做完（`/api/maintain`，给脚本用）。和在后台开始的一样登记：同组的任务
 /// 在进行时排在后面。结果同样记进事件。
 pub(crate) fn run_blocking(svc: &Services, kind: Kind) -> Result<String, (u16, String)> {
-    let id = submit(svc, kind, Origin::Manual).id;
+    let id = submit(svc, kind).id;
     loop {
         match svc.tasks.wait(id, std::time::Duration::from_secs(3600)) {
             Status::Finished(f) if f.ok => return Ok(f.message),
@@ -39,22 +39,9 @@ pub(crate) fn run_blocking(svc: &Services, kind: Kind) -> Result<String, (u16, S
     }
 }
 
-/// 交给登记处一个手动开始的任务：同组的任务在进行时排在后面。做完把结果记进事件。
-pub(crate) fn submit(svc: &Services, kind: Kind, origin: Origin) -> Submitted {
-    let (layer, events) = (svc.layer.clone(), svc.events.clone());
-    svc.tasks.submit(
-        kind,
-        origin,
-        None,
-        Box::new(move |task| {
-            let result = execute(&layer, kind, &mut |done, total| task.progress(done, total));
-            events.push(match &result {
-                Ok(r) => r.message(),
-                Err(e) => format!("{}失败：{e}", kind.label(origin)),
-            });
-            result
-        }),
-    )
+/// 交给登记处一个手动开始的任务。
+fn submit(svc: &Services, kind: Kind) -> Submitted {
+    svc.tasks.start_maintenance(&svc.layer, &svc.events, kind)
 }
 
 /// 交来的任务的编号、是不是排着、是不是并进了原来排着的那一次（JSON）。
@@ -73,7 +60,7 @@ pub(crate) fn submitted_json(s: Submitted) -> Response {
 pub(crate) fn start(svc: &Services, req: &Request) -> R {
     need_post(req)?;
     let kind = parse_kind(req)?;
-    Ok(submitted_json(submit(svc, kind, Origin::Manual)))
+    Ok(submitted_json(submit(svc, kind)))
 }
 
 /// 不等宽限期，现在就删等着删除的文件：把它们改成已到期，接着开始一次回收，立刻返回。正在读它们的
@@ -89,7 +76,7 @@ pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
         .parse()
         .map_err(|_| bad("until 要是毫秒时间戳"))?;
     svc.layer.end_grace_now(only, Some(until)).map_err(fs_err)?;
-    Ok(submitted_json(submit(svc, Kind::Reclaim, Origin::Manual)))
+    Ok(submitted_json(submit(svc, Kind::Reclaim)))
 }
 
 /// 取消一个进行中或者排着的任务。

@@ -1889,7 +1889,8 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
         MaintainCommand::ResumeRepair { location } => {
             let o = open_all(db, Need::Data)?;
-            let id = paused_location(&o.layer, &o.meta, &location)?;
+            let id = filestore_core::tasks::paused_location(&o.layer, &location)
+                .map_err(|e| e.to_string())?;
             let r = o
                 .layer
                 .resume_repair_with(id, &mut |_, _| true)
@@ -1932,21 +1933,6 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
     }
     Ok(())
-}
-
-/// 名为 `name` 的存储位置，它要暂停着自动修复。
-pub(crate) fn paused_location(
-    layer: &filestore_core::data::DataLayer,
-    meta: &Meta,
-    name: &str,
-) -> Result<filestore_core::storage::LocationId, Failure> {
-    let id = locations::by_name(meta, name)
-        .map_err(|e| e.to_string())?
-        .id;
-    if !layer.repair_paused_at(id).map_err(|e| e.to_string())? {
-        return Err(format!("{name} 没有暂停自动修复"));
-    }
-    Ok(id)
 }
 
 /// 检查发现有读不出来的数据时，命令失败。
@@ -2220,58 +2206,15 @@ pub(crate) fn run_in_daemon(
     no_wait: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), Failure> {
-    submit_and_wait(
-        tasks,
-        layer,
-        meta,
-        events,
-        kind,
-        None,
-        no_wait,
-        out,
-        move |layer, progress| filestore_core::tasks::execute(layer, kind, progress),
-    )
-}
-
-/// 同 [`run_in_daemon`]，做的事由 `work` 给出；`target` 是它针对什么。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn submit_and_wait(
-    tasks: &filestore_core::tasks::Tasks,
-    layer: &Arc<filestore_core::data::DataLayer>,
-    meta: &Meta,
-    events: &Arc<filestore_core::events::Events>,
-    kind: filestore_core::tasks::Kind,
-    target: Option<String>,
-    no_wait: bool,
-    out: &mut dyn std::io::Write,
-    work: impl FnOnce(
-        &filestore_core::data::DataLayer,
-        &mut dyn FnMut(usize, usize) -> bool,
-    ) -> Result<filestore_core::tasks::Report, filestore_core::data::DataError>
-    + Send
-    + 'static,
-) -> Result<(), Failure> {
-    use filestore_core::tasks::{Origin, Report};
-    let label = kind.label(Origin::Manual);
+    use filestore_core::tasks::Report;
     let report: Arc<std::sync::Mutex<Option<Report>>> = Default::default();
     let s = {
-        let (layer, events, report) = (layer.clone(), events.clone(), report.clone());
-        tasks.submit(
-            kind,
-            Origin::Manual,
-            target,
-            Box::new(move |task| {
-                let result = work(&layer, &mut |done, total| task.progress(done, total));
-                events.push(match &result {
-                    Ok(r) => r.message(),
-                    Err(e) => format!("{label}失败：{e}"),
-                });
-                if let Ok(r) = &result {
-                    *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
-                }
-                result
-            }),
-        )
+        let (layer, report) = (layer.clone(), report.clone());
+        tasks.start(events, kind, None, move |progress| {
+            let r = filestore_core::tasks::execute(&layer, kind, progress)?;
+            *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+            Ok(r)
+        })
     };
     let Some(finished) = follow(tasks, s, kind, no_wait, out)? else {
         return Ok(());
@@ -2292,6 +2235,19 @@ pub(crate) fn submit_and_wait(
                 return Err(LOST.into());
             }
         }
+    }
+    Ok(())
+}
+
+/// 等一个交给登记处的任务做完，写出结果的那一句话。
+pub(crate) fn follow_to_end(
+    tasks: &filestore_core::tasks::Tasks,
+    s: filestore_core::tasks::Submitted,
+    kind: filestore_core::tasks::Kind,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
+    if let Some(finished) = follow(tasks, s, kind, false, out)? {
+        writeln!(out, "{}", finished.message).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

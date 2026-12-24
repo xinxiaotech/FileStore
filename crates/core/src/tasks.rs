@@ -17,10 +17,13 @@ use std::time::Duration;
 use rusqlite::params;
 
 use crate::data::{
-    CheckReport, CompactReport, DataError, DataLayer, DroppedReport, EvictReport, HoldOutcome,
-    ReclaimReport, ReconcileReport, ResumeReport,
+    CheckReport, CompactReport, DataError, DataLayer, DropWaiting, DroppedReport, EvictReport,
+    HoldOutcome, ReclaimReport, ReconcileReport, ResumeReport,
 };
+use crate::events::Events;
+use crate::locations::{self, ControlError};
 use crate::meta::Meta;
+use crate::storage::LocationId;
 
 /// 留多少条已经结束的任务。
 pub const KEEP: usize = 500;
@@ -1090,7 +1093,6 @@ impl Tasks {
         Ok(tasks)
     }
 
-    /// 登记一个开始的任务。同一组的任务已经在进行时拒绝。
     /// 登记一个开始的任务（常驻进程的维护循环用）。同一组的任务在进行、或者有手动开始的排着
     /// 时拒绝。
     pub fn begin(&self, kind: Kind, origin: Origin) -> Result<Running, Busy> {
@@ -1133,15 +1135,82 @@ impl Tasks {
         Ok(result)
     }
 
+    /// 用户开始的任务都从这里交来，结果记进后台事件。`target` 是它针对什么。
+    pub fn start(
+        &self,
+        events: &Arc<Events>,
+        kind: Kind,
+        target: Option<&str>,
+        work: impl FnOnce(&mut dyn FnMut(usize, usize) -> bool) -> Result<Report, DataError>
+        + Send
+        + 'static,
+    ) -> Submitted {
+        let (events, about) = (events.clone(), target.map(String::from));
+        let job = move |task: &Task| {
+            let result = work(&mut |done, total| task.progress(done, total));
+            let label = kind.label(Origin::Manual);
+            events.push(match (&result, &about) {
+                // 测速的结果里没有说是在测速。
+                (Ok(r @ Report::SpeedTest(_)), Some(t)) => format!("测速 {t}：{}", r.message()),
+                (Ok(r), Some(t)) => format!("{t}：{}", r.message()),
+                (Ok(r), None) => r.message(),
+                (Err(e), Some(t)) => format!("{label} {t} 失败：{e}"),
+                (Err(e), None) => format!("{label}失败：{e}"),
+            });
+            result
+        };
+        self.submit(
+            kind,
+            Origin::Manual,
+            target.map(String::from),
+            Box::new(job),
+        )
+    }
+
+    /// 开始一次 [`execute`] 能做的任务。
+    pub fn start_maintenance(
+        &self,
+        layer: &Arc<DataLayer>,
+        events: &Arc<Events>,
+        kind: Kind,
+    ) -> Submitted {
+        let layer = layer.clone();
+        self.start(events, kind, None, move |p| execute(&layer, kind, p))
+    }
+
+    /// 照常修复一个存储位置：它没有暂停自动修复时拒绝。
+    pub fn start_resume_repair(
+        &self,
+        layer: &Arc<DataLayer>,
+        events: &Arc<Events>,
+        name: &str,
+    ) -> Result<Submitted, ControlError> {
+        let id = paused_location(layer, name)?;
+        let layer = layer.clone();
+        Ok(
+            self.start(events, Kind::ResumeRepair, Some(name), move |p| {
+                layer.resume_repair_with(id, p).map(Report::ResumeRepair)
+            }),
+        )
+    }
+
+    /// 不等存储位置 `name` 上线，直接删 `what` 说的那一批。
+    pub fn start_drop_waiting(
+        &self,
+        layer: &Arc<DataLayer>,
+        events: &Arc<Events>,
+        name: &str,
+        what: DropWaiting,
+    ) -> Submitted {
+        let layer = layer.clone();
+        self.start(events, Kind::DropWaiting, Some(name), move |p| {
+            layer.drop_waiting_with(&what, p).map(Report::DropWaiting)
+        })
+    }
+
     /// 交来一个手动开始的任务：同组没有在跑（也没有排着）的，马上在新线程里开始；否则排在
     /// 后面，同种、针对同一个对象、同样由谁发起的已经排着时并进那一次，返回那一次的编号。
-    pub fn submit(
-        &self,
-        kind: Kind,
-        origin: Origin,
-        target: Option<String>,
-        job: Job,
-    ) -> Submitted {
+    fn submit(&self, kind: Kind, origin: Origin, target: Option<String>, job: Job) -> Submitted {
         let mut st = lock(&self.state);
         if let Some(q) = st
             .queued
@@ -1434,6 +1503,15 @@ fn status(st: &State, id: u64) -> Status {
         Some(f) => Status::Finished(f.clone()),
         None => Status::Unknown,
     }
+}
+
+/// 名为 `name` 的存储位置，它要暂停着自动修复。
+pub fn paused_location(layer: &DataLayer, name: &str) -> Result<LocationId, ControlError> {
+    let id = locations::by_name(layer.meta(), name)?.id;
+    if !layer.repair_paused_at(id)? {
+        return Err(ControlError::NotNow(format!("{name} 没有暂停自动修复")));
+    }
+    Ok(id)
 }
 
 /// 执行一个任务：每处理一份之前调用 `progress(已处理的份数, 总数)`，它返回假时在下一个取消点停下。

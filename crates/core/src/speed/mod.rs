@@ -21,7 +21,7 @@ use crate::placement::{DesiredState, LocationInfo, Locations, ObservedState};
 use crate::reserve::size_text;
 use crate::storage::managed::ManagedStore;
 use crate::storage::{LocationId, ObjectId, ObjectStore, StorageError};
-use crate::tasks::{Kind, Origin, Report, Submitted, Tasks};
+use crate::tasks::{Kind, Report, Submitted, Tasks};
 
 // ---- 结果 ----
 
@@ -588,25 +588,9 @@ pub fn submit(
             "没有开始测 {name}：{q}。确认之后再开始"
         )));
     }
-    let (all, layer, live, events) = (tasks.clone(), layer.clone(), live.clone(), events.clone());
-    Ok(tasks.submit(
-        Kind::SpeedTest,
-        Origin::Manual,
-        Some(name.to_string()),
-        Box::new(move |task| {
-            let r = test_location(
-                &layer,
-                &live,
-                id,
-                &Options::default(),
-                &|| copying(&all),
-                &mut |done, total| task.progress(done, total),
-            );
-            events.push(match &r {
-                Ok(r) => format!("测速 {}：{}", r.location, r.message()),
-                Err(e) => format!("测速失败：{e}"),
-            });
-            r.map(Report::SpeedTest)
-        }),
-    ))
+    let (all, layer, live) = (tasks.clone(), layer.clone(), live.clone());
+    Ok(tasks.start(events, Kind::SpeedTest, Some(name), move |p| {
+        let copying = || copying(&all);
+        test_location(&layer, &live, id, &Options::default(), &copying, p).map(Report::SpeedTest)
+    }))
 }

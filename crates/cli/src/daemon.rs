@@ -12,6 +12,7 @@ use filestore_core::data::DataLayer;
 use filestore_core::locations::{AutoEvent, LiveLocations, Waiting};
 use filestore_core::meta::Meta;
 use filestore_core::storage::LocationId;
+use filestore_core::tasks::Kind;
 use filestore_web::MountFlags;
 
 use crate::blob::blob;
@@ -554,7 +555,6 @@ impl Service {
                 | MaintainCommand::Rewrite { wait }
                 | MaintainCommand::Compact { wait }),
             ) => {
-                use filestore_core::tasks::Kind;
                 let kind = match c {
                     MaintainCommand::Check { .. } => Kind::Check,
                     MaintainCommand::Reconcile { .. } => Kind::Reconcile,
@@ -602,40 +602,17 @@ impl Service {
                     layer, meta, &location, !no_cache, surplus, confirm, io.out,
                 )?;
                 let Some(what) = what else { return Ok(()) };
-                crate::commands::submit_and_wait(
-                    tasks,
-                    layer,
-                    meta,
-                    events,
-                    filestore_core::tasks::Kind::DropWaiting,
-                    Some(location),
-                    false,
-                    io.out,
-                    move |layer, progress| {
-                        let r = layer.drop_waiting_with(&what, progress)?;
-                        Ok(filestore_core::tasks::Report::DropWaiting(r))
-                    },
-                )
+                let s = tasks.start_drop_waiting(layer, events, &location, what);
+                crate::commands::follow_to_end(tasks, s, Kind::DropWaiting, io.out)
             }
             Command::Maintain(MaintainCommand::Quarantine(c)) => {
                 crate::commands::quarantine(layer, meta, c, io.out)
             }
             Command::Maintain(MaintainCommand::ResumeRepair { location }) => {
-                let id = crate::commands::paused_location(layer, meta, &location)?;
-                crate::commands::submit_and_wait(
-                    tasks,
-                    layer,
-                    meta,
-                    events,
-                    filestore_core::tasks::Kind::ResumeRepair,
-                    Some(location),
-                    false,
-                    io.out,
-                    move |layer, progress| {
-                        let r = layer.resume_repair_with(id, progress)?;
-                        Ok(filestore_core::tasks::Report::ResumeRepair(r))
-                    },
-                )
+                let s = tasks
+                    .start_resume_repair(layer, events, &location)
+                    .map_err(|e| e.to_string())?;
+                crate::commands::follow_to_end(tasks, s, Kind::ResumeRepair, io.out)
             }
             Command::Metadata(MetadataCommand::Snapshot { wait }) => {
                 crate::commands::run_in_daemon(
@@ -643,7 +620,7 @@ impl Service {
                     layer,
                     meta,
                     events,
-                    filestore_core::tasks::Kind::Snapshot,
+                    Kind::Snapshot,
                     wait.no_wait,
                     io.out,
                 )

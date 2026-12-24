@@ -6,7 +6,6 @@ use filestore_core::digest::Digest;
 use filestore_core::locations;
 use filestore_core::naming::path::files_of_blobs;
 use filestore_core::storage::LocationId;
-use filestore_core::tasks::{Kind, Origin, Report};
 
 use crate::http::{Request, Response};
 use crate::{R, Services, bad, counts, flag, fs_err, json, need_post, param};
@@ -138,8 +137,8 @@ pub(crate) fn waiting(svc: &Services, req: &Request) -> R {
 /// 编号。
 pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    let name = param(req, "location")?.to_string();
-    let location = locations::by_name(&svc.meta, &name).map_err(fs_err)?.id;
+    let name = param(req, "location")?;
+    let location = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
     // 界面上看得到各种勾法删完会怎样，带回的是整批的摘要。
     let shown = Digest::parse(param(req, "confirm")?)
         .ok_or_else(|| bad("confirm 要照抄 /api/waiting 给的"))?;
@@ -158,21 +157,8 @@ pub(crate) fn drop_waiting(svc: &Services, req: &Request) -> R {
     if batch != Some(shown) {
         return Err((409, CHANGED.into()));
     }
-    let (layer, events) = (svc.layer.clone(), svc.events.clone());
-    let submitted = svc.tasks.submit(
-        Kind::DropWaiting,
-        Origin::Manual,
-        Some(name.clone()),
-        Box::new(move |task| {
-            let result = layer
-                .drop_waiting_with(&what, &mut |done, total| task.progress(done, total))
-                .map(Report::DropWaiting);
-            events.push(match &result {
-                Ok(r) => format!("{name}：{}", r.message()),
-                Err(e) => format!("不等 {name} 直接删失败：{e}"),
-            });
-            result
-        }),
-    );
+    let submitted = svc
+        .tasks
+        .start_drop_waiting(&svc.layer, &svc.events, name, what);
     Ok(crate::tasks_api::submitted_json(submitted))
 }
