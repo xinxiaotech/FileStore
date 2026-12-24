@@ -3816,7 +3816,7 @@ fn copies_waiting_for_an_offline_location_are_listed_and_can_be_dropped() {
         }
     }
     cli(&db, &["fs", "policy", "--placement", "只要一"]);
-    let said = "2 个 object 的其他副本读不出来，多余的、到期的副本先留着（读不出来的：";
+    let said = "2 个 object 的其他副本读不出来，多余的、到期的副本和等着删的旧文件先留着（读不出来的：";
     until("读不出来的说得出来", &|| {
         cli(&db, &["maintain", "status"]).contains(said)
     });
