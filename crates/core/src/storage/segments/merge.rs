@@ -302,9 +302,12 @@ impl Engine {
             for slot in &inputs {
                 let input = &s.index.segments[slot];
                 sources.push(input.id);
-                // 它的来源还在盘上的，也写上：里面有同样的 object。
-                let from = input.sources.iter().flatten();
-                sources.extend(from.filter(|id| needs.present(id)));
+                // 它的来源有还在盘上的，全部写上：那里面有同样的 object，说它们删掉了的记录说的可能是中间的
+                // 哪一个，都要留到那个来源没有了为止。
+                let from = input.sources.as_deref().unwrap_or_default();
+                if from.iter().any(|id| needs.present(id)) {
+                    sources.extend(from);
+                }
             }
             sources.sort_unstable();
             sources.dedup();

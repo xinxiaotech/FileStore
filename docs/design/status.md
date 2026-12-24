@@ -59,7 +59,7 @@
   - **未做** 教程；网页上添加时只有一句说明，没有帮着选；超过五百万个 object 时提示占了多少内存；添加机械硬盘、exFAT 时提示可以选它。
   - **未做** macOS、Windows 上认出目录是经 FUSE 挂载的（只在 Linux 上拒绝）；页面和 `location status` 上说明有段文件读不出来、留着没有合并。
   - **差别** `max_object_size` 默认的上限 1 GiB，和本地目录一样；比一个段文件大的自己一个文件。
-  - **未验证** 机械硬盘（收益、合并对读写的影响、断电后从头读 1 GiB 要多久）：比较两种存法的程序 `cargo run --release -p filestore-core --example layouts -- <目录>` 只在一台虚拟机的系统盘上量过。真的断电、真的坏道没有试过，用模拟的盘测的（出错、断电、强行结束、停下随机地连着来，试过 180 万段）。exFAT、FAT32、NTFS、APFS、Btrfs、ZFS 上没有跑过；macOS、Windows 上只做过交叉编译检查。长时间运行、几百 GiB 的数据没有试过。
+  - **未验证** 机械硬盘（收益、合并对读写的影响、断电后从头读 1 GiB 要多久）：比较两种存法的程序 `cargo run --release -p filestore-core --example layouts -- <目录>` 只在一台虚拟机的系统盘上量过。真的断电、真的坏道没有试过，用模拟的盘测的（出错、断电、强行结束、停下随机地连着来，试过 150 万段）。exFAT、FAT32、NTFS、APFS、Btrfs、ZFS 上没有跑过；macOS、Windows 上只做过交叉编译检查。长时间运行、几百 GiB 的数据没有试过。
 - **外部驱动**：**部分** 命令行 `driver list|enable|disable|test`、`location add --driver`，网页接口 `/api/drivers`、`/api/drivers/info|enable|disable`，rclone 驱动（`crates/driver-rclone`）和 Python 例子（`drivers/example-dir`）都能用；网页上有驱动页（列出、启用、停用、谁在用、最近一次出错），添加存储位置的表单按说明文件生成。**未做** 网页上运行 `driver test`；驱动要用户处理时（登录过期等）的操作；导航上不提示有驱动要重新启用（用它的存储位置离线，在存储位置那里提醒）。
   - **未做** 命令行传密钥的安全办法（`-c 键=值` 会留在 shell 的历史和进程列表里；rclone 驱动不需要密钥）；元数据库里的配置没有加密；从快照恢复不能直接用外部驱动（要先把 `.location` 和 `metadata/` 复制到本机）；限制驱动能访问什么；`driver test` 模拟断网、断电，测两台机器之间的独占。
   - **差别** 停用只看给出的那个元数据库里的存储位置：同一个用户的另一个文件系统在用它时不会拒绝，那边正在运行的照常，下次启动时才失败。正在运行的驱动程序变了，要等下线再上线、或重启常驻进程才换成新的：驱动页在重新启用之前和刚启用时说明，之后不再提示。

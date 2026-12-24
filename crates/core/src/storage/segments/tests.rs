@@ -1023,6 +1023,50 @@ fn a_merged_file_stays_while_its_source_cannot_be_removed() {
     assert!(checked > 0);
 }
 
+/// 来源一直还在用（里面有合并出来的没有的），合并出来的又接着合并了几次：说到中间那几个的删除记录还要留着，
+/// 不然来源里同样的那些又出现。
+#[test]
+fn deletes_are_kept_while_the_first_source_of_a_chain_of_merges_is_there() {
+    let tuning = Tuning {
+        segment: 100_000,
+        records: 1000,
+        batch: 1 << 16,
+        ..small()
+    };
+    let open = |sim: &Sim| Engine::open(sim.files(), LOCATION, tuning.clone(), true).unwrap();
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    (0..100).for_each(|n| e.put(oid(n), &[n as u8; 400]).unwrap());
+    drop(e);
+    let mut sim = sim.power_cut(Unsynced::Lost, 1);
+    drop(open(&sim));
+    // 那边删掉了大半再合并，只把合并出来的拿过来。
+    let other = sim.copy();
+    let e = open(&other);
+    (0..60).for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+    merge_all(&e, MergeUrgency::Routine);
+    let (merged, _) = place(&e, 99);
+    drop(e);
+    assert_ne!(merged, sim.segments()[0]);
+    sim.write(&merged, other.read(&merged));
+    let source = sim.segments()[0].clone();
+    for gone in [60..85, 85..94, 94..98] {
+        let e = open(&sim);
+        gone.for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+        e.flush().unwrap();
+        drop(e);
+        // 写着删除记录的那个不再接着写，也可以合并。
+        sim = sim.power_cut(Unsynced::Lost, 1);
+        merge_all(&open(&sim), MergeUrgency::Routine);
+    }
+    assert!(sim.segments().contains(&source));
+    let e = open(&sim);
+    assert_gone(&e, 60..98);
+    (0..60)
+        .chain(98..100)
+        .for_each(|n| assert_eq!(e.get(oid(n), false).unwrap(), [n as u8; 400]));
+}
+
 /// 刚写进去的，要求从设备上读时每次都先从缓存里去掉。
 #[test]
 fn what_was_just_written_is_read_back_from_the_device() {
