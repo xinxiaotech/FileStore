@@ -702,6 +702,26 @@ pub(crate) fn start_daemon(
                             },
                         )
                     }
+                    Command::Maintain(MaintainCommand::Quarantine(c)) => {
+                        crate::commands::quarantine(&layer, &meta, c, io.out)
+                    }
+                    Command::Maintain(MaintainCommand::ResumeRepair { location }) => {
+                        let id = crate::commands::paused_location(&layer, &meta, &location)?;
+                        crate::commands::submit_and_wait(
+                            &tasks,
+                            &layer,
+                            &meta,
+                            &events,
+                            filestore_core::tasks::Kind::ResumeRepair,
+                            Some(location),
+                            false,
+                            io.out,
+                            move |layer, progress| {
+                                let r = layer.resume_repair_with(id, progress)?;
+                                Ok(filestore_core::tasks::Report::ResumeRepair(r))
+                            },
+                        )
+                    }
                     Command::Metadata(MetadataCommand::Snapshot { wait }) => {
                         crate::commands::run_in_daemon(
                             &tasks,

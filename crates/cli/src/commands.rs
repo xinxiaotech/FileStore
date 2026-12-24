@@ -53,6 +53,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                     | MaintainCommand::Rewrite { .. }
                     | MaintainCommand::Waiting
                     | MaintainCommand::DropWaiting { .. }
+                    | MaintainCommand::Quarantine(_)
+                    | MaintainCommand::ResumeRepair { .. }
             )
             | Command::Location(
                 LocationCommand::Set { dry_run: true, .. }
@@ -1925,7 +1927,11 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 writeln!(out, "{}", r.message()).map_err(|e| e.to_string())?;
             }
         }
-        MaintainCommand::Quarantine(c) => quarantine(db, c)?,
+        MaintainCommand::Quarantine(c) => {
+            // 补齐了没有要按接入的存储位置现算，所以和别的维护命令一样要接入存储位置。
+            let o = open_all(db, Need::Data)?;
+            quarantine(&o.layer, &o.meta, c, &mut std::io::stdout().lock())?;
+        }
         MaintainCommand::LiftRecoveryHold { yes } => {
             let meta = open_meta(db, true)?;
             let h = filestore_core::recovery::hold(&meta).map_err(|e| e.to_string())?;
@@ -1942,15 +1948,7 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
         MaintainCommand::ResumeRepair { location } => {
             let o = open_all(db, Need::Data)?;
-            let id = locations::list(&o.meta)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|l| l.name == location)
-                .map(|l| l.id)
-                .ok_or_else(|| format!("没有名为 {location} 的存储位置"))?;
-            if !o.layer.repair_paused_at(id).map_err(|e| e.to_string())? {
-                return Err(format!("{location} 没有暂停自动修复"));
-            }
+            let id = paused_location(&o.layer, &o.meta, &location)?;
             let r = o
                 .layer
                 .resume_repair_with(id, &mut |_, _| true)
@@ -1993,6 +1991,24 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// 名为 `name` 的存储位置，它要暂停着自动修复。
+pub(crate) fn paused_location(
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    name: &str,
+) -> Result<filestore_core::storage::LocationId, Failure> {
+    let id = locations::list(meta)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|l| l.name == name)
+        .map(|l| l.id)
+        .ok_or_else(|| format!("没有名为 {name} 的存储位置"))?;
+    if !layer.repair_paused_at(id).map_err(|e| e.to_string())? {
+        return Err(format!("{name} 没有暂停自动修复"));
+    }
+    Ok(id)
 }
 
 /// 检查发现有读不出来的数据时，命令失败。
@@ -2626,12 +2642,16 @@ fn elapsed(at: u64, now: u64) -> String {
     }
 }
 
-fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failure> {
+pub(crate) fn quarantine(
+    layer: &filestore_core::data::DataLayer,
+    meta: &Meta,
+    cmd: QuarantineCommand,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Failure> {
     use filestore_core::data::{QuarantineReason, QuarantineSelection, Refill};
     use filestore_core::storage::ObjectId;
-    // 补齐了没有要按接入的存储位置现算，所以和别的维护命令一样要接入存储位置。
-    let o = open_all(db, Need::Data)?;
-    let records = locations::list(&o.meta).map_err(|e| e.to_string())?;
+    let gone = |e: std::io::Error| e.to_string();
+    let records = locations::list(meta).map_err(|e| e.to_string())?;
     let name_of = |id| {
         records
             .iter()
@@ -2647,24 +2667,28 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
     };
     match cmd {
         QuarantineCommand::List => {
-            let list = o
-                .layer
+            let list = layer
                 .quarantined_replicas(QUARANTINE_LIST_LIMIT)
                 .map_err(|e| e.to_string())?;
             let t = &list.totals;
             if t.count == 0 {
-                println!("没有被隔离的副本。");
+                writeln!(out, "没有被隔离的副本。").map_err(gone)?;
                 return Ok(());
             }
-            println!(
-                "被隔离的副本 {} 份，文件占用 {} 字节；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
-                t.count, t.bytes, t.missing_count, t.blocked_count
-            );
+            writeln!(out, "被隔离的副本 {} 份，文件占用 {} 字节；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
+                t.count, t.bytes, t.missing_count, t.blocked_count).map_err(gone)?;
             for (id, at) in &t.by_location {
-                println!("  {}：{} 份，{} 字节", name_of(*id), at.count, at.bytes);
+                writeln!(
+                    out,
+                    "  {}：{} 份，{} 字节",
+                    name_of(*id),
+                    at.count,
+                    at.bytes
+                )
+                .map_err(gone)?;
             }
             let blobs: Vec<_> = list.copies.iter().filter_map(|q| q.blob).collect();
-            let files = filestore_core::naming::path::files_of_blobs(&o.meta, &blobs)
+            let files = filestore_core::naming::path::files_of_blobs(meta, &blobs)
                 .map_err(|e| e.to_string())?;
             for q in &list.copies {
                 let file = match q.blob.and_then(|b| files.get(&b)) {
@@ -2672,7 +2696,8 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     Some(f) => f.path.clone(),
                     None => "（没有文件指向它）".into(),
                 };
-                println!(
+                writeln!(
+                    out,
                     "{} {}  {}  {}  {}  {}",
                     q.object,
                     name_of(q.location),
@@ -2687,10 +2712,11 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     },
                     file,
                     format_args!("{}前隔离", elapsed(q.at, SystemClock.now().0))
-                );
+                )
+                .map_err(gone)?;
             }
             if t.count > list.copies.len() {
-                println!("还有 {} 份没有列出。", t.count - list.copies.len());
+                writeln!(out, "还有 {} 份没有列出。", t.count - list.copies.len()).map_err(gone)?;
             }
         }
         QuarantineCommand::Delete {
@@ -2705,8 +2731,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     let id = ObjectId::parse(&object)
                         .ok_or_else(|| format!("认不出的 object id：{object}"))?;
                     let loc = id_of(&location)?;
-                    let listed = o
-                        .layer
+                    let listed = layer
                         .quarantined_replicas(usize::MAX)
                         .map_err(|e| e.to_string())?;
                     if !listed
@@ -2723,8 +2748,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                 }
                 _ => {
                     let loc = on.as_deref().map(id_of).transpose()?;
-                    let t = o
-                        .layer
+                    let t = layer
                         .quarantined_replicas(0)
                         .map_err(|e| e.to_string())?
                         .totals;
@@ -2736,7 +2760,7 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                         None => (t.count, t.bytes),
                     };
                     if count == 0 {
-                        println!("没有被隔离的副本。");
+                        writeln!(out, "没有被隔离的副本。").map_err(gone)?;
                         return Ok(());
                     }
                     (
@@ -2756,22 +2780,25 @@ fn quarantine(db: &Option<PathBuf>, cmd: QuarantineCommand) -> Result<(), Failur
                     "会删除 {what}。删除后损坏的副本的文件交给待删除，过了宽限期删掉，之后找不回来；丢失的副本只删记录，之后把文件放回原处也不会自动认回，只有调和往那里补这个 object 时会核对它，内容对就沿用。确认要删就加上 --yes"
                 ));
             }
-            let done = o
-                .layer
+            let done = layer
                 .delete_quarantined(&which)
                 .map_err(|e| e.to_string())?;
-            println!(
+            writeln!(
+                out,
                 "已删除 {} 份被隔离的副本：{} 个文件（{} 字节）交给待删除，{} 份只删了记录",
                 done.count,
                 done.files,
                 done.bytes,
                 done.count - done.files
-            );
+            )
+            .map_err(gone)?;
             if done.kept > 0 {
-                println!(
+                writeln!(
+                    out,
                     "{} 份没有删：它们的 object 已经没有别的好副本，这一份是最后的指望",
                     done.kept
-                );
+                )
+                .map_err(gone)?;
             }
         }
     }

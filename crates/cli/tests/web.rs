@@ -1285,20 +1285,10 @@ fn commands_coexist_with_a_running_serve() {
         "{}",
         text(&o)
     );
-    // 其他会改动数据的命令不能转发，说明原因。
-    for args in [
-        &["location", "remove", "disk1"][..],
-        &["maintain", "quarantine", "list"],
-        &["maintain", "quarantine", "delete", "--all", "--yes"],
-    ] {
-        let o = run(args);
-        assert!(!o.status.success(), "{args:?}");
-        assert!(
-            text(&o).contains("serve 或 mount 正在使用"),
-            "{args:?}: {}",
-            text(&o)
-        );
-    }
+    // 移除存储位置不能转发，说明原因。
+    let o = run(&["location", "remove", "disk1"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("serve 或 mount 正在使用"), "{}", text(&o));
     // 查看后台任务：转给 serve 回答，列出网页上开始的任务和定期任务的安排。
     let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
     assert_eq!(c, 200);
@@ -2460,6 +2450,47 @@ fn files_under(dir: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// 服务运行时，检查叫人去运行的几条命令都转给它做，不拒绝。
+#[test]
+fn quarantine_and_resume_repair_work_while_serve_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _) = serve_two_copies(dir.path());
+    let db = dir.path().join("fs.db");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.arg("--db").arg(&db).args(args).stdin(Stdio::null());
+        let out = c.output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let local = dir.path().join("local.bin");
+    for i in 0..12 {
+        std::fs::write(&local, [i as u8; 500]).unwrap();
+        let (path, from) = (format!("/f{i}"), local.to_str().unwrap());
+        assert!(run(&["file", "put", &path, "--file", from]).0);
+    }
+    let (ok, s) = run(&["maintain", "quarantine", "list"]);
+    assert!(ok && s.contains("没有被隔离的副本"), "{s}");
+    std::fs::remove_dir_all(dir.path().join("d1").join("object")).unwrap();
+    let (ok, s) = run(&["maintain", "check"]);
+    assert!(ok && s.contains("maintain resume-repair d1"), "{s}");
+    for (name, why) in [("nope", "没有名为 nope"), ("d2", "d2 没有暂停自动修复")] {
+        let (ok, s) = run(&["maintain", "resume-repair", name]);
+        assert!(!ok && s.contains(why), "{s}");
+    }
+    let (ok, s) = run(&["maintain", "resume-repair", "d1"]);
+    assert!(ok && s.contains("处理 12 份暂缓修复的副本，隔离 12"), "{s}");
+    let (ok, s) = run(&["maintain", "quarantine", "list"]);
+    assert!(ok && s.contains("被隔离的副本 12 份"), "{s}");
+    let (ok, s) = run(&["maintain", "quarantine", "delete", "--all"]);
+    assert!(!ok && s.contains("加上 --yes"), "{s}");
+    let (ok, s) = run(&["maintain", "quarantine", "delete", "--all", "--yes"]);
+    assert!(ok && s.contains("已删除 12 份被隔离的副本"), "{s}");
 }
 
 #[test]
