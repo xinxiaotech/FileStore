@@ -27,7 +27,7 @@ export const localSegments: DriverInfo = {
   ...localDir,
   name: 'local-segments',
   title: '本地目录（合成大文件）',
-  description: '把 object 都接着写进本地目录下的少数几个大文件（段文件）：适合机械硬盘上的大量小文件和 exFAT 盘。坏一个文件丢得更多；删除之后要合并才腾出空间，现在还不会自动合并，只有整个用不着的段文件会删掉',
+  description: '把 object 都接着写进本地目录下的少数几个大文件（段文件）：适合机械硬盘上的大量小文件和 exFAT 盘。坏一个文件丢得更多；删掉的内容要等后台合并之后才腾出空间',
   settings: [
     ...localDir.settings,
     setting({ key: 'max_object_size', label: 'object 大小的上限（字节）', kind: 'number', help: '一个 object 最大能有多少。不填是 1 GiB，一般不用改' }),

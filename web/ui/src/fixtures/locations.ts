@@ -298,6 +298,35 @@ export const readOnly: LocationInfo[] = [
   },
 ]
 
+/** 合成大文件的盘：删掉了 212 GiB，还没有合并。 */
+export const segments: LocationInfo = {
+  ...seagate,
+  id: 'd93b…7a10',
+  name: '照片盘',
+  driver: 'local-segments',
+  tags: { media: 'hdd', disk: 'usb4' },
+  objectCount: 1_204_330,
+  bytes: 0.9 * TiB,
+  free: 2.2 * TiB,
+  onlyCopyBytes: 0,
+  onlyCopyFileCount: 0,
+  reclaimable: 212 * GiB,
+  merge: { running: false, freed: 0, remaining: 212 * GiB, problem: null },
+}
+/** 正在合并。 */
+export const segmentsMerging: LocationInfo = { ...segments, reclaimable: 134 * GiB, free: 2.28 * TiB, merge: { running: true, freed: 78 * GiB, remaining: 134 * GiB, problem: null } }
+/** 盘太满，抄都没地方抄。 */
+export const segmentsNoSpace: LocationInfo = {
+  ...segments,
+  bytes: 3.38 * TiB,
+  free: 0.4 * GiB,
+  reserve: 1.1 * GiB,
+  reserveFrom: 'merge',
+  merge: { running: false, freed: 0, remaining: 212 * GiB, problem: '空间不够：合并要先抄一份再删旧的，还要先腾出 640.0 MiB' },
+}
+/** 小文件很多：记着它们各在哪里要不少内存。 */
+export const segmentsMany: LocationInfo = { ...segments, objectCount: 9_640_000, bytes: 1.1 * TiB, reclaimable: 0, merge: { running: false, freed: 0, remaining: 0, problem: null } }
+
 /** 刚创建文件系统：一个存储位置都没有。 */
 export const none: LocationInfo[] = []
 

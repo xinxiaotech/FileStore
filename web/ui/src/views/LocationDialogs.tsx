@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from 'react'
 import { size } from '../format'
-import { defaultConfig, type DriverInfo, type DriverSetting } from '../model/driver'
+import { defaultConfig, LOCAL_CHOICES, type DriverInfo, type DriverSetting } from '../model/driver'
 import { CHECK_COST_NOTE, CHECK_OFF_NOTE, checkEveryDays, checkEveryText, daysToCheckEvery, drainOfflineText, namedByRequirement, type CheckEvery, type LocationInfo, type Uncounted } from '../model/location'
 import { losesData, type LocationPreview, type PreviewState } from '../model/locationPreview'
 import { tagsProblem, type Tag } from '../model/tag'
@@ -288,6 +288,28 @@ function SettingField({ s, value, onChange, onBrowse }: { s: DriverSetting; valu
   )
 }
 
+const SEGMENTS = 'local-segments'
+const LOCAL_DRIVERS = ['local-dir', SEGMENTS]
+
+/** 本机的目录用哪种存法：添加之后不能换，所以在这里帮着选。segments：现在选的是合成大文件的。 */
+function LocalChoice({ segments }: { segments: boolean }) {
+  return (
+    <>
+      {segments && <Note kind="warn"><b>坏一个文件丢得更多：</b>一个大文件里最多有约 1 GiB 的 object。重要的数据另放一份在别的盘上。</Note>}
+      <details>
+        <summary>本地目录有两种存法，用哪一种？</summary>
+        <table className="narrow" style={{ minWidth: 0, marginTop: 8 }}>
+          <thead><tr><th>情况</th><th>用</th><th>原因</th></tr></thead>
+          <tbody>
+            {LOCAL_CHOICES.map((c) => <tr key={c.when}><td data-label="情况">{c.when}</td><td data-label="用">{c.use}</td><td data-label="原因" className="muted">{c.why}</td></tr>)}
+          </tbody>
+        </table>
+        <p className="muted" style={{ margin: '8px 0 0' }}>添加之后不能换。要换就新加一个存储位置，把旧的排空过来。</p>
+      </details>
+    </>
+  )
+}
+
 /**
  * 添加存储位置：选驱动、填配置。配置项由驱动自己声明，表单按它生成；只列能用的驱动，notEnabled 是装着、还不能用的，说明到驱动页启用。
  * systemDisk：服务端判断目录在系统盘上时为真，显示提醒；目录改了会回调 onDir，由调用方重新判断。后端还没有这个判断时不给，在那里标“未实现”。只问本地目录。
@@ -332,6 +354,7 @@ export function AddLocationDialog(p: {
     >
       <AddSteps current={0} firstData={p.firstData} />
       <Select label="驱动" value={driver} options={p.drivers.map((x) => ({ value: x.name, label: x.title }))} onChange={setDriver} hint={d?.description} />
+      {LOCAL_DRIVERS.includes(driver) && LOCAL_DRIVERS.every((n) => p.drivers.some((x) => x.name === n)) && <LocalChoice segments={driver === SEGMENTS} />}
       {p.notEnabled && p.notEnabled.length > 0 && (
         <span className="muted">
           {`${p.notEnabled.join('、')} 装着，还没有启用。`}

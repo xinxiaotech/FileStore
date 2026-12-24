@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { NOW } from '../../fixtures/locations'
-import { periodicOff, periodicRunning, tasksBackend, tasksBackendQuarantined, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksPausedLimited, tasksQueued, tasksRecovered, tasksRecoveredWaiting } from '../../fixtures/tasks'
+import { periodicOff, periodicRunning, tasksBackend, tasksBackendQuarantined, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksMerging, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksPausedLimited, tasksQueued, tasksRecovered, tasksRecoveredWaiting } from '../../fixtures/tasks'
 import { unreadSeagate, unreadTooMany, waitingOnlyTogether, waitingTogether, waitingUsb } from '../../fixtures/waiting'
 import type { MaintainAction, TasksData } from '../../model/tasks'
 import { ReleaseRecoveryHoldDialog, TasksView } from '../../views/TasksView'
@@ -38,6 +38,7 @@ export default {
     { id: 'task-periodic-soon', title: '下一轮定期检查马上就到', desc: '不满一分钟的写“不到 1 分钟后”，前面不加“约”。', el: <TasksStory data={{ ...tasksBackend, periodic: { ...periodicRunning, running: undefined, nextAt: NOW + 30_000 } }} /> },
     { id: 'task-periodic-running', title: '一轮定期检查正在进行', desc: '定期检查的卡片说这一轮正在核对、下一轮在它结束之后，不说“已经到期”，也不把它正在读的当成下一轮要读的。', el: <TasksStory data={{ ...tasksBackend, running: [...(tasksBackend.running ?? []), { id: '12', name: '定期检查', desc: '服务按轮核对最后核对时间早于周期的副本，做完自动修复', percent: 36, state: '已核对 840 / 2,310 份副本', paused: false, cancellable: true }], periodic: periodicRunning }} /> },
     { id: 'task-running-check', title: '手动开始的检查做到一半', desc: '点了“检查”：它在后台跑，“后台任务”里有进度，可以取消（取消的检查不算“上次检查”）；“检查”按钮照常能点，再点会排在它后面。', el: <TasksStory data={tasksChecking} /> },
+    { id: 'task-merging', title: '正在合并大文件', desc: '进度按腾出的空间算；能暂停、限速、取消。', el: <TasksStory data={tasksMerging} /> },
     { id: 'task-paused-limited', title: '暂停和限速', desc: '调和暂停着（停在两份之间，点“继续”接着做），检查限速 20 MiB/s；回收只删东西，没有“限速”。全部暂停时按钮变成“全部继续”。', el: <TasksStory data={tasksPausedLimited} /> },
     { id: 'task-queued', title: '手动开始的任务在排队', desc: '检查在跑时又点了“检查”、又继续修复网盘：同组的任务同时只跑一个，它们排在后面，等它结束按先后开始，排着时可以取消；“检查”已经排着，按钮显示已排队（再点也只是并进那一次）。', el: <TasksStory data={tasksQueued} queuedActions={['check']} /> },
     { id: 'task-backend', title: '现在的后端：检查发现丢失', desc: '后端现在给得出的样子：手动开始的和服务自己发起的任务都列出，有进度、能取消，没在做的说下次什么时候做；检查做完自动修复（隔离了 2 份），一个 object 没有好副本，受影响的文件给不出；回收预览、加速模式、孤儿检查标“未实现”。没有被隔离的副本时不显示那一块。', el: <TasksStory data={tasksBackend} /> },

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, errorText, failText } from '../api'
-import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startBenchmark, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
+import { bringOnline, cancelDrain, drainLocation, forceRemoveLocation, getFsReserve, mergeLocation, removeLocation, renameLocation, setAutoOnline, setDesired, setLocationCheckEvery, setLocationReserve, setLocationTags, startBenchmark, tagsProblem, tagsQuery, toReserve, onlineRejected, type OnlineRejected, type Removed } from '../api/locations'
 import { cancelTask, getPeriodic, getTasks } from '../api/tasks'
 import { countedAgo } from '../format'
 import { getPolicy } from '../api/policy'
@@ -147,10 +147,10 @@ const BACK = {
 /** 从这个页面开始的测速：编号 → 存储位置的名字。记在页面之外，切到别的页面再回来仍然会报告结果。 */
 const benchmarks = new Map<number, string>()
 
-/** 正在测速时勤一点重读，看得到进度；这里开始的做完了，在页面顶部报告。 */
+/** 正在测速、合并时勤一点重读，看得到进度；这里开始的做完了，在页面顶部报告。 */
 function useBenchmarks() {
   const { locations, notify, reload } = useApp()
-  const running = locations.some((l) => l.benchmark?.running != null)
+  const running = locations.some((l) => l.benchmark?.running != null || l.merge?.running)
   const [started, setStarted] = useState(benchmarks.size)
   const waiting = running || started > 0
   useEffect(() => {
@@ -305,6 +305,8 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
           () => setAutoOnline(l.name, !l.autoOnline),
           l.autoOnline ? `“${l.name}”离线后不再自动上线：又能访问之后等你点“上线”。` : `“${l.name}”离线后会自动上线：又能访问、确认还是原来那块盘，过一会儿就恢复使用。`,
         )
+      case 'merge':
+        return void run(`合并“${l.name}”`, () => mergeLocation(l.name), `“${l.name}”开始合并，进度在它的详情和任务页里。`)
       case 'benchmark':
         // 占用流量的先问。
         return l.benchmark?.network ? show({ kind: 'benchmark', id: l.id }) : void benchmark(l, false)

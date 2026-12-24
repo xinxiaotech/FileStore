@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NoAnswer } from '../../api'
 import {
-  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionNotBackedUp, encryptionOldBackups, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
+  encryptionBehind, encryptionFailed, encryptionHeld, encryptionLeakEnding, encryptionLeakNewer, encryptionLeakStuck, encryptionLeaked, encryptionMissing, encryptionNever, encryptionNotBackedUp, encryptionOldBackups, encryptionOldContent, encryptionOldContentStuck, encryptionOn, encryptionPaused, encryptionPending, encryptionPlainLeft, encryptionProblem,
   encryptionQueued, encryptionReady, encryptionRewriting, encryptionStartedOver, encryptionTurningOff, encryptionWaiting, exampleKey, lostElsewhere,
 } from '../../fixtures/encryption'
 import type { EncryptionInfo } from '../../model/encryption'
@@ -47,6 +47,8 @@ export default {
     { id: 'enc-failed', title: '上一次没有做成', desc: '写明原因，之后会再试。', el: page(encryptionFailed) },
     { id: 'enc-held', title: '元数据库刚恢复', desc: '检查做完之前不重写。', el: page(encryptionHeld) },
     { id: 'enc-turning-off', title: '停用之后还没有换完', desc: '以前加密的在后台换成不加密的。', el: page(encryptionTurningOff) },
+    { id: 'enc-old-content', title: '删掉的旧内容还没有合并掉', desc: '合成大文件的盘：副本都换过来了，删掉的没有加密的旧内容还在大文件里，合并之后才没有。', el: page(encryptionOldContent) },
+    { id: 'enc-old-content-stuck', title: '有旧内容去不掉', desc: '有一个大文件读不出来，不能合并：一直说着，不说已经全部加密。', el: page(encryptionOldContentStuck) },
     { id: 'enc-pending', title: '新的主密钥准备了一半', desc: '还没有换上，可以接着做。', el: page(encryptionPending) },
     { id: 'enc-behind', title: '换了主密钥，有的离线', desc: '列出还要用旧主密钥打开的存储位置和手动备份，说清是上面的什么。', el: page(encryptionBehind) },
     { id: 'enc-old-backups', title: '换了主密钥，以前做过加密备份', desc: '备份要旧的那把才打得开；别的都不用它了。', el: page(encryptionOldBackups) },

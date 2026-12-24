@@ -6,7 +6,7 @@ const DAY = 24 * 3600_000
 const key: MasterKeyInfo = { id: '7c41e09ab25d6f1388e2a4c90b7d5e16', shortId: '7c41e09a', createdAt: NOW - 90 * DAY, confirmed: true, present: true }
 const nextKey: MasterKeyInfo = { id: 'd20f7a635be14c8996a01c3f47e8b25d', shortId: 'd20f7a63', createdAt: NOW - DAY, confirmed: false, present: true }
 
-const plain = (id: string, name: string): LocationEncryption => ({ id, name, encrypted: false, leftCount: 0, leftBytes: 0, behind: [], plainSnapshots: false, unchecked: false, unopened: [], plainQuarantined: 0, leaked: false, leakedQuarantined: 0 })
+const plain = (id: string, name: string): LocationEncryption => ({ id, name, encrypted: false, leftCount: 0, leftBytes: 0, behind: [], plainSnapshots: false, unchecked: false, unopened: [], plainQuarantined: 0, leaked: false, leakedQuarantined: 0, oldContent: null })
 const sealed = (id: string, name: string): LocationEncryption => ({ ...plain(id, name), encrypted: true })
 
 /** 还没有用过加密。 */
@@ -88,4 +88,12 @@ export const exampleKey: ExportedKey = {
   groups: ['7K3MX', 'Q0V8R', 'D2HWT', '9BNE4', 'XAF61', 'C8PJY', '5GTZ0', 'M4SKW', 'E7RQ2', 'V1HDN', '3YBX8', 'JT06P', 'W9FCM', 'K2AQ5'],
   fileName: 'filestore-master-key-7c41e09a.txt',
   fileText: '',
+}
+
+/** 副本都换过来了，删掉的旧内容还在大文件里，等着合并。 */
+export const encryptionOldContent: EncryptionInfo = { ...encryptionOn, locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), oldContent: { bytes: 61 * GiB, problem: null } }, sealed('3', '网盘')] }
+/** 有一个大文件读不出来，里面的旧内容去不掉。 */
+export const encryptionOldContentStuck: EncryptionInfo = {
+  ...encryptionOn,
+  locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), oldContent: { bytes: 0, problem: '段文件 00000012-9f3a61c07be2d458.seg 内容读不出来：输入输出错误，留着没有动' } }, sealed('3', '网盘')],
 }

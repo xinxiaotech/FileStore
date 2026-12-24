@@ -18,9 +18,9 @@ import { DeleteQuarantinedDialog, ReleaseRecoveryHoldDialog, PeriodicCheckDialog
 
 /**
  * 各任务在页面上的名字和一句说明；action 是页面上开始它的那个按钮，unit 是进度的说法。
- * auto 是常驻进程自己开始时的说明（every 是它多久做一次）。
+ * auto 是常驻进程自己开始时的说明（every 是它多久做一次）。kib：进度的单位是 KiB，写成大小。
  */
-const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string; auto?: (every: string) => string }> = {
+const TASKS: Record<MaintainTask, { name: string; desc: string; action?: MaintainAction; unit: (done: string, total: string) => string; auto?: (every: string) => string; kib?: boolean }> = {
   check: { name: '完整性检查', desc: '逐个副本读出并核对大小和校验和', action: 'check', unit: (d, t) => `已核对 ${d} / ${t} 份副本` },
   reconcile: {
     name: '调和',
@@ -44,10 +44,11 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   'delete-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
   'benchmark': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
   rewrite: { name: '重写副本', desc: '启用、停用加密或换了密钥之后，把以前写的副本一份份换过来；新的读回核对过，旧的才删', unit: (d, t) => `已处理 ${d} / ${t} 份副本` },
+  merge: { name: '合并', desc: '把大文件里还在用的抄进新的、删掉旧的，腾出删掉了、还占着的空间；抄完一个旧的才腾出它的空间', unit: (d, t) => `已腾出 ${d}，一共 ${t}`, kib: true },
   'resume-repair': { name: '继续修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 
-/** 任务在页面上的名字：继续修复、测速带上存储位置。 */
+/** 任务在页面上的名字：继续修复、测速、合并带上存储位置。 */
 const taskName = (task: MaintainTask, target?: string | null) => TASKS[task].name + (target ? ` ${target}` : '')
 
 /** 定期检查的卡片上要说明正在进行的那一轮：到期的份数里就有它正在读的。 */
@@ -60,13 +61,14 @@ const mine = startedHere
 function toRunning(t: RunningTaskInfo, scheduled: ScheduledTaskInfo[]): RunningTask {
   const about = TASKS[t.task]
   const every = scheduled.find((s) => s.task === t.task)?.every
+  const amount = (n: number) => (about.kib ? size(n * 1024) : n.toLocaleString())
   return {
     id: String(t.id),
     name: taskName(t.task, t.target),
     desc: t.origin === 'auto' && about.auto && every != null ? about.auto(span(every)) : about.desc,
     percent: t.total > 0 ? (t.done / t.total) * 100 : null,
     state: [
-      t.total > 0 ? about.unit(t.done.toLocaleString(), t.total.toLocaleString()) : `进行中，${dateTime(t.startedAt)} 开始`,
+      t.total > 0 ? about.unit(amount(t.done), amount(t.total)) : `进行中，${dateTime(t.startedAt)} 开始`,
       t.moved > 0 ? `已读写 ${size(t.moved)}` : null,
       t.limit != null ? `限速 ${size(t.limit)}/s` : null,
     ].filter(Boolean).join(' · '),

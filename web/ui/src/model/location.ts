@@ -11,8 +11,8 @@ export interface MatchedRequirement {
   hit: number[]
 }
 
-export type ReserveLayer = 'location' | 'global' | 'builtin'
-export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '和整个文件系统一样', builtin: '内置默认' }
+export type ReserveLayer = 'location' | 'global' | 'builtin' | 'merge'
+export const RESERVE_LAYER_LABEL: Record<ReserveLayer, string> = { location: '这个存储位置自己的设置', global: '和整个文件系统一样', builtin: '内置默认', merge: '合并要用的，比设置的多' }
 
 /** 定期检查的一层设置：周期（毫秒），或 'off'（不定期检查）。 */
 export type CheckEvery = number | 'off'
@@ -48,6 +48,13 @@ export type DesiredState = 'pending' | 'enabled' | 'read-only' | 'offline' | 'dr
 
 /** 系统观察到的实际状态。 */
 export type ObservedState = 'online' | 'confirming' | 'offline' | 'needs-action' | 'read-only' | 'degraded'
+
+export interface MergeInfo {
+  running: boolean
+  freed: number
+  remaining: number
+  problem: string | null
+}
 
 export interface LocationInfo {
   id: string
@@ -130,6 +137,13 @@ export interface LocationInfo {
   /** 这里的备用副本（凑不够保底份数时临时放在这里的副本）的份数和字节数；它们也算在 objectCount 和 bytes 里。没有时可以不给。 */
   fallbackReplicaCount?: number
   fallbackReplicaBytes?: number
+  /**
+   * 删掉了、还占着的字节数：把 object 合成大文件的驱动，删掉之后要合并才腾出空间。
+   * 删掉就腾出空间的驱动、离线的，没有这一项（不给或为 null）。
+   */
+  reclaimable?: number | null
+  /** 合并得怎样，和 reclaimable 一起给：正在合并没有；这一次已经腾出的、还要腾出的字节数；合并不了的原因。 */
+  merge?: MergeInfo | null
   /** 点名它的设置（副本要求和被哪里引用、备用存储位置），移除之前要先改掉；没有就是空，后端读不出设置时不给。 */
   namedBy?: string[]
   /** 有条目匹配到这个存储位置的副本要求；后端还没有时不给。 */
@@ -170,6 +184,8 @@ export type LocationAction =
   | 'toggle-auto-online'
   /** 启用或停用加密（现在加密就停用）。 */
   | 'toggle-encryption'
+  /** 合并大文件，把删掉了、还占着的腾出来。 */
+  | 'merge'
   | 'benchmark'
   | 'cancel-benchmark'
 
@@ -207,6 +223,7 @@ export const ACTION_LABEL: Record<LocationAction, string> = {
   'set-check-every': '设置定期检查',
   'toggle-auto-online': '打开或关掉自动上线',
   'toggle-encryption': '启用或停用加密',
+  merge: '现在就合并',
   'benchmark': '测速',
   'cancel-benchmark': '取消测速',
 }
@@ -232,12 +249,25 @@ export function reserveHit(l: LocationInfo): boolean {
 }
 
 /**
- * 一块盘的空间分成三段：这里存了多少（FileStore 的副本，压缩之后的）、其他占用、还剩（free）。
+ * 一块盘的空间分成几段：这里存了多少（FileStore 的副本，压缩之后的）、删掉了还占着（deleted，要合并才腾出来的，
+ * 别的驱动没有这一段，是 0）、其他占用、还剩（free）。
  * 等着删除的旧数据已经不算这里存的，删掉之前算在其他占用里。不知道剩余空间时（离线、驱动给不出）other 是 null；
  * 离线的即使给了 free，也是离线之前的，不用。
  */
-export function spaceUse(l: LocationInfo): { here: number; other: number | null; total: number | null } {
-  return { here: l.bytes, other: l.total != null && l.free != null && l.observed !== 'offline' ? Math.max(0, l.total - l.free - l.bytes) : null, total: l.total }
+export function spaceUse(l: LocationInfo): { here: number; deleted: number; other: number | null; total: number | null } {
+  const deleted = l.observed === 'offline' ? 0 : (l.reclaimable ?? 0)
+  return { here: l.bytes, deleted, other: l.total != null && l.free != null && l.observed !== 'offline' ? Math.max(0, l.total - l.free - l.bytes - deleted) : null, total: l.total }
+}
+
+/** 超过这么多个 object 时，说明合成大文件的驱动记着它们各在哪里要多少内存。 */
+const INDEX_WORTH_SAYING = 5_000_000
+/** 每个 object 大约要的内存（量出来的是 60 到 75 字节）。 */
+const INDEX_BYTES = 70
+
+/** 合成大文件的驱动把每个 object 在哪里都记在内存里：多到值得说时的一句话，别的返回 null。 */
+export function indexMemoryText(l: LocationInfo): string | null {
+  if (l.reclaimable == null || l.objectCount <= INDEX_WORTH_SAYING) return null
+  return `每个 object 在大文件里的什么地方都记在内存里：${l.objectCount.toLocaleString()} 个大约占 ${size(l.objectCount * INDEX_BYTES)} 内存（按每个约 ${INDEX_BYTES} 字节算）。`
 }
 
 /** 不知道还剩多少时的说明。 */
@@ -283,7 +313,7 @@ function writeBlockReason(l: LocationInfo): string | null {
   if (l.desired === 'read-only') return '已设为只读，不再放入新数据；已有数据照常可读。'
   if (l.desired === 'drained') return `正在排空，不再放入新数据${l.resumeDesired === 'read-only' ? '；取消排空后回到排空之前的只读' : ''}。`
   if (l.observed === 'read-only') return '设备本身是只读的。'
-  return reserveHit(l) ? '剩余空间到了保留空间，暂时不接收新数据。这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。' : null
+  return reserveHit(l) ? `剩余空间到了保留空间，暂时不接收新数据。${l.reclaimable ? `这里有 ${size(l.reclaimable)} 删掉了、还占着，合并之后腾出来。` : ''}这里有可淘汰的缓存副本时会淘汰它们，文件过了宽限期删掉、空间回升之后自动恢复；没有的话，要腾出空间，或者调低这个存储位置的保留空间（存储位置详情里“保留空间”旁的“设置”）。` : null
 }
 
 /** 现在访问不到（正在确认、离线、需要处理）时，说明为什么、怎样恢复；访问得到时返回 null。 */

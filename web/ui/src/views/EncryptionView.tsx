@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { dateTime, size } from '../format'
-import { canEncrypt, leftText, lostText, STILL_OLD_LABEL, type EncryptionInfo, type ExportedKey, type LocationEncryption, type LostKeys, type TypedGroup } from '../model/encryption'
+import { canEncrypt, leftText, lostText, oldContentSize, STILL_OLD_LABEL, type EncryptionInfo, type ExportedKey, type LocationEncryption, type LostKeys, type TypedGroup } from '../model/encryption'
 import { Bar, Card, Chip, Dialog, Field, Kv, Note, PageHead } from './parts'
 
 export interface EncryptionViewProps {
@@ -129,6 +129,7 @@ function StateChips({ l }: { l: LocationEncryption }) {
     <span className="row" style={{ gap: 6 }}>
       <Chip kind={l.encrypted ? 'ok' : 'mute'}>{l.encrypted ? '加密' : '不加密'}</Chip>
       {left && <Chip kind="info">{left}</Chip>}
+      {l.oldContent && <Chip kind="warn">{l.oldContent.problem ? '有去不掉的旧内容' : '还有删掉的旧内容'}</Chip>}
       {l.leaked && <Chip kind="warn">还没有换完</Chip>}
       {l.plainSnapshots && <Chip kind="warn">有没加密的旧快照</Chip>}
       {l.unchecked && <Chip kind="warn">还没有查过</Chip>}
@@ -182,7 +183,8 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
   const unopened = d.locations.filter((l) => l.unopened.length > 0)
   const quarantined = d.locations.filter((l) => l.plainQuarantined > 0).map((l) => l.name)
   const stuck = d.locations.filter((l) => l.leakedQuarantined > 0)
-  if (left === 0 && behind.length === 0 && plain.length === 0 && quarantined.length === 0 && unchecked.length === 0 && unopened.length === 0 && !d.leak && !running) return null
+  const old = d.locations.filter((l) => l.oldContent != null)
+  if (left === 0 && old.length === 0 && behind.length === 0 && plain.length === 0 && quarantined.length === 0 && unchecked.length === 0 && unopened.length === 0 && !d.leak && !running) return null
   const state = running
     ? running.paused ? '已暂停' : '正在换'
     : held ? '等恢复之后的检查做完' : queued ? '排着，等别的任务做完' : left > 0 ? '等着做' : null
@@ -213,6 +215,14 @@ function ProgressCard({ data: d, onOpenTasks }: EncryptionViewProps) {
           <Note key={l.id} kind="warn">
             {l.name} 上有打不开的密钥文件，没有动它：
             <ul style={{ margin: '4px 0 0', paddingLeft: 20 }}>{l.unopened.map((f) => <li key={f} style={{ overflowWrap: 'anywhere' }}>{f}</li>)}</ul>
+          </Note>
+        ))}
+        {old.map((l) => (
+          <Note key={l.id} kind="warn">
+            <b>{`${l.name} 上可能还有删掉了的旧内容（${oldContentSize(l.oldContent!)}）。`}</b>
+            {l.leaked ? '它们没有加密，或者用可能泄露了的密钥加密。' : '它们没有加密。'}
+            还留在大文件里，拿到那块盘的人直接看文件就找得到。
+            {l.oldContent!.problem ? `现在去不掉：${l.oldContent!.problem.replace(/。$/, '')}。` : '旧的都换过来、删掉、合并掉之后才没有，在后台自动做。'}
           </Note>
         ))}
         {plain.length > 0 && <Note kind="warn">{plain.join('、')} 上可能还有没加密的旧元数据库快照，里面有全部文件名。能写入时自动换成加密的。</Note>}

@@ -12,7 +12,7 @@ export default {
   order: 80,
   stories: [
     { id: 'dlg-add', title: '添加存储位置', desc: '内置的本地目录驱动。', bare: true, el: <AddLocationDialog drivers={[localDir, rclone]} initialConfig={{ path: '/mnt/new-disk' }} systemDisk onCancel={noop} onNext={noop} onBrowse={noop} /> },
-    { id: 'dlg-add-segments', title: '添加存储位置：合成大文件', desc: '另一个内置驱动，多两项可以不填的。', bare: true, el: <AddLocationDialog drivers={[localDir, localSegments, rclone]} initialDriver="local-segments" initialConfig={{ path: '/mnt/new-disk' }} onCancel={noop} onNext={noop} onBrowse={noop} /> },
+    { id: 'dlg-add-segments', title: '添加存储位置：合成大文件', desc: '另一个内置驱动，多两项可以不填的。先说坏一个文件丢得更多；两种存法怎么选列成一张表，点开看。', bare: true, el: <AddLocationDialog drivers={[localDir, localSegments, rclone]} initialDriver="local-segments" initialConfig={{ path: '/mnt/new-disk' }} onCancel={noop} onNext={noop} onBrowse={noop} /> },
     { id: 'dlg-add-external', title: '添加存储位置：外部驱动', desc: '表单按驱动的说明文件生成；经过网络的默认加密；说明占流量。', bare: true, el: <AddLocationDialog drivers={[localDir, rclone]} initialDriver="rclone" initialConfig={{ remote: '网盘', path: 'filestore' }} onCancel={noop} onNext={noop} onBrowse={noop} /> },
     { id: 'dlg-add-external-plain', title: '添加存储位置：外部驱动，不加密', desc: '经过网络的默认勾上加密；去掉时说明驱动看得到全部数据。', bare: true, el: <AddLocationDialog drivers={[localDir, rclone]} initialDriver="rclone" initialEncrypt={false} initialConfig={{ remote: '网盘', path: 'filestore' }} onCancel={noop} onNext={noop} onBrowse={noop} /> },
     { id: 'dlg-add-encrypt-first', title: '添加存储位置：第一次用加密', desc: '说明下一步先备份主密钥。', bare: true, el: <AddLocationDialog drivers={[localDir]} initialEncrypt needsBackup initialConfig={{ path: '/mnt/new-disk' }} onCancel={noop} onNext={noop} onBrowse={noop} /> },
