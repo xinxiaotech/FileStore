@@ -461,6 +461,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let removed = if force {
                 // 会读不到多少总要先说出来，算不出来就不移除。能走到这里说明没有常驻进程。
                 let o = open_all(db, Need::Report)?;
+                locations::by_name(&o.meta, &name).map_err(|e| e.to_string())?;
                 let shown = preview_here(&o, &name, &[LocationChange::Remove])
                     .map_err(|e| format!("没有移除 {name}：算不出会读不到多少数据（{e}）"))?;
                 let view = o.layer.location_view();
