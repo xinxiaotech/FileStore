@@ -11,7 +11,7 @@ use filestore_web::MountFlags;
 use crate::check_cmd::check;
 use crate::cli::*;
 use crate::client::{forward, running_daemon};
-use crate::daemon::DaemonLock;
+use crate::daemon_lock::DaemonLock;
 use crate::fs_cmd::fs;
 use crate::location_cmd::location;
 use crate::maintain_cmd::maintain;

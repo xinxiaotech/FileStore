@@ -10,7 +10,7 @@ use filestore_core::reserve::size_text;
 use filestore_core::snapshot::readable_time;
 
 use crate::cli::*;
-use crate::daemon::DaemonLock;
+use crate::daemon_lock::DaemonLock;
 use crate::open::*;
 use crate::time_text::{ago, length};
 
@@ -215,8 +215,8 @@ fn lock_for_recovery(
         return Err(format!("{} 已存在，不覆盖", target.display()));
     }
     // 先看常驻进程：它还开着的话，旁边的 WAL 也还在用，不能叫用户挪走。
-    if crate::daemon::held(target) {
-        return Err(crate::daemon::still_held(target));
+    if crate::daemon_lock::held(target) {
+        return Err(crate::daemon_lock::still_held(target));
     }
     filestore_core::recovery::refuse_leftovers(target)?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::cli::*;
-use crate::daemon::held;
+use crate::daemon_lock::held;
 use crate::{files, remote};
 
 /// 常驻进程在运行时，返回它的连接信息。靠 `.daemon` 锁判断有没有，连接信息只是线索。元数据库的文件

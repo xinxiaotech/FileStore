@@ -3,8 +3,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::cli::Failure;
-
 use filestore_core::clock::{Clock, SystemClock};
 use filestore_core::data::{DataLayer, Options};
 use filestore_core::locations;
@@ -13,6 +11,8 @@ use filestore_core::naming::TagPolicy;
 use filestore_core::placement::Locations as _;
 use filestore_core::policy_store::StoredFallback;
 use filestore_core::storage::DriverSource;
+
+use crate::cli::Failure;
 
 /// 新建元数据库并定下 tile 大小。根目录属于 `owner`；不指定时是当前用户（刚建出的元数据库文件的属主）。
 /// `name` 是文件系统名称，只用来显示，可以不起。
@@ -25,8 +25,8 @@ pub(crate) fn create_fs(
     if db.exists() {
         return Err(format!("{} 已经存在", db.display()));
     }
-    if crate::daemon::held(db) {
-        return Err(crate::daemon::still_held(db));
+    if crate::daemon_lock::held(db) {
+        return Err(crate::daemon_lock::still_held(db));
     }
     // 旁边留着 WAL：这里原来有一个元数据库，新建的会把它冲掉。
     filestore_core::recovery::refuse_leftovers(db)?;
@@ -59,8 +59,8 @@ pub(crate) fn open_meta(db: &Option<PathBuf>, must_exist: bool) -> Result<Arc<Me
         .as_ref()
         .ok_or("请用 --db 或环境变量 FILESTORE_DB 指定元数据库")?;
     if must_exist && !path.exists() {
-        if crate::daemon::held(path) {
-            return Err(crate::daemon::still_held(path));
+        if crate::daemon_lock::held(path) {
+            return Err(crate::daemon_lock::still_held(path));
         }
         return Err(format!("{} 不存在，先用 fs create 创建", path.display()));
     }
