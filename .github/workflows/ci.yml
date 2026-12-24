@@ -68,6 +68,10 @@ jobs:
       # Windows 的挂载在下面单独的任务里测，这里不依赖 WinFsp。
       - if: runner.os == 'Windows'
         run: cargo test --workspace --exclude filestore-fuse --exclude filestore-winfsp --no-fail-fast
+        # 临时目录默认在系统盘上，那里落盘很慢，测试要多花许多倍的时间；工作目录所在的盘快得多。
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
       - if: runner.os == 'macOS'
         run: cargo test --workspace --no-fail-fast
 

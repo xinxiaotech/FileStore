@@ -20,7 +20,7 @@ use crate::Services;
 
 /// 数了多久，之后这么多倍的时间里还用它。
 const REUSE: u32 = 5;
-/// 数得比这快的不留着：下一次请求重新数。
+/// 数得比这快的不留着：下一次请求重新数（[`State::quick`]）。
 const QUICK: Duration = Duration::from_millis(200);
 /// 已经有上一次的时，请求最多等这么久。
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -41,9 +41,10 @@ impl<T> Counted<T> {
     }
 
     /// 从 `asked` 开始等的请求，要 `key` 这种情形的数，现在能不能用它。`fresh`：只要那之后开始数的。
-    fn usable(&self, key: &str, asked: Instant, fresh: bool) -> bool {
+    /// `quick`：数得比这快的，只给那之前就在等的。
+    fn usable(&self, key: &str, asked: Instant, fresh: bool, quick: Duration) -> bool {
         let took = self.ended - self.began;
-        let reusable = !fresh && took >= QUICK && self.ended.elapsed() < took * REUSE;
+        let reusable = !fresh && took >= quick && self.ended.elapsed() < took * REUSE;
         self.is_of(key) && (self.began >= asked || reusable)
     }
 }
@@ -53,6 +54,8 @@ struct State<T> {
     running: bool,
     /// 数失败了多少次。
     failed: u64,
+    /// 数得比这快的不留着。
+    quick: Duration,
 }
 
 /// 一种数。
@@ -64,6 +67,7 @@ impl<T> Default for Counts<T> {
             last: None,
             running: false,
             failed: 0,
+            quick: QUICK,
         };
         Self(Arc::new((Mutex::new(state), Condvar::new())))
     }
@@ -104,7 +108,11 @@ impl<T: Send + Sync + 'static> Counts<T> {
         let mut st = lock(state);
         let failed = st.failed;
         loop {
-            if let Some(last) = st.last.as_ref().filter(|l| l.usable(key, asked, fresh)) {
+            if let Some(last) = st
+                .last
+                .as_ref()
+                .filter(|l| l.usable(key, asked, fresh, st.quick))
+            {
                 return Some(last.clone());
             }
             if st.failed != failed {
@@ -322,6 +330,8 @@ mod tests {
     #[test]
     fn a_request_gets_the_last_counts_while_new_ones_are_made_once() {
         let s = Slow::new();
+        // 机器慢时下面的等待本身就会超过 `QUICK`：这里怎么慢都算数得快的。
+        s.counts.0.0.lock().unwrap().quick = Duration::MAX;
         s.open.send(true).unwrap();
         assert_eq!(s.get("a", None), Some(1));
         // 正在数，还没有数完：给上一次的，不另外再数。
