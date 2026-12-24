@@ -6,7 +6,7 @@ use filestore_core::locations;
 use filestore_core::tasks::{Kind, NotRunning, Origin, Status, Submitted, execute};
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, flag, json, need_post, ok, param};
+use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
 
 /// 能从任务接口开始的任务。照常修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
 /// 核对只由常驻进程发起；对已有文件应用新文件规则要先列出改动、带着挑选开始，走
@@ -85,7 +85,7 @@ pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
         None => None,
         Some(name) => Some(
             locations::list(&svc.meta)
-                .map_err(|e| (500, e.to_string()))?
+                .map_err(fs_err)?
                 .into_iter()
                 .find(|l| l.name == *name)
                 .map(|l| l.id)
@@ -95,12 +95,7 @@ pub(crate) fn delete_now(svc: &Services, req: &Request) -> R {
     let until: u64 = param(req, "until")?
         .parse()
         .map_err(|_| bad("until 要是毫秒时间戳"))?;
-    svc.layer
-        .end_grace_now(only, Some(until))
-        .map_err(|e| match e {
-            filestore_core::data::DataError::Invalid(m) => (409, m),
-            e => (500, e.to_string()),
-        })?;
+    svc.layer.end_grace_now(only, Some(until)).map_err(fs_err)?;
     Ok(submitted_json(submit(svc, Kind::Reclaim, Origin::Manual)))
 }
 
@@ -143,16 +138,13 @@ pub(crate) fn limit(svc: &Services, req: &Request) -> R {
         .map_err(|_| bad("bytes 要是非负整数（每秒字节数，0 是不限）"))?;
     svc.tasks
         .set_limit(kind, Some(bytes).filter(|&b| b > 0))
-        .map_err(|e| match e {
-            filestore_core::data::DataError::Invalid(m) => bad(m),
-            e => (500, e.to_string()),
-        })?;
+        .map_err(fs_err)?;
     Ok(ok())
 }
 
 /// 上一次做完的整体检查的结果（JSON），没有做完过是 `null`；任务页和整体状态都用它。
 pub(crate) fn last_check_json(svc: &Services) -> Result<String, (u16, String)> {
-    let last = svc.layer.last_check().map_err(|e| (500, e.to_string()))?;
+    let last = svc.layer.last_check().map_err(fs_err)?;
     check_json(svc, last)
 }
 
@@ -162,7 +154,7 @@ pub(crate) fn check_json(
     last: Option<filestore_core::data::LastCheck>,
 ) -> Result<String, (u16, String)> {
     let names: std::collections::HashMap<_, _> = locations::list(&svc.meta)
-        .map_err(|e| (500, e.to_string()))?
+        .map_err(fs_err)?
         .into_iter()
         .map(|l| (l.id, l.name))
         .collect();
@@ -286,7 +278,7 @@ pub(crate) fn list(svc: &Services) -> R {
                 "pending_delete_count",
                 svc.layer
                     .pending_delete_count()
-                    .map_err(|e| (500, e.to_string()))?
+                    .map_err(fs_err)?
                     .to_string(),
             ),
             ("last_check", last_check),

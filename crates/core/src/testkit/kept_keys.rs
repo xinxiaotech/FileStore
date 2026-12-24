@@ -259,7 +259,7 @@ fn a_key_nothing_needs_does_not_keep_a_location_out() {
         if encrypted_in_backup {
             // 写入用的那把打不开，不能接入：说得出怎么办，照着做就行。
             let why = w.r().problems[0].1.clone();
-            assert!(why.contains("停用"), "{why}");
+            assert!(why.text.contains("停用"), "{why:?}");
             encryption::set_encrypted(&w.r().layer, "a", false).unwrap();
             w.start();
         }
@@ -408,7 +408,7 @@ fn a_location_that_was_not_checked_is_only_removed_by_force() {
     let meta = &w.r().meta;
     crate::locations::set_desired(meta, "a", crate::placement::DesiredState::Offline).unwrap();
     let e = crate::locations::remove(meta, "a", false).unwrap_err();
-    assert!(e.0.contains("查过"), "{e}");
+    assert!(e.to_string().contains("查过"), "{e}");
     crate::locations::remove(meta, "a", true).unwrap();
 }
 
@@ -1184,7 +1184,7 @@ fn encryption_starts_over_when_the_master_key_is_lost() {
     let old_file = key_files(&w, "a").pop().unwrap();
     new_machine(&mut w, &[]);
     assert!(
-        w.r().problems[0].1.contains("--lost"),
+        w.r().problems[0].1.text.contains("--lost"),
         "{:?}",
         w.r().problems
     );

@@ -435,7 +435,24 @@ fn browse_upload_download_delete_and_guard_rails() {
         let url = format!("/api/location/desired?name=d2&desired={d}");
         http(&addr, "POST", &url, &[X], b"").0
     };
-    assert_eq!((set("drained"), set("pending")), (400, 400));
+    assert_eq!((set("drained"), set("pending")), (409, 400));
+    // 没有这个存储位置：不论做什么都是 404。
+    for what in [
+        "desired?desired=enabled&",
+        "desired?desired=drained&",
+        "cancel-drain?",
+        "online?",
+        "remove?",
+        "tags?tags=a%3Db&",
+        "rename?new_name=x&",
+        "reserve?bytes=1&",
+        "auto-online?state=on&",
+        "speed-test?",
+        "encryption?to=off&",
+    ] {
+        let url = format!("/api/location/{what}name=nope");
+        assert_eq!(http(&addr, "POST", &url, &[X], b"").0, 404, "{what}");
+    }
     assert_eq!((set("enabled"), desired("d2")), (200, "enabled".into()));
     let disk3 = dir.path().join("disk3");
     std::fs::create_dir(&disk3).unwrap();
@@ -472,7 +489,7 @@ fn browse_upload_download_delete_and_guard_rails() {
             b""
         )
         .0,
-        400
+        409
     );
     assert_eq!(
         http(
@@ -494,7 +511,7 @@ fn browse_upload_download_delete_and_guard_rails() {
             b""
         )
         .0,
-        400
+        409
     );
     // 使用中的不能直接移除。先排空再改放置设置：下面要求两份，它还在用的话，常驻进程随时会往这里
     // 复制，而别处放不下第二份，就排不空了。
@@ -3428,7 +3445,7 @@ fn a_lost_location_comes_back_when_brought_online_or_by_itself_and_its_marker_is
         "{l}"
     );
     assert!(!l.contains("身份标记不符"), "{l}");
-    assert_eq!(post("/api/location/online?name=nope").0, 409);
+    assert_eq!(post("/api/location/online?name=nope").0, 404);
     // 只读时下线：记着只读。命令行的上线转给运行中的服务，上线后回到只读。
     assert_eq!(
         post("/api/location/desired?name=d1&desired=read-only").0,
@@ -3908,7 +3925,7 @@ fn speed_tests_run_as_tasks_and_leave_only_a_result() {
     assert_eq!(call("POST", start, &[]).0, 403);
     assert_eq!(call("GET", start, &[]).0, 405);
     let (code, e) = call("POST", "/api/location/speed-test?name=no", &[X]);
-    assert!(code == 409 && e.contains("没有名为 no"), "{e}");
+    assert!(code == 404 && e.contains("没有名为 no"), "{e}");
     let (code, e) = call("POST", "/api/tasks/start?task=speed-test", &[X]);
     assert!(code == 400 && e.contains("/api/location/speed-test"), "{e}");
     let (code, e) = call("POST", "/api/tasks/limit?task=speed-test&bytes=1", &[X]);

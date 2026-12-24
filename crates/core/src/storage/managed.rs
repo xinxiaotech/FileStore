@@ -610,7 +610,8 @@ impl Shared {
             Err(
                 e @ (StorageError::Unavailable
                 | StorageError::Transient(_)
-                | StorageError::NeedsAttention(_)),
+                | StorageError::NeedsAttention(_)
+                | StorageError::Busy(_)),
             ) => {
                 let mut suspicious = false;
                 self.update(|h| {

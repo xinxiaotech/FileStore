@@ -872,7 +872,7 @@ fn lock_for(meta: &Meta) -> Result<Option<Lock>, DataError> {
         return Ok(None);
     };
     let secret = meta.master(id).map_err(|e| {
-        DataError::Invalid(match e {
+        DataError::NotNow(match e {
             crate::keys::KeyError::NoMaster(id) => format!(
                 "元数据库快照和备份要用主密钥加密，这台机器上没有它（编号 {}）：先导入它的备份（key import，或者网页的“加密”页）",
                 id.short()
@@ -990,11 +990,11 @@ pub fn take_with(
     let fail = |mut report: SnapshotReport, e: String| {
         report.error = Some(e.clone());
         record(meta, &report);
-        Err(DataError::Invalid(format!("没有取成：{e}")))
+        Err(DataError::NotNow(format!("没有取成：{e}")))
     };
     let mut locations = layer.location_view();
     if locations.is_empty() {
-        return Err(DataError::Invalid(
+        return Err(DataError::NotNow(
             "还没有存储位置，没有地方放：先添加存储位置".into(),
         ));
     }
@@ -1013,7 +1013,7 @@ pub fn take_with(
                 .push((l.name.clone(), why.unwrap_or_default()));
         }
         record(meta, &report);
-        return Err(DataError::Invalid(report.failure()));
+        return Err(DataError::NotNow(report.failure()));
     }
     if !progress(0, total) {
         report.cancelled = true;
@@ -1178,7 +1178,7 @@ pub fn take_with(
     if report.ok() || report.cancelled {
         Ok(report)
     } else {
-        Err(DataError::Invalid(report.failure()))
+        Err(DataError::NotNow(report.failure()))
     }
 }
 

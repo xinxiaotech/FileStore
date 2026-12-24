@@ -17,6 +17,8 @@ pub enum StorageError {
     ReadOnly,
     /// 需要用户介入，例如无权限、网盘登录过期。
     NeedsAttention(String),
+    /// 正被另一个实例占用，接入不了。内容是驱动说的原因，可以是空的。
+    Busy(String),
     /// 身份标记与存储位置记录不一致。
     IdentityMismatch,
     /// 本进程自己的问题，和存储位置无关，例如打开的文件太多。
@@ -37,6 +39,8 @@ impl fmt::Display for StorageError {
             Self::NoSpace => write!(f, "空间不足"),
             Self::ReadOnly => write!(f, "只读"),
             Self::NeedsAttention(m) => write!(f, "需要处理：{m}"),
+            Self::Busy(m) if m.is_empty() => write!(f, "目录已被另一个实例占用"),
+            Self::Busy(m) => write!(f, "目录已被另一个实例占用：{m}"),
             Self::IdentityMismatch => write!(
                 f,
                 "身份标记不符：目录里现在不是这个存储位置（盘被拔掉、换掉，或者没有挂载）"

@@ -478,7 +478,7 @@ impl LocalStore {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
-                return Err(StorageError::NeedsAttention(super::BUSY.into()));
+                return Err(StorageError::Busy(String::new()));
             }
             Err(fs::TryLockError::Error(e)) => return Err(classify(&e)),
         }
@@ -1105,10 +1105,7 @@ mod tests {
         let first = open(dir.path(), &[]).unwrap();
         first.init(lid(1)).unwrap();
         let second = open(dir.path(), &[]).unwrap();
-        assert!(matches!(
-            second.claim(lid(1)),
-            Err(StorageError::NeedsAttention(_))
-        ));
+        assert!(matches!(second.claim(lid(1)), Err(StorageError::Busy(_))));
         first.close().unwrap();
         second.claim(lid(1)).unwrap();
     }

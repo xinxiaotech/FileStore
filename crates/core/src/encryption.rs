@@ -145,7 +145,7 @@ fn attached(
     ),
     KeyError,
 > {
-    let r = record(layer.meta(), name)?;
+    let r = crate::locations::by_name(layer.meta(), name)?;
     let online = layer
         .location_view()
         .into_iter()
@@ -158,18 +158,10 @@ fn attached(
     }
 }
 
-fn record(meta: &Meta, name: &str) -> Result<crate::locations::LocationRecord, KeyError> {
-    crate::locations::list(meta)
-        .map_err(|e| KeyError::Other(e.to_string()))?
-        .into_iter()
-        .find(|r| r.name == name)
-        .ok_or_else(|| KeyError::Other(format!("没有名为 {name} 的存储位置")))
-}
-
 /// 启用或停用一个存储位置的加密。改了返回真。
 pub fn set_encrypted(layer: &DataLayer, name: &str, on: bool) -> Result<bool, KeyError> {
     let meta = layer.meta();
-    let r = record(meta, name)?;
+    let r = crate::locations::by_name(meta, name)?;
     if r.encrypted() == on {
         return Ok(false);
     }
@@ -436,7 +428,7 @@ fn confirmed(pending: Option<MasterInfo>) -> Result<KeyId, KeyError> {
 
 /// 怀疑泄露要给每个加密的存储位置换新的数据密钥：换不了的先说，不能标了泄露又接着用泄露了的写。
 fn no_room_for_new_keys(meta: &Meta) -> Result<(), KeyError> {
-    let records = crate::locations::list(meta).map_err(|e| KeyError::Other(e.to_string()))?;
+    let records = crate::locations::list(meta)?;
     let mut full = Vec::new();
     for r in records.into_iter().filter(|r| r.encrypted()) {
         if meta.with(|c| Ok(keys::data_keys(c, r.id)?.len()))? >= file::MAX_KEYS {
@@ -519,7 +511,7 @@ fn summed<'a>(
 
 /// 旧主密钥还有什么用得上；没有换过主密钥时没有。
 pub fn old_master_use(meta: &Meta) -> Result<OldMasterUse, DataError> {
-    let records = crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))?;
+    let records = crate::locations::list(meta)?;
     let snapshots = crate::snapshot::all_placed(meta)?;
     let backups = crate::snapshot::encrypted_backups(meta)?;
     let taking = crate::snapshot::taking_with(meta)?;
@@ -655,7 +647,7 @@ fn finish_leak(meta: &Meta) -> Result<(), DataError> {
 /// 旧快照（用旧主密钥锁着的、没有加密的）还没有换掉的存储位置：待启用的没有放过，不算。
 fn snapshots_left(meta: &Meta) -> Result<Vec<String>, DataError> {
     let mut out = Vec::new();
-    for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
+    for r in crate::locations::list(meta)? {
         if r.desired != DesiredState::Pending && crate::snapshot::wants_replacing(meta, r.id)? {
             out.push(r.name);
         }
@@ -734,7 +726,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
         meta.with(|c| Ok((keys::in_use(c)?, crate::unchecked::all_in(c)?)))?;
     let placed = crate::snapshot::all_placed(meta)?;
     let mut locations = Vec::new();
-    for r in crate::locations::list(meta).map_err(|e| DataError::Meta(e.to_string()))? {
+    for r in crate::locations::list(meta)? {
         // 数的时候别的操作照常。
         let (left, leaked, plain_quarantined, leaked_quarantined) = meta.read(|c| {
             let left = crate::data::rewrite::stale_copies(c, r.id, &unopened)?;
@@ -821,7 +813,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
 
 /// 停用它的加密之后，就没有加密的存储位置了：元数据库快照随后也不加密。
 pub fn is_last_encrypted(layer: &DataLayer, name: &str) -> Result<bool, DataError> {
-    let all = crate::locations::list(layer.meta()).map_err(|e| DataError::Meta(e.to_string()))?;
+    let all = crate::locations::list(layer.meta())?;
     let mut on = all.into_iter().filter(|l| l.encrypted());
     Ok(on.next().is_some_and(|l| l.name == name) && on.next().is_none())
 }

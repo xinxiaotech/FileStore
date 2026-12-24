@@ -8,7 +8,9 @@ use filestore_core::data::{
 };
 use filestore_core::locations;
 use filestore_core::naming::path::{parent_of, resolve};
-use filestore_core::naming::{Attr, Ctx, Entry, Fs, Ino, Kind, RenameFlags, RuleTag, TagOrigin};
+use filestore_core::naming::{
+    Attr, Ctx, Entry, Fs, FsError, Ino, Kind, RenameFlags, RuleTag, TagOrigin,
+};
 use filestore_core::placement::{Count, LocationNames};
 use filestore_core::storage::LocationId;
 
@@ -144,17 +146,10 @@ fn entry_json(svc: &Services, names: &Names, name: &str, a: &Attr) -> String {
     json::object(&fields)
 }
 
-fn each_entry(
-    fs: &Fs,
-    ctx: &Ctx,
-    dir: Ino,
-    mut f: impl FnMut(&str, &Attr) -> Result<(), String>,
-) -> Result<(), String> {
+fn each_entry(fs: &Fs, ctx: &Ctx, dir: Ino, mut f: impl FnMut(&str, &Attr)) -> Result<(), FsError> {
     let mut after: Option<String> = None;
     loop {
-        let page = fs
-            .readdir(ctx, dir, after.as_deref(), 1000)
-            .map_err(|e| e.to_string())?;
+        let page = fs.readdir(ctx, dir, after.as_deref(), 1000)?;
         if page.is_empty() {
             return Ok(());
         }
@@ -163,7 +158,7 @@ fn each_entry(
                 continue;
             }
             if let Ok(a) = fs.getattr(e.ino) {
-                f(&e.name, &a)?;
+                f(&e.name, &a);
             }
         }
         after = page.last().map(|e| e.name.clone());
@@ -181,7 +176,6 @@ pub(crate) fn ls(svc: &Services, req: &Request) -> R {
     if attr.kind == Kind::Dir {
         each_entry(&svc.fs, &ctx, ino, |name, a| {
             out.push(entry_json(svc, &names, name, a));
-            Ok(())
         })
         .map_err(fs_err)?;
     }
@@ -731,7 +725,7 @@ pub(crate) fn verify_control(svc: &Services, req: &Request, action: &str) -> R {
 
 /// 一个目录里（含各层子目录）有多少东西：删除之前给用户看。文件本身则是它自己的大小。
 pub(crate) fn du(svc: &Services, req: &Request) -> R {
-    fn walk(fs: &Fs, ctx: &Ctx, dir: Ino, total: &mut (u64, u64, u64)) -> Result<(), String> {
+    fn walk(fs: &Fs, ctx: &Ctx, dir: Ino, total: &mut (u64, u64, u64)) -> Result<(), FsError> {
         let mut dirs = Vec::new();
         each_entry(fs, ctx, dir, |_, a| {
             if a.kind == Kind::Dir {
@@ -743,7 +737,6 @@ pub(crate) fn du(svc: &Services, req: &Request) -> R {
                     total.2 += a.length;
                 }
             }
-            Ok(())
         })?;
         for d in dirs {
             walk(fs, ctx, d, total)?;
@@ -885,24 +878,23 @@ pub(crate) fn upload(svc: &Services, req: &mut Request) -> R {
         .map_err(fs_err)?;
     let written = fs
         .open(&ctx, a.ino, false, true)
-        .map_err(|e| e.to_string())
+        .map_err(fs_err)
         .and_then(|()| {
-            let r = (|| -> Result<(), String> {
+            let r = (|| -> Result<(), (u16, String)> {
                 let mut off = 0u64;
                 let mut buf = vec![0u8; 1 << 20];
                 loop {
-                    let n = req.body.read(&mut buf).map_err(|e| e.to_string())?;
+                    let n = req.body.read(&mut buf).map_err(bad)?;
                     if n == 0 {
                         break;
                     }
-                    fs.write(&ctx, a.ino, off, &buf[..n])
-                        .map_err(|e| e.to_string())?;
+                    fs.write(&ctx, a.ino, off, &buf[..n]).map_err(fs_err)?;
                     off += n as u64;
                 }
                 if off != req.body_len {
-                    return Err("上传中断了，没有收全".into());
+                    return Err(bad("上传中断了，没有收全"));
                 }
-                fs.flush(a.ino).map_err(|e| e.to_string())
+                fs.flush(a.ino).map_err(fs_err)
             })();
             let _ = fs.close(a.ino);
             r
@@ -914,11 +906,11 @@ pub(crate) fn upload(svc: &Services, req: &mut Request) -> R {
             exchange: false,
         };
         fs.rename(&ctx, dir, &tmp, dir, &name, flags)
-            .map_err(|e| e.to_string())
+            .map_err(fs_err)
     });
-    if let Err(msg) = renamed {
+    if let Err(e) = renamed {
         let _ = fs.unlink(&ctx, dir, &tmp);
-        return Err(fs_err(msg));
+        return Err(e);
     }
     Ok(ok())
 }

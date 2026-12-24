@@ -36,10 +36,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use filestore_core::data::DataLayer;
-use filestore_core::locations::{self, LiveLocations, LossDigest};
+use filestore_core::data::{DataError, DataLayer};
+use filestore_core::keys::KeyError;
+use filestore_core::locations::{self, ControlError, LiveLocations, LossDigest};
 use filestore_core::meta::Meta;
-use filestore_core::naming::path::parent_of;
+use filestore_core::naming::path::{PathError, parent_of};
 use filestore_core::naming::{Ctx, Fs, FsError, Ino, Kind, ROOT};
 use filestore_core::placement::{DesiredState, LocationNames, Locations, ObservedState, Tags};
 use filestore_core::reserve::Reserve;
@@ -418,25 +419,75 @@ fn bad(msg: impl ToString) -> (u16, String) {
     (400, msg.to_string())
 }
 
-fn fs_err<E: ToString + 'static>(e: E) -> (u16, String) {
-    let m = e.to_string();
-    // 命名层的错误按种类回答；别的错误只有说明，按说明里的字眼猜。
-    if let Some(fe) = (&e as &dyn std::any::Any).downcast_ref::<FsError>() {
-        match fe {
-            FsError::Rejected(_) | FsError::Invalid | FsError::NameTooLong => return (400, m),
-            FsError::NoSuch(_) | FsError::NotFound => return (404, m),
-            FsError::Exists | FsError::NotEmpty => return (409, m),
-            _ => {}
+/// 没有做成的原因属于哪一种，决定回答哪个状态码：1. 给的东西不对 400，没有它 404；2. 现在的状态不允许
+/// 409；3. 读写不了存储位置 503，没有空间 507；4. 别的（元数据库出错、内容坏了）500。
+trait Status: ToString {
+    fn status(&self) -> u16;
+}
+
+impl Status for DataError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Invalid(_) => 400,
+            Self::BlobNotFound => 404,
+            Self::NotNow(_) => 409,
+            Self::BufferFull | Self::MinCopiesNotMet { no_space: true, .. } => 507,
+            Self::ObjectUnavailable(_)
+            | Self::Storage(_)
+            | Self::NoLocation
+            | Self::MinCopiesNotMet { .. }
+            | Self::Quarantined(_) => 503,
+            Self::Corrupt(_) | Self::Undecodable(..) | Self::RegistrationLost | Self::Meta(_) => {
+                500
+            }
         }
     }
-    let code = if m.contains("不存在") {
-        404
-    } else if m.contains("已存在") || m.contains("非空") {
-        409
-    } else {
-        400
-    };
-    (code, m)
+}
+
+impl Status for FsError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Rejected(_) | Self::Invalid | Self::NameTooLong | Self::NotDir | Self::IsDir => {
+                400
+            }
+            Self::Access | Self::Perm => 403,
+            Self::NoSuch(_) | Self::NotFound | Self::NoAttr => 404,
+            Self::Exists | Self::NotEmpty => 409,
+            Self::Data(e) => e.status(),
+            Self::Meta(_) => 500,
+        }
+    }
+}
+
+impl Status for PathError {
+    fn status(&self) -> u16 {
+        self.why.status()
+    }
+}
+
+impl Status for ControlError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Invalid(_) => 400,
+            Self::NoSuch(_) => 404,
+            Self::StillNamed(_) | Self::NotNow(_) => 409,
+            Self::Data(e) => e.status(),
+        }
+    }
+}
+
+impl Status for KeyError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::NoMaster(_) | Self::Other(_) => 409,
+            Self::Control(e) => e.status(),
+            Self::Damaged(_) => 500,
+        }
+    }
+}
+
+fn fs_err(e: impl Status) -> (u16, String) {
+    (e.status(), e.to_string())
 }
 
 fn param<'a>(req: &'a Request, name: &str) -> Result<&'a str, (u16, String)> {
@@ -538,7 +589,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/events" => Ok(Response::json(200, events_json(&svc.events))),
         "/api/location/desired" => {
             need_post(req)?;
-            let desired = locations::parse_settable_desired(param(req, "desired")?).map_err(bad)?;
+            let desired =
+                locations::parse_settable_desired(param(req, "desired")?).map_err(fs_err)?;
             let name = param(req, "name")?;
             // no_fallback=1：这次排空不用备用存储位置。只和排空一起用。
             let no_fallback = flag(req, "no_fallback")?;
@@ -556,8 +608,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         }
         "/api/location/cancel-drain" => {
             need_post(req)?;
-            let back = locations::cancel_drain(&svc.meta, param(req, "name")?)
-                .map_err(|e| (409, e.to_string()))?;
+            let back = locations::cancel_drain(&svc.meta, param(req, "name")?).map_err(fs_err)?;
             svc.live.invalidate();
             Ok(Response::json(
                 200,
@@ -610,6 +661,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
                         ("path", path.as_deref().map_or("null".into(), json::string)),
                     ]),
                 )),
+                Err(locations::OnlineError::Control(e)) => Err(fs_err(e)),
                 Err(e) => Err((409, e.to_string())),
             }
         }
@@ -628,9 +680,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/browse/mkdir" => mounts_api::make_dir(req),
         "/api/location/usage" => {
             let name = param(req, "name")?;
-            let records = locations::list(&svc.meta).map_err(fs_err)?;
-            let id = records.into_iter().find(|r| r.name == name).map(|r| r.id);
-            let id = id.ok_or_else(|| bad(format!("没有名为 {name} 的存储位置")))?;
+            let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
             // 下线、移除之前要现数的，宁可等：`fresh=1`。
             let survey = counts::survey(svc, flag(req, "fresh")?).ok_or_else(uncounted)?;
             let o = survey.value.locations.get(&id).cloned().unwrap_or_default();
@@ -662,11 +712,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/location/remove" => {
             need_post(req)?;
             let name = param(req, "name")?;
-            let id = locations::list(&svc.meta)
-                .map_err(fs_err)?
-                .into_iter()
-                .find(|r| r.name == name)
-                .map(|r| r.id);
+            let id = locations::by_name(&svc.meta, name).map_err(fs_err)?.id;
             // 强制移除必须带上 confirm，照抄用户看过的那次预览给的：会读不到的数据和那时不一样就拒绝。
             // 不带就不移除，不能让人没看过就丢数据。
             let force = flag(req, "force")?;
@@ -686,10 +732,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
                 &svc.layer.location_view(),
                 confirmed,
             )
-            .map_err(|e| (409, e.to_string()))?;
-            if let Some(id) = id {
-                svc.live.detach(&svc.layer, id);
-            }
+            .map_err(fs_err)?;
+            svc.live.detach(&svc.layer, id);
             Ok(Response::json(
                 200,
                 json::object(&[
@@ -954,12 +998,10 @@ fn ok() -> Response {
     Response::json(200, "{\"ok\":true}".into())
 }
 
-fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(), String> {
+fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(), FsError> {
     let mut after: Option<String> = None;
     loop {
-        let page = fs
-            .readdir(ctx, ino, after.as_deref(), 1000)
-            .map_err(|e| e.to_string())?;
+        let page = fs.readdir(ctx, ino, after.as_deref(), 1000)?;
         if page.is_empty() {
             break;
         }
@@ -970,7 +1012,7 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
             if e.kind == Kind::Dir {
                 remove_tree(fs, ctx, ino, &e.name, e.ino)?;
             } else {
-                fs.unlink(ctx, ino, &e.name).map_err(|e| e.to_string())?;
+                fs.unlink(ctx, ino, &e.name)?;
             }
         }
         // 删掉的条目已不在目录里，从头再读。
@@ -979,7 +1021,7 @@ fn remove_tree(fs: &Fs, ctx: &Ctx, dir: Ino, name: &str, ino: Ino) -> Result<(),
             break;
         }
     }
-    fs.rmdir(ctx, dir, name).map_err(|e| e.to_string())
+    fs.rmdir(ctx, dir, name)
 }
 
 fn status(svc: &Services) -> Response {
@@ -1378,7 +1420,7 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                 last_error
                     .as_ref()
                     .map(|e| e.message.clone())
-                    .or(problem)
+                    .or(problem.map(|p| p.text))
                     .map_or("null".into(), |e| json::string(&e)),
             ),
             (
@@ -1398,6 +1440,22 @@ fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// 状态码看种类，不看说明里的字：元数据库出错不是用户写错了，也不是没有这个东西。
+    #[test]
+    fn the_status_code_follows_the_kind_of_error() {
+        let meta = || DataError::Meta("no such table：不存在".into());
+        assert_eq!(meta().status(), 500);
+        assert_eq!(FsError::Data(meta()).status(), 500);
+        assert_eq!(KeyError::from(meta()).status(), 500);
+        assert_eq!(ControlError::from(meta()).status(), 500);
+        let path = PathError {
+            path: "/已存在".into(),
+            why: FsError::NotFound,
+        };
+        assert_eq!(fs_err(path), (404, "/已存在：不存在".into()));
+        assert_eq!(FsError::Data(DataError::BufferFull).status(), 507);
+    }
 
     /// 一个请求崩溃了：它得到 500，用户被告知，之后的请求照常。
     #[test]

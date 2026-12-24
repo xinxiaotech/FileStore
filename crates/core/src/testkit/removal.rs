@@ -309,7 +309,8 @@ fn preview(m: &Multi) -> LocationPreview {
 fn remove_confirmed(m: &Multi, shown: &LocationPreview) -> Result<Removed, String> {
     let view = m.layer.location_view();
     let shown = Some(shown.loss_digest);
-    crate::locations::remove_confirmed(&m.meta, "loc0", true, &view, shown).map_err(|e| e.0)
+    crate::locations::remove_confirmed(&m.meta, "loc0", true, &view, shown)
+        .map_err(|e| e.to_string())
 }
 
 /// 写一个 object，返回它的 id。

@@ -82,7 +82,7 @@ pub(crate) fn location_in_daemon(
     if !yes && let Some(q) = speed::question(live, name) {
         return Err(ask(&q));
     }
-    let s = speed::submit(tasks, layer, live, events, name, yes)?;
+    let s = speed::submit(tasks, layer, live, events, name, yes).map_err(|e| e.to_string())?;
     if follow(tasks, s, Kind::SpeedTest, wait.no_wait, out)?.is_some()
         && let Some(r) = speed::last(meta, id_of(meta, name)?).map_err(|e| e.to_string())?
     {

@@ -70,11 +70,11 @@ impl DataLayer {
         until: Option<u64>,
     ) -> Result<usize, DataError> {
         if self.recovery_hold()?.is_some() {
-            return Err(DataError::Invalid(NOTHING_DELETED_WHILE_HELD.into()));
+            return Err(DataError::NotNow(NOTHING_DELETED_WHILE_HELD.into()));
         }
         let absent = self.absent_locations();
         if only.is_some_and(|l| absent.contains(&l)) {
-            return Err(DataError::Invalid(
+            return Err(DataError::NotNow(
                 "这个存储位置现在离线，删不了：上线之后会自动删".into(),
             ));
         }

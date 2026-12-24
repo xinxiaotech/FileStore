@@ -524,15 +524,11 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             } else {
                 locations::remove(&*open_meta(db, true)?, &name, false)
             };
-            let r = removed.map_err(|e| {
-                let e = e.to_string();
-                if e.starts_with(locations::STILL_NAMED) {
-                    format!(
-                        "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
-                    )
-                } else {
-                    e
-                }
+            let r = removed.map_err(|e| match e {
+                locations::ControlError::StillNamed(_) => format!(
+                    "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
+                ),
+                e => e.to_string(),
             })?;
             println!("已移除 {name}");
             println!(

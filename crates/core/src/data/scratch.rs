@@ -26,7 +26,7 @@ impl DataLayer {
                 )?;
                 for id in &ids {
                     if add.execute(params![id.0.as_slice(), loc.0.as_slice(), due])? == 0 {
-                        return Err(DataError::Invalid("这个存储位置已经移除了".into()));
+                        return Err(DataError::NotNow("这个存储位置已经移除了".into()));
                     }
                 }
             }

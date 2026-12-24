@@ -34,7 +34,7 @@ pub struct Running {
     pub layer: Arc<DataLayer>,
     pub live: Arc<LiveLocations>,
     /// 没有接入的存储位置和原因。
-    pub problems: Vec<(String, String)>,
+    pub problems: Vec<(String, crate::locations::Problem)>,
 }
 
 impl World {
@@ -280,7 +280,7 @@ fn an_encrypted_location_never_holds_the_content() {
         true,
     )
     .unwrap_err();
-    assert!(e.0.contains("备份"), "{e}");
+    assert!(e.to_string().contains("备份"), "{e}");
     let master = w.master();
     w.add("a", true);
     let files: Vec<_> = (0..4).map(|i| w.write(i, 9000)).collect();
@@ -484,8 +484,8 @@ fn without_the_master_key_a_location_waits_and_nothing_is_called_damaged() {
     let (name, why) = w.r().problems[0].clone();
     assert_eq!(name, "a");
     assert!(
-        why.contains("主密钥") && why.contains(&master.master_id().short()),
-        "{why}"
+        why.text.contains("主密钥") && why.text.contains(&master.master_id().short()),
+        "{why:?}"
     );
     let r = w.r().layer.check().unwrap();
     assert!(

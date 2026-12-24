@@ -19,7 +19,7 @@ use crate::confirm_window::Recent;
 use crate::data::forecast::{Forecast, forecast};
 use crate::data::replica_stream::{ReplicaStream, id_at};
 use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica};
-use crate::locations::{LossDigest, LossKind};
+use crate::locations::{ControlError, LossDigest, LossKind};
 use crate::placement::{
     DesiredState, LocationInfo, ObservedState, Policy, ReplicaRequirementClause, Selector, Tags,
     by_configuration, drain_stuck_by_naming, needing_room, plan_avoiding,
@@ -434,7 +434,7 @@ pub fn preview(
     name: &str,
     changes: &[LocationChange],
     progress: &mut dyn FnMut(Progress) -> bool,
-) -> Result<Option<LocationPreview>, DataError> {
+) -> Result<Option<LocationPreview>, ControlError> {
     // 不合理的马上说，不用排队。排到之后重新看现在的存储位置。
     checked_view(layer, name, changes)?;
     let Some(_turn) = Turn::wait(progress) else {
@@ -448,7 +448,7 @@ pub fn preview(
     let shared = layer.filesystems();
     // 刚核对过、还没写回的也要看得到。
     layer.flush_verified();
-    layer.meta().read(|c| {
+    let preview = layer.meta().read(|c| {
         let settings = (|| {
             let config = policy_store::load_config(c)?;
             let policies = Policies::load(c, &config)?;
@@ -494,7 +494,8 @@ pub fn preview(
             out.named_by = policy_store::naming(&config, fallback.as_ref(), loc);
         }
         Ok(Some(out))
-    })
+    })?;
+    Ok(preview)
 }
 
 /// 现在的存储位置视图，和名为 `name` 的那个的 id；没有它、或者改动不合理时是真的做时一样的错误。
@@ -502,24 +503,20 @@ fn checked_view(
     layer: &DataLayer,
     name: &str,
     changes: &[LocationChange],
-) -> Result<(Vec<LocationInfo>, LocationId), DataError> {
+) -> Result<(Vec<LocationInfo>, LocationId), ControlError> {
     let before = layer.view();
     let Some(now) = before.iter().find(|l| l.name == name) else {
-        return Err(DataError::Invalid(format!("没有名为 {name} 的存储位置")));
+        return Err(ControlError::NoSuch(name.into()));
     };
     for change in changes {
-        let refused = match change {
-            LocationChange::Remove => {
-                crate::recovery::refuse_while_held(layer.meta())?;
-                Ok(())
-            }
-            LocationChange::Tags(tags) => crate::locations::check_tags(tags),
+        match change {
+            LocationChange::Remove => crate::recovery::refuse_while_held(layer.meta())?,
+            LocationChange::Tags(tags) => crate::locations::check_tags(tags)?,
             LocationChange::Drain { .. } => {
-                crate::locations::check_leaves_pending(name, now.desired, DesiredState::Drained)
+                crate::locations::check_leaves_pending(name, now.desired, DesiredState::Drained)?
             }
-            LocationChange::Enable => Ok(()),
-        };
-        refused.map_err(|e| DataError::Invalid(e.0))?;
+            LocationChange::Enable => {}
+        }
     }
     let loc = now.id;
     Ok((before, loc))

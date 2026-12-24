@@ -28,10 +28,6 @@ pub mod meter {
         BYTES.with(|b| b.replace(0))
     }
 }
-
-/// 目录正被另一个实例（运行中的 serve 或 mount）独占时的说明，调用方靠它认出这种情况。
-pub const BUSY: &str = "目录已被另一个实例占用";
-
 /// 按名字找驱动的地方：内置的一张表，或者连同这台机器上装着的外部驱动（见 [`external::Registry`]）。
 pub trait DriverSource: Send + Sync {
     /// 找不到、用不了时说明原因，给用户看。每次现找：外部驱动可能在运行中启用、停用。

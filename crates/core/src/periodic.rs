@@ -189,8 +189,7 @@ pub fn due_at(
 /// 每个存储位置生效的周期。
 pub fn effective(meta: &Meta) -> Result<Vec<(LocationId, CheckEvery)>, DataError> {
     let global = global(meta)?;
-    Ok(crate::locations::list(meta)
-        .map_err(|e| DataError::Meta(e.0))?
+    Ok(crate::locations::list(meta)?
         .into_iter()
         .map(|r| (r.id, resolve(r.check_every, global).0))
         .collect())

@@ -770,8 +770,9 @@ impl PolicyConfig {
                 have.sort_unstable();
                 want.sort_unstable();
                 if have != want {
-                    return Err(invalid(
-                        "新的顺序要把现有的每条绑定各列一次（绑定可能刚被别处改过，刷新后再试）",
+                    return Err(DataError::NotNow(
+                        "新的顺序要把现有的每条绑定各列一次（绑定可能刚被别处改过，刷新后再试）"
+                            .into(),
                     ));
                 }
                 out.bindings = ids
@@ -1062,6 +1063,9 @@ pub fn snapshot(meta: &Meta) -> Result<(String, PolicyConfig), DataError> {
     meta.with(|c| Ok((version(c)?, load_config(c)?)))
 }
 
+/// 保存或者预览之前，设置被别处改过了。
+pub const CHANGED: &str = "放置设置在这期间被别处改过，请重新查看后再改";
+
 /// 保存一套整体编辑过的设置（例如加了自动生成的副本要求，又改了文件系统级设置）。从
 /// [`snapshot`] 之后设置被别处改过时拒绝，免得覆盖别人的改动、也让预览和保存的是同一回事。
 /// `fallback` 给了就同时改备用存储位置（`Some(None)` 表示不用），和设置在同一个事务里、同样让
@@ -1079,7 +1083,7 @@ pub fn commit(
     meta.with(|c| {
         let tx = c.transaction()?;
         if version(&tx)? != base {
-            return Err(invalid("放置设置在这期间被别处改过，请重新查看后再改"));
+            return Err(DataError::NotNow(CHANGED.into()));
         }
         let out = save(&tx, config)?;
         if let Some(v) = fallback {
@@ -1893,7 +1897,7 @@ mod tests {
         // 拿着旧版本号再保存：设置已经变了，拒绝。
         assert!(matches!(
             commit(&meta, &version, &config, None),
-            Err(DataError::Invalid(_))
+            Err(DataError::NotNow(_))
         ));
     }
 

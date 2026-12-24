@@ -209,7 +209,8 @@ fn a_preview_names_files_and_settings_and_holds_nobody_up() {
     // 确认的不是现在会丢的这些：拒绝。
     let view = layer.location_view();
     let remove = |shown| {
-        crate::locations::remove_confirmed(&meta, "c", true, &view, Some(shown)).map_err(|e| e.0)
+        crate::locations::remove_confirmed(&meta, "c", true, &view, Some(shown))
+            .map_err(|e| e.to_string())
     };
     assert!(
         remove(LossDigest::default())

@@ -339,7 +339,7 @@ pub(crate) fn on_hold(c: &rusqlite::Connection) -> Result<bool, DataError> {
 /// 恢复保护期间返回错误，说明为什么不能做。
 pub(crate) fn refuse_while_held(meta: &Meta) -> Result<(), DataError> {
     match hold(meta)? {
-        Some(_) => Err(DataError::Invalid(HELD.into())),
+        Some(_) => Err(DataError::NotNow(HELD.into())),
         None => Ok(()),
     }
 }
@@ -386,9 +386,9 @@ fn clear(meta: &Meta) -> Result<(), DataError> {
 
 /// 用户决定不等没查到的存储位置：解除保护。恢复之后还没有做完过检查时拒绝。返回解除前的保护。
 pub fn lift(meta: &Meta) -> Result<RecoveryHold, DataError> {
-    let h = hold(meta)?.ok_or_else(|| DataError::Invalid("现在没有恢复保护，不用解除".into()))?;
+    let h = hold(meta)?.ok_or_else(|| DataError::NotNow("现在没有恢复保护，不用解除".into()))?;
     if h.checked.is_none() {
-        return Err(DataError::Invalid(
+        return Err(DataError::NotNow(
             "恢复之后还没有做完过一次完整性检查，不能解除恢复保护：先检查（maintain check，或等 serve 做完）".into(),
         ));
     }

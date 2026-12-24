@@ -15,7 +15,7 @@ use measure::{MIB, Measured, Target, measure};
 
 use crate::data::{DataError, DataLayer};
 use crate::events::Events;
-use crate::locations::{self, LiveLocations};
+use crate::locations::{self, ControlError, LiveLocations};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, Locations, ObservedState};
 use crate::reserve::size_text;
@@ -474,7 +474,7 @@ pub fn test_location(
     copying: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<SpeedReport, DataError> {
-    let refuse = |why: String| DataError::Invalid(format!("没有测成：{why}"));
+    let refuse = |why: String| DataError::NotNow(format!("没有测成：{why}"));
     // 探测到的空间可能旧了（刚接入、刚删了东西），先查一次。
     let store = live.managed_of(id);
     if let Some(s) = &store {
@@ -577,19 +577,16 @@ pub fn submit(
     events: &Arc<Events>,
     name: &str,
     accept_traffic: bool,
-) -> Result<Submitted, String> {
-    let records = locations::list(layer.meta()).map_err(|e| e.to_string())?;
-    let id = records
-        .iter()
-        .find(|r| r.name == name)
-        .map(|r| r.id)
-        .ok_or_else(|| format!("没有名为 {name} 的存储位置"))?;
+) -> Result<Submitted, ControlError> {
+    let id = locations::by_name(layer.meta(), name)?.id;
     let plan = plan(live, id);
     if let Some(why) = plan.blocked {
-        return Err(format!("现在不能测 {name}：{why}"));
+        return Err(ControlError::NotNow(format!("现在不能测 {name}：{why}")));
     }
     if let Some(q) = plan.question().filter(|_| !accept_traffic) {
-        return Err(format!("没有开始测 {name}：{q}。确认之后再开始"));
+        return Err(ControlError::NotNow(format!(
+            "没有开始测 {name}：{q}。确认之后再开始"
+        )));
     }
     let (all, layer, live, events) = (tasks.clone(), layer.clone(), live.clone(), events.clone());
     Ok(tasks.submit(

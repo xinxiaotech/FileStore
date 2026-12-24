@@ -5,7 +5,7 @@ use filestore_core::storage::LocationId;
 use filestore_core::tasks::Kind;
 
 use crate::http::Request;
-use crate::{R, Services, flag, json, need_post, param, strings, tasks_api};
+use crate::{R, Services, flag, fs_err, json, need_post, param, strings, tasks_api};
 
 /// `POST /api/location/speed-test?name=…`：作为后台任务开始，立刻返回它的编号；取消、暂停用任务的
 /// 接口。在网络上的（列表里 `network` 是真）要带 `accept_traffic=1`，说明用户知道会占用多少流量。
@@ -15,7 +15,7 @@ pub(crate) fn start(svc: &Services, req: &Request) -> R {
     let accept = flag(req, "accept_traffic")?;
     speed::submit(&svc.tasks, &svc.layer, &svc.live, &svc.events, name, accept)
         .map(tasks_api::submitted_json)
-        .map_err(|e| (409, e))
+        .map_err(fs_err)
 }
 
 fn range_json(r: &Range) -> String {
