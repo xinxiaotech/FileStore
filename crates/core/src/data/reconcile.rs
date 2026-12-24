@@ -164,14 +164,20 @@ impl DataLayer {
         let blobs: Vec<BlobId> = std::mem::take(&mut self.invalidated.lock().unwrap().blobs)
             .into_keys()
             .collect();
-        let mut objects: Vec<(BlobId, ObjectId)> = Vec::new();
+        // 前面的是写下的先后，同全部调和。
+        let mut objects: Vec<(i64, BlobId, ObjectId)> = Vec::new();
         let listed = self.meta.with(|c| {
-            let mut stmt = c.prepare("SELECT DISTINCT object_id FROM slice WHERE blob_id=?1")?;
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT o.rowid, o.object_id FROM slice s
+                 JOIN object o ON o.object_id = s.object_id WHERE s.blob_id=?1",
+            )?;
             for blob in &blobs {
-                let rows =
-                    stmt.query_map(params![blob.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+                let rows = stmt.query_map(params![blob.0.as_slice()], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
                 for row in rows {
-                    objects.push((*blob, ObjectId(to16(row?)?)));
+                    let (written, object) = row?;
+                    objects.push((written, *blob, ObjectId(to16(object)?)));
                 }
             }
             Ok(())
@@ -180,12 +186,13 @@ impl DataLayer {
             self.invalidate(&blobs);
             return Err(e);
         }
+        objects.sort_unstable();
         let mut report = ReconcileReport::default();
         let total = objects.len();
-        for (done, (_, id)) in objects.iter().enumerate() {
+        for (done, (.., id)) in objects.iter().enumerate() {
             if !progress(done, total) {
                 report.cancelled = true;
-                let left: BTreeSet<BlobId> = objects[done..].iter().map(|(b, _)| *b).collect();
+                let left: BTreeSet<BlobId> = objects[done..].iter().map(|(_, b, _)| *b).collect();
                 self.invalidate(&left.into_iter().collect::<Vec<_>>());
                 break;
             }
@@ -220,8 +227,9 @@ impl DataLayer {
         self.notice_online();
         let requested = full_reconcile_requested(&self.meta)?;
         let started_after = self.invalidated.lock().unwrap().last;
+        // 按写下的先后：要复制的一个接一个地读，机械硬盘的磁头不来回跑，复制过去的也挨着放。
         let ids: Vec<ObjectId> = self.meta.with(|c| {
-            let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY object_id")?;
+            let mut stmt = c.prepare("SELECT object_id FROM object ORDER BY rowid")?;
             let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
             let mut v = Vec::new();
             for row in rows {

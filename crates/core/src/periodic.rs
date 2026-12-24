@@ -122,11 +122,11 @@ pub fn set_global(meta: &Meta, value: Option<CheckEvery>) -> Result<(), DataErro
 }
 
 /// 一个存储位置（`?1`）上到期的算数的副本（最后核对时间不晚于 `?2`，或者从来没核对过）：
-/// object 和最后核对时间。拆成两段是为了都能走 `replica_verified` 索引。
-pub(crate) const DUE: &str = "SELECT object_id, verified_at FROM replica
+/// object、最后核对时间和记下的先后。拆成两段是为了都能走 `replica_verified` 索引。
+pub(crate) const DUE: &str = "SELECT object_id, verified_at, rowid AS recorded FROM replica
                    WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at IS NULL
                    UNION ALL
-                   SELECT object_id, verified_at FROM replica
+                   SELECT object_id, verified_at, rowid AS recorded FROM replica
                    WHERE location_id = ?1 AND quarantined_at IS NULL AND verified_at <= ?2";
 
 /// 一个存储位置上按周期 `every_ms` 在 `now_ms` 时到期的算数的副本：份数、总大小，以及没到期的
