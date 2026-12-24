@@ -16,7 +16,7 @@ use crate::placement::{
     CacheRequirement, DesiredState, Locations as _, MinCopies, Policy, ReplicaRequirementClause,
     Selector,
 };
-use crate::storage::{TunedDriver, Tuning, builtin_drivers};
+use crate::storage::{Config, Driver as _, ObjectId, TunedDriver, Tuning, builtin_drivers};
 
 const SEGMENTS: &str = "local-segments";
 
@@ -90,6 +90,42 @@ impl World {
     fn bytes_on(&self, name: &str) -> u64 {
         let all = files(&self.location_dir(name).join("segment"));
         all.iter().map(|f| f.metadata().unwrap().len()).sum()
+    }
+}
+
+/// 回收说删掉了、去掉了记录的，进程这时被强行结束也不会又出现：不然没有人记得还要删它。
+#[test]
+fn what_reclaiming_has_forgotten_stays_deleted_if_the_process_dies_then() {
+    let mut w = world(1);
+    let loc = w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..20).map(|i| w.write(i, 4000)).collect();
+    let objects = |w: &World| -> Vec<ObjectId> {
+        let rows = |c: &mut rusqlite::Connection| {
+            let mut q = c.prepare("SELECT object_id FROM replica")?;
+            let ids = q.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+            Ok(ids.collect::<Result<Vec<_>, _>>()?)
+        };
+        let ids = w.r().meta.with(rows).unwrap();
+        ids.into_iter().map(ObjectId).collect()
+    };
+    let before = objects(&w);
+    all[..5].iter().for_each(|f| w.remove(f.0));
+    assert_eq!(w.reclaim(), 5);
+    // 强行结束时盘上的样子：没有写下去的都没有了。
+    let dir = w.location_dir("s");
+    let copy = w.location_dir("copy");
+    std::fs::create_dir_all(copy.join("segment")).unwrap();
+    std::fs::copy(dir.join(".location"), copy.join(".location")).unwrap();
+    for f in files(&dir.join("segment")) {
+        std::fs::copy(&f, copy.join("segment").join(f.file_name().unwrap())).unwrap();
+    }
+    let config = Config::new().with("path", copy.to_str().unwrap());
+    let store = TunedDriver(small()).open(&config).unwrap();
+    store.claim(loc).unwrap();
+    let left = objects(&w);
+    assert_eq!((before.len(), left.len()), (20, 15));
+    for id in before {
+        assert_eq!(store.get(id).is_ok(), left.contains(&id), "{id}");
     }
 }
 
