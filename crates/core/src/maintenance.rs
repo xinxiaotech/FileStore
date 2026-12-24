@@ -3,8 +3,8 @@
 //! 巡视线程每隔一小段时间在后台核对各存储位置的身份标记、重新查在线的存储位置的空间、
 //! 看存储位置状态变没变、有没有存储位置新触到保留空间（马上淘汰缓存副本腾空间）、
 //! 写回读取时记下的续期和核对时间，并判断调和、淘汰、回收是不是到时候了；它自己不做
-//! 耗时的事。到时候的任务交给这种任务自己的执行线程（调和、淘汰缓存、回收、读到损坏之后的
-//! 核对各一个），所以一种任务暂停着、限速或者卡住时，别的种类照常做。每个都作为常驻进程发起
+//! 耗时的事。到时候的任务交给这种任务自己的执行线程（调和、淘汰缓存、回收、合并、读到损坏
+//! 之后的核对等各一个），所以一种任务暂停着、限速或者卡住时，别的种类照常做。每个都作为常驻进程发起
 //! 的后台任务登记在 [`Tasks`] 里：看得到进度，可以取消，和手动开始的同组任务不会同时跑。
 //! 同组的任务已经在跑（多半是手动开始的）时，这一次先不做，等它结束再做。
 //! 检查修复改动了副本之后，经登记处请求马上调和（见 [`Tasks::request`]），也交给调和的执行
@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::data::DataLayer;
+use crate::data::{DataLayer, MergeAsk};
 use crate::keys::KeyId;
 use crate::placement::{DesiredState, Locations, ObservedState};
 use crate::recovery::HoldCheck;
@@ -83,6 +83,8 @@ pub enum Event {
     Snapshot(crate::snapshot::SnapshotReport),
     /// 重写了一些副本（启用、停用加密或换了密钥之后）。
     Rewritten(crate::data::RewriteReport),
+    /// 合并了（或者该合并的合并不了）。
+    Merged(crate::data::MergeReport),
     /// 新发现的副本完好、却解不开的 object，和所属的 blob；每个只说一次。
     Undecodable(Vec<(Option<crate::data::BlobId>, crate::data::Undecodable)>),
     Failed(String),
@@ -119,6 +121,8 @@ struct Wanted {
     snapshot: bool,
     /// 有副本要换成现在的加密方式。
     rewrite: bool,
+    /// 有存储位置该合并了。
+    merge: bool,
     /// 这时之前、写入用的密钥还是这些时不自己接着重写：刚被用户取消，或者现在做不了更多。
     rewrite_rest: Option<(Instant, Vec<(LocationId, KeyId)>)>,
     /// 元数据库是恢复出来的，要做一次整体检查。
@@ -207,6 +211,7 @@ fn flag(st: &mut Wanted, kind: Kind) -> Option<&mut bool> {
         Kind::Snapshot => Some(&mut st.snapshot),
         Kind::Check => Some(&mut st.check),
         Kind::Rewrite => Some(&mut st.rewrite),
+        Kind::Merge => Some(&mut st.merge),
         Kind::ResumeRepair
         | Kind::PeriodicCheck
         | Kind::Compact
@@ -438,6 +443,10 @@ impl Maintainer {
                         if layer.wants_rewrite() && !rewrite_resting(&shared, &layer) {
                             due.insert(Kind::Rewrite);
                         }
+                        // 删掉了、还占着的该腾出来了；没有的话不碰存储位置。
+                        if layer.wants_merge() {
+                            due.insert(Kind::Merge);
+                        }
                         // 元数据库是恢复出来的：自己做整体检查，查全之后恢复后保护才解除。
                         if recovery.due(&layer, view.as_ref(), opts.periodic_gap) {
                             due.insert(Kind::Check);
@@ -510,6 +519,7 @@ impl Maintainer {
             Kind::Snapshot,
             Kind::Check,
             Kind::Rewrite,
+            Kind::Merge,
         ]
         .into_iter()
         .map(|kind| {
@@ -690,6 +700,10 @@ fn auto_worker(
                     .map(Report::Check)
             } else if kind == Kind::Snapshot {
                 crate::snapshot::take_with(layer, true, &mut progress).map(Report::Snapshot)
+            } else if kind == Kind::Merge {
+                layer
+                    .merge_with(MergeAsk::Due, &mut progress)
+                    .map(Report::Merge)
             } else {
                 crate::tasks::execute(layer, kind, &mut progress)
             }
@@ -735,6 +749,7 @@ fn auto_worker(
             Ok(Report::Snapshot(r)) => Event::Snapshot(r),
             Ok(Report::Check(r)) => Event::Checked(r),
             Ok(Report::Rewrite(r)) => Event::Rewritten(r),
+            Ok(Report::Merge(r)) => Event::Merged(r),
             Ok(
                 Report::ResumeRepair(_)
                 | Report::PeriodicCheck(_)

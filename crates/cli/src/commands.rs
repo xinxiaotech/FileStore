@@ -34,7 +34,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         MaintainCommand::Reconcile { wait }
         | MaintainCommand::Reclaim { wait, .. }
         | MaintainCommand::Compact { wait }
-        | MaintainCommand::Rewrite { wait },
+        | MaintainCommand::Rewrite { wait }
+        | MaintainCommand::Merge { wait, .. },
     )
     | Command::Metadata(MetadataCommand::Snapshot(SnapshotCommand::Create { wait }))
     | Command::Location(LocationCommand::Benchmark { wait, .. }) = &cli.command

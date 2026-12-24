@@ -436,7 +436,7 @@ impl DataLayer {
         self.meta.read(|c| {
             let mut short = BTreeMap::new();
             for l in view.iter().filter(|l| l.available()) {
-                if let Some(s) = short_of_space(c, l)? {
+                if let Some(s) = short_of_space(c, l, self.merge_needs(l.id))? {
                     short.insert(l.id, s);
                 }
             }

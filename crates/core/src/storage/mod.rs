@@ -78,6 +78,8 @@ pub fn read_only(
     }
 }
 
+#[cfg(test)]
+pub(crate) use segments::{TunedDriver, Tuning};
 pub use types::{
     Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeSpace, MergeStep,
     MergeUrgency, ObjectId, Stat,

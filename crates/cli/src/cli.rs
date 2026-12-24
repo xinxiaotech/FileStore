@@ -585,6 +585,19 @@ pub enum MaintainCommand {
         #[command(flatten)]
         wait: NoWait,
     },
+    /// 合并：腾出删掉了、还占着的空间（用段文件驱动的存储位置）
+    ///
+    /// 段文件驱动把 object 接着写进大文件，删掉之后空间还占着，合并才腾得出来：把几个大文件里还在用的抄进新的，
+    /// 再删掉旧的。serve 或 mount 会自己做，等用不着的占到一半，快没有空间时占到一成；这条命令不管占多少，
+    /// 删掉了的全部腾出来。不带存储位置就是全部。要先有地方抄，最多约 1 GiB。删掉的文件过了宽限期、回收
+    /// 之后才算删掉了。serve 或 mount 在运行时交给它作为后台任务执行。
+    Merge {
+        /// 只合并这个存储位置
+        #[arg(value_name = "存储位置")]
+        location: Option<String>,
+        #[command(flatten)]
+        wait: NoWait,
+    },
     /// 等待确认的副本：该删，但要等别的存储位置上线、确认那里的副本完好
     #[command(subcommand)]
     Waiting(WaitingCommand),
@@ -817,6 +830,7 @@ impl Command {
                 | M::Reconcile { .. }
                 | M::Compact { .. }
                 | M::Rewrite { .. }
+                | M::Merge { .. }
                 | M::Quarantine(QuarantineCommand::Delete { .. })
                 | M::ResumeRepair { .. },
             ) => DaemonOrAlone,

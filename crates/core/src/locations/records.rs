@@ -8,7 +8,7 @@ use crate::keys::KeyId;
 use crate::locations::ControlError;
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationNames, Tags};
-use crate::reserve::{Reserve, ReserveLayer};
+use crate::reserve::Reserve;
 use crate::storage::{Config, DriverSource, LocationId, ObjectStore};
 use crate::util::random16;
 
@@ -472,16 +472,6 @@ pub fn set_auto_online(meta: &Meta, name: &str, on: bool) -> Result<(), ControlE
         Ok(())
     })?;
     Ok(())
-}
-
-/// 一个存储位置生效的保留空间：设置的值、来自哪一层、按总空间算出的字节数。
-pub fn effective_reserve(
-    own: Option<Reserve>,
-    global: Option<Reserve>,
-    total: Option<u64>,
-) -> (Reserve, ReserveLayer, u64) {
-    let (r, layer) = crate::reserve::resolve(own, global);
-    (r, layer, r.effective(total))
 }
 
 /// 设置期望状态。设为排空时可以用备用存储位置，要不用时用 [`drain`]。

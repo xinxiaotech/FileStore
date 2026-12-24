@@ -590,9 +590,7 @@ impl Engine {
 /// 读不出来：是这个段文件的问题就留着它不合并；存储位置不在了、本进程的问题，不怪它。
 fn unreadable(slot: u32, what: &str, e: io::Error) -> Stopped {
     match classify(&e) {
-        StorageError::Transient(why) => {
-            Stopped::Unreadable(slot, format!("{what}读不出来，留着不合并：{why}"))
-        }
+        StorageError::Transient(why) => Stopped::Unreadable(slot, format!("{what}读不出来：{why}")),
         e => Stopped::Other(e),
     }
 }

@@ -238,7 +238,9 @@ impl Service {
                 Ok(())
             }
             Command::Task(TaskCommand::List) => print_tasks(Some(tasks), layer, meta, io.out),
-            Command::Location(LocationCommand::Status) => write_locations(io.out, meta, live, true),
+            Command::Location(LocationCommand::Status) => {
+                write_locations(io.out, meta, layer, live, true)
+            }
             Command::Location(LocationCommand::Show { name }) => {
                 // 可能刚添加，下一次探测还没到：先接入，才看得到它的空间。
                 live.attach_added(layer, drivers);
@@ -298,6 +300,28 @@ impl Service {
                     wait.no_wait,
                     io.out,
                 )
+            }
+            Command::Maintain(MaintainCommand::Merge { location, wait }) => {
+                let Some(name) = location else {
+                    return crate::tasks_cmd::run_in_daemon(
+                        tasks,
+                        layer,
+                        meta,
+                        events,
+                        Kind::Merge,
+                        wait.no_wait,
+                        io.out,
+                    );
+                };
+                let s = tasks
+                    .start_merge(layer, events, &name)
+                    .map_err(|e| e.to_string())?;
+                if let Some(f) =
+                    crate::tasks_cmd::follow(tasks, s, Kind::Merge, wait.no_wait, io.out)?
+                {
+                    files::outln!(io, "{}", f.message);
+                }
+                Ok(())
             }
             Command::Maintain(MaintainCommand::Waiting(WaitingCommand::List)) => {
                 crate::waiting_cmd::print_waiting(layer, meta, io.out)

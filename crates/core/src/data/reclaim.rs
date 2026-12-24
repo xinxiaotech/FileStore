@@ -115,6 +115,7 @@ impl DataLayer {
                     )?;
                     0
                 } else {
+                    super::merge::note_old_content(&tx, loc, data_key)?;
                     tx.execute(
                         "UPDATE reclaim_queue SET claimed=1
                          WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",

@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+pub use driver::TunedDriver;
 pub use driver::{SegmentDriver, SegmentStore};
 
 use super::root::classify;
@@ -291,9 +293,13 @@ impl Engine {
         Ok(unused || self.idle_active(segment))
     }
 
-    /// 删掉了、还占着的字节数。
+    /// 删掉了、还占着的字节数。没有删掉过什么、只有以前的目录之类的时是 0：不值得说。
     fn reclaimable(&self) -> u64 {
-        self.lock().index.reclaimable()
+        let index = &self.lock().index;
+        match index.holds_deleted() {
+            true => index.reclaimable(),
+            false => 0,
+        }
     }
 
     /// 占好盘满时要让出来的空间。盘上不宽裕时不建，以后再试。

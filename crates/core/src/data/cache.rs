@@ -502,7 +502,8 @@ impl DataLayer {
             if self.store(l.id).is_none() {
                 continue;
             }
-            let Some(short) = self.meta.with(|c| short_of_space(c, l))? else {
+            let needs = self.merge_needs(l.id);
+            let Some(short) = self.meta.with(|c| short_of_space(c, l, needs))? else {
                 continue;
             };
             let candidates = self.meta.read(|c| {
@@ -572,11 +573,12 @@ pub(super) fn short_at(view: &[LocationInfo], loc: LocationId) -> bool {
     view.iter().any(|l| l.id == loc && l.reserve_hit())
 }
 
-/// 触到保留空间的存储位置还要淘汰多少字节的缓存副本；没有触到、或者等着回收的文件删掉之后就够了的
-/// 是 `None`。
+/// 触到保留空间的存储位置还要淘汰多少字节的缓存副本；没有触到、或者等着回收的文件删掉、合并之后就够了的
+/// 是 `None`。`merge_needs`：合并放不下，要先腾出这么多；这时只腾出它要的，够了就先合并，不接着淘汰。
 pub(super) fn short_of_space(
     c: &rusqlite::Connection,
     l: &LocationInfo,
+    merge_needs: Option<u64>,
 ) -> Result<Option<u64>, DataError> {
     let Some(free) = l.free.filter(|_| l.reserve_hit()) else {
         return Ok(None);
@@ -594,6 +596,47 @@ pub(super) fn short_of_space(
         |r| r.get(0),
     )?;
     let target = l.reserve.saturating_add(eviction_margin(l.reserve));
-    let expected = free.saturating_add(pending.max(0) as u64);
+    let pending = pending.max(0) as u64;
+    if let Some(need) = merge_needs.filter(|_| l.merge_gain > 0) {
+        return Ok((pending < need).then(|| need - pending));
+    }
+    let expected = free.saturating_add(pending).saturating_add(l.merge_gain);
     Ok((expected < target).then(|| target - expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::Meta;
+    use crate::storage::{MergeSpace, Stat};
+
+    /// 合并腾得出来的先算上，不为它淘汰；合并没有地方抄时只淘汰它要的那么多。
+    #[test]
+    fn what_merging_gives_back_is_not_evicted_for() {
+        let meta = Meta::open_memory().unwrap();
+        let reserve = crate::reserve::Reserve::parse("1000").unwrap();
+        let short = |free, gain, needs| {
+            let st = Stat {
+                free: Some(free),
+                reclaimable: Some(gain),
+                merge: Some(MergeSpace {
+                    gain,
+                    ..MergeSpace::default()
+                }),
+                ..Stat::default()
+            };
+            let l =
+                LocationInfo::new(LocationId([1; 16]), "s").with_space(&st, Some(reserve), None);
+            meta.with(|c| short_of_space(c, &l, needs)).unwrap()
+        };
+        // 目标是保留空间再多四分之一：1250。
+        assert_eq!(short(1001, 0, None), None);
+        assert_eq!(short(900, 0, None), Some(350));
+        assert_eq!(short(900, 300, None), Some(50));
+        assert_eq!(short(900, 350, None), None);
+        assert_eq!(short(900, 5000, None), None);
+        assert_eq!(short(900, 5000, Some(70)), Some(70));
+        // 没有什么可合并的，和平常一样。
+        assert_eq!(short(900, 0, Some(70)), Some(350));
+    }
 }

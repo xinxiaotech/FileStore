@@ -17,9 +17,9 @@ pub use attach::{Attached, Problem, attach_all};
 pub use auto_online::{AutoBack, AutoEvent};
 pub use live::{BroughtOnline, LiveLocations, OnlineError, Waiting, view};
 pub use records::{
-    LocationRecord, add, add_with, by_name, cancel_drain, desired_name, desired_text, drain,
-    effective_reserve, list, names, parse_desired, parse_settable_desired, rename, set_auto_online,
-    set_check_every, set_desired, set_reserve, set_tags,
+    LocationRecord, add, add_with, by_name, cancel_drain, desired_name, desired_text, drain, list,
+    names, parse_desired, parse_settable_desired, rename, set_auto_online, set_check_every,
+    set_desired, set_reserve, set_tags,
 };
 pub(crate) use records::{check_leaves_pending, check_tags};
 pub use removal::{LossDigest, Occupancy, Removed, occupancy, remove, remove_confirmed};

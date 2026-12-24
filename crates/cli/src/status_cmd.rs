@@ -39,7 +39,7 @@ pub(crate) fn print_status(
     daemon: bool,
 ) -> Result<(), Failure> {
     writeln!(out, "存储位置：").map_err(|e| e.to_string())?;
-    write_locations(out, meta, live, daemon)?;
+    write_locations(out, meta, layer, live, daemon)?;
     let survey = layer.survey().map_err(|e| e.to_string())?;
     let (total, free) = layer.capacity();
     writeln!(

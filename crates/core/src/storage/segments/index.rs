@@ -329,7 +329,13 @@ impl Index {
             && !s.deletes.keys().any(|t| needs.keeps(s, t))
     }
 
-    /// 删掉了、还占着的一共多少。
+    /// 有没有删掉了、还占着的 object，不算不能合并的段文件里的。
+    pub fn holds_deleted(&self) -> bool {
+        let content = |s: &Segment| s.kept.is_none() && self.dead_content(s) > 0;
+        !self.gone.is_empty() || self.segments.values().any(content)
+    }
+
+    /// 用不着的一共多少，连同以前的目录之类的。
     pub fn reclaimable(&self) -> u64 {
         let needs = self.needs();
         let segments = self.segments.values().map(|s| self.dead(s, &needs));

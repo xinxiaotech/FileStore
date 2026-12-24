@@ -127,6 +127,23 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
             .map_err(|e| e.to_string())?;
             println!("{}", r.message());
         }
+        MaintainCommand::Merge { location, .. } => {
+            let o = open_all(db, Need::Data)?;
+            let only = match location {
+                Some(name) => Some(
+                    locations::by_name(&o.meta, &name)
+                        .map_err(|e| e.to_string())?
+                        .id,
+                ),
+                None => None,
+            };
+            let ask = filestore_core::data::MergeAsk::Now(only);
+            let r = o
+                .layer
+                .merge_with(ask, &mut |_, _| true)
+                .map_err(|e| e.to_string())?;
+            println!("{}", r.message());
+        }
         MaintainCommand::Reconcile { .. } => {
             let o = open_all(db, Need::Data)?;
             let mut out = std::io::stdout().lock();

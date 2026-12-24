@@ -625,7 +625,7 @@ fn a_segment_the_device_cannot_read_is_never_dropped() {
     let Some(MergeBlocked::Unreadable(why)) = &step.blocked else {
         panic!("{step:?}");
     };
-    assert!(why.contains(".seg") && why.contains("留着"), "{why}");
+    assert!(why.contains(".seg") && why.contains("读不出来"), "{why}");
     // 遇到读不出来的就停了一次：接着做别的。
     for _ in 0..20 {
         e.merge_step(u64::MAX, MergeUrgency::All).unwrap();
@@ -1267,14 +1267,14 @@ fn many_short_runs_do_not_fill_the_disk_with_directories() {
     // 除去一份目录，多出来的都算在里面。
     let extra = len - live - 300 * 48;
     assert!(
-        e.reclaimable() + 1000 > extra && extra > 1000,
+        e.lock().index.reclaimable() + 1000 > extra && extra > 1000,
         "{extra}，{}",
-        e.reclaimable()
+        e.lock().index.reclaimable()
     );
     e.delete(oid(0)).unwrap();
     merge_all(&e, MergeUrgency::All);
     let (len, live) = sizes(&e);
-    assert!(len < live + 300 * 48 + 1000 && e.reclaimable() < 200);
+    assert!(len < live + 300 * 48 + 1000 && e.lock().index.reclaimable() < 200);
     (1..300).for_each(|n| assert_eq!(e.get(oid(n), false).unwrap(), [n as u8; 100]));
 }
 

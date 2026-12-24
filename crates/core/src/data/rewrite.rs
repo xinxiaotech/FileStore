@@ -250,8 +250,9 @@ impl DataLayer {
         match view.iter().find(|l| l.id == loc) {
             Some(l) if l.writable() => {}
             Some(l) if l.available() && l.desired == DesiredState::Enabled => {
-                return Err(Skip::Location(
-                    "放下新的一份之后会低于保留空间，等旧的回收、腾出空间再接着做".into(),
+                return Err(self.no_room_to_rewrite(
+                    loc,
+                    "放下新的一份之后会低于保留空间，等旧的回收、腾出空间再接着做",
                 ));
             }
             _ => return Err(Skip::Location("现在不能写".into())),
@@ -332,7 +333,7 @@ impl DataLayer {
             // 上次写下了、没来得及改记录：下面读回来核对，对了就用它。
             Ok(()) | Err(StorageError::AlreadyExists) => {}
             Err(StorageError::NoSpace) => {
-                return Err(give_up(Skip::Location("没有空间".into())));
+                return Err(give_up(self.no_room_to_rewrite(loc, "没有空间")));
             }
             Err(e) => return Err(give_up(unusable(e))),
         }
@@ -388,6 +389,12 @@ impl DataLayer {
             Ok(false) => Err(give_up(Skip::Gone)),
             Err(e) => Err(give_up(e.into())),
         }
+    }
+
+    /// 没有空间重写了：要合并才腾得出来的，尽快合并，并说明。
+    fn no_room_to_rewrite(&self, loc: LocationId, why: &str) -> Skip {
+        let more = self.short_so_merge(loc);
+        Skip::Location(more.map_or_else(|| why.into(), |m| format!("{why}；{m}")))
     }
 
     /// 测试挂钩：重写一份的各步之后调用。

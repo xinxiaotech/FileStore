@@ -318,6 +318,7 @@ impl DataLayer {
         for (loc, e) in failed {
             reasons.push(format!("存储位置 {} 写入失败（{e}）", name(*loc)));
             if *e == StorageError::NoSpace {
+                reasons.extend(self.short_so_merge(*loc));
                 space += 1;
             } else {
                 other += 1;
@@ -383,6 +384,7 @@ impl DataLayer {
                         crate::reserve::size_text(free)
                     )
                 });
+                reasons.extend(self.short_so_merge(l.id));
                 continue;
             }
             other += 1;

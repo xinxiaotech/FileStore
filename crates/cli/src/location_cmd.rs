@@ -100,7 +100,13 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         }
         LocationCommand::Status => {
             let o = open_all(db, Need::Report)?;
-            write_locations(&mut std::io::stdout().lock(), &o.meta, &o.live, false)?;
+            write_locations(
+                &mut std::io::stdout().lock(),
+                &o.meta,
+                &o.layer,
+                &o.live,
+                false,
+            )?;
         }
         LocationCommand::Show { name } => {
             let o = open_all(db, Need::Report)?;
@@ -339,7 +345,7 @@ pub(crate) fn show_location(
             }
         ),
     ];
-    lines.extend(location_facts(meta, live, rec.id, daemon)?);
+    lines.extend(location_facts(meta, layer, live, rec.id, daemon)?);
     lines.push(format!(
         "数据：{} 份副本，占 {}，压缩前是 {}",
         o.replica_count,

@@ -33,6 +33,28 @@ fn default_limits() -> Limits {
 #[derive(Default)]
 pub struct SegmentDriver;
 
+/// 测试用：同一个驱动，段文件多大之类的由测试定。
+#[cfg(test)]
+pub struct TunedDriver(pub Tuning);
+
+#[cfg(test)]
+impl Driver for TunedDriver {
+    fn info(&self) -> DriverInfo {
+        SegmentDriver.info()
+    }
+    fn settings(&self) -> &'static [(&'static str, &'static str)] {
+        SegmentDriver.settings()
+    }
+    fn check(&self, config: &Config) -> Result<(), String> {
+        SegmentDriver.check(config)
+    }
+    fn open(&self, config: &Config) -> Result<Box<dyn ObjectStore>, StorageError> {
+        let p = parse(config).map_err(StorageError::NeedsAttention)?;
+        let store = SegmentStore::open(p.path, p.limits, self.0.clone())?;
+        Ok(Box::new(store))
+    }
+}
+
 struct Parsed {
     path: PathBuf,
     limits: Limits,

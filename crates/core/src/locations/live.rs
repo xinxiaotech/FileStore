@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use crate::locations::attach::{AttachError, Attached, Problem, attach_one, managed};
 use crate::locations::auto_online::AutoBack;
-use crate::locations::records::{LocationRecord, by_name, effective_reserve, list, names, resume};
+use crate::locations::records::{LocationRecord, by_name, list, names, resume};
 use crate::locations::{ControlError, auto_online};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState};
 use crate::reserve::Reserve;
 use crate::storage::managed::{Health, ManagedStore, WeakManaged};
-use crate::storage::{DriverSource, LocationId, ObjectStore, StorageError};
+use crate::storage::{DriverSource, LocationId, ObjectStore, Stat, StorageError};
 
 /// 存储位置视图：记录里的标签和期望状态，加上这次启动的接入结果（接入成功算在线）。
 pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, ControlError> {
@@ -20,29 +20,32 @@ pub fn view(meta: &Meta, attached: &Attached) -> Result<Vec<LocationInfo>, Contr
         .into_iter()
         .map(|r| {
             let online = attached.stores.iter().any(|(id, _)| *id == r.id);
-            let space = attached
+            let st = attached
                 .managed
                 .iter()
                 .find(|(id, _)| *id == r.id)
-                .map_or((None, None), |(_, m)| m.health().space());
-            let overhead = r.copy_overhead();
-            LocationInfo {
-                id: r.id,
-                name: r.name,
-                tags: r.tags,
-                desired: r.desired,
-                drain_fallback: r.drain_fallback,
-                observed: if online {
-                    ObservedState::Online
-                } else {
-                    ObservedState::Offline
-                },
-                free: space.1,
-                reserve: effective_reserve(r.reserve, global, space.0).2,
-                overhead,
-            }
+                .map_or_else(Stat::default, |(_, m)| m.health().stat());
+            info(r, online, &st, global)
         })
         .collect())
+}
+
+/// 一个存储位置的记录，加上现在的状态和最近查到的空间。
+fn info(r: LocationRecord, online: bool, st: &Stat, global: Option<Reserve>) -> LocationInfo {
+    let own = r.reserve;
+    LocationInfo {
+        overhead: r.copy_overhead(),
+        tags: r.tags,
+        desired: r.desired,
+        drain_fallback: r.drain_fallback,
+        observed: if online {
+            ObservedState::Online
+        } else {
+            ObservedState::Offline
+        },
+        ..LocationInfo::new(r.id, &r.name)
+    }
+    .with_space(st, own, global)
 }
 
 /// 运行时的存储位置视图：记录里的标签和期望状态（短暂缓存），加上各存储位置当前的健康状态和空间。
@@ -756,23 +759,8 @@ impl crate::placement::Locations for LiveLocations {
             .map(|r| {
                 let h = self.health_of(r.id);
                 let online = h.as_ref().is_some_and(|h| h.online());
-                let (total, free) = h.as_ref().map_or((None, None), |h| h.space());
-                let overhead = r.copy_overhead();
-                LocationInfo {
-                    id: r.id,
-                    name: r.name,
-                    tags: r.tags,
-                    desired: r.desired,
-                    drain_fallback: r.drain_fallback,
-                    observed: if online {
-                        ObservedState::Online
-                    } else {
-                        ObservedState::Offline
-                    },
-                    free,
-                    reserve: effective_reserve(r.reserve, global, total).2,
-                    overhead,
-                }
+                let st = h.as_ref().map_or_else(Stat::default, |h| h.stat());
+                info(r, online, &st, global)
             })
             .collect()
     }
