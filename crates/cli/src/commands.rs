@@ -10,7 +10,7 @@ use filestore_core::locations;
 use filestore_core::meta::Meta;
 use filestore_core::placement::{DesiredState, LocationNames, Locations as _, Tags};
 use filestore_core::policy_store;
-use filestore_core::reserve::{self, Reserve};
+use filestore_core::reserve::{self, Reserve, size_text};
 use filestore_core::snapshot::readable_time;
 use filestore_web::MountFlags;
 
@@ -29,14 +29,14 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     {
         return forward(&cli.command, &ep);
     }
-    if let Command::Maintain(
-        MaintainCommand::Check { wait }
-        | MaintainCommand::Reconcile { wait }
+    if let Command::Check { wait }
+    | Command::Maintain(
+        MaintainCommand::Reconcile { wait }
         | MaintainCommand::Reclaim { wait, .. }
         | MaintainCommand::Compact { wait }
         | MaintainCommand::Rewrite { wait },
     )
-    | Command::Metadata(MetadataCommand::Snapshot { wait })
+    | Command::Metadata(MetadataCommand::Snapshot(SnapshotCommand::Create { wait }))
     | Command::Location(LocationCommand::Benchmark { wait, .. }) = &cli.command
         && wait.no_wait
     {
@@ -54,7 +54,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             .into());
     }
     // 上次取快照中途退出留下的临时文件：独占得了锁才清，说明没有别的进程在用。
-    if let (Command::Metadata(MetadataCommand::Snapshot { .. }), Some(db)) = (&cli.command, &cli.db)
+    if let (Command::Metadata(MetadataCommand::Snapshot(SnapshotCommand::Create { .. })), Some(db)) =
+        (&cli.command, &cli.db)
         && db.exists()
         && let Ok(_lock) = DaemonLock::acquire(db)
     {
@@ -68,20 +69,28 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     };
     let db = &cli.db;
     match cli.command {
+        Command::Status => status(db),
+        Command::Check { .. } => check(db),
+        Command::Task(TaskCommand::List) => {
+            // 有常驻进程时已经转给它了，到这里说明没有。
+            let o = open_all(db, Need::Nothing)?;
+            print_tasks(None, &o.layer, &o.meta, &mut std::io::stdout().lock())
+        }
         Command::Fs(c) => fs(db, c),
+        Command::Policy(c) => crate::policy_cmd::policy(&open_meta(db, true)?, c),
         Command::Location(c) => location(db, c),
         Command::Driver(c) => crate::drivers_cmd::driver(db, c),
         Command::Metadata(c) => metadata(db, c),
         Command::Maintain(c) => maintain(db, c),
         Command::Key(c) => crate::key_cmd::key(db, c),
         Command::File(c) => file(db, c),
-        Command::Blob(c) => blob_command(db, c),
+        Command::Debug(DebugCommand::Blob(c)) => blob_command(db, c),
         Command::Serve { listen, webdav } => serve::serve(db, listen, webdav),
         Command::Mount {
             mountpoint,
             allow_other,
             fresh_contents,
-            web,
+            listen,
             webdav,
             subtree,
             read_only,
@@ -92,7 +101,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
                 allow_other,
                 fresh_contents,
             };
-            serve::mount(db, mountpoint, flags, web, webdav, subtree)
+            serve::mount(db, mountpoint, flags, listen, webdav, subtree)
         }
         // 到这里说明没有常驻进程。
         Command::Mounts { action: None } => recorded_mounts(db),
@@ -100,7 +109,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             action:
                 Some(MountsCommand::Auto {
                     mountpoint,
-                    off: true,
+                    to: OnOff::Off,
                 }),
         } => drop_recorded_mount(db, &mountpoint),
         Command::Umount { .. } | Command::Mounts { .. } => {
@@ -134,7 +143,7 @@ fn recorded_mounts(db: &Option<PathBuf>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// 没有运行中的常驻进程时的 `mounts auto <目录> --off`：直接从本机配置里去掉这条记录。
+/// 没有运行中的常驻进程时的 `mounts auto <目录> off`：直接从本机配置里去掉这条记录。
 fn drop_recorded_mount(db: &Option<PathBuf>, mountpoint: &std::path::Path) -> Result<(), Failure> {
     let db = db
         .as_ref()
@@ -175,135 +184,177 @@ pub(crate) fn fs(db: &Option<PathBuf>, cmd: FsCommand) -> Result<(), Failure> {
                 owner,
                 name.as_deref(),
             )?;
-            println!("已创建，tile 大小 {tile_size} 字节");
+            println!("已创建，tile 大小 {}", size_text(tile_size));
         }
-        FsCommand::Name { name } => {
-            let meta = open_meta(db, true)?;
-            if let Some(name) = name {
-                meta.set_fs_name(&name).map_err(|e| e.to_string())?;
-            }
-            match meta.fs_name().map_err(|e| e.to_string())? {
-                Some(n) => println!("{n}"),
-                None => println!("（没有起名字）"),
-            }
-        }
-        FsCommand::Info => {
-            let meta = open_meta(db, true)?;
-            let tile = meta.tile_size().map_err(|e| e.to_string())?;
-            let locs = locations::list(&meta).map_err(|e| e.to_string())?;
-            println!(
-                "名称：{}",
-                meta.fs_name()
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or_else(|| "（没有起名字）".into())
-            );
-            println!(
-                "tile 大小：{}",
-                tile.map_or("未初始化".to_string(), |t| t.to_string())
-            );
-            if let Some((u, g)) =
-                filestore_core::naming::root_owner(&meta).map_err(|e| e.to_string())?
-            {
-                println!("所有者：{u}:{g}（根目录的属主；网页、WebDAV、命令行新建的文件归它）");
-            }
-            println!("存储位置：{} 个", locs.len());
-
-            let p = policy_store::get(&meta).map_err(|e| e.to_string())?;
-            let names = locs.iter().map(|l| (l.id, l.name.clone())).collect();
-            println!(
-                "持久副本要求：{}",
-                policy_store::clauses_text(&p.durable_requirement, &names)
-            );
-        }
-        FsCommand::Reserve { value, builtin } => {
-            let meta = open_meta(db, true)?;
-            if let Some(v) = value {
-                let r = Reserve::parse(&v)?;
-                reserve::set_global(&meta, Some(r)).map_err(|e| e.to_string())?;
-            } else if builtin {
-                reserve::set_global(&meta, None).map_err(|e| e.to_string())?;
-            }
-            for w in reserve::unreadable(&meta).map_err(|e| e.to_string())? {
-                println!("注意：{w}");
-            }
-            match reserve::global(&meta).map_err(|e| e.to_string())? {
-                Some(r) => println!("整个文件系统的保留空间：{}", r.describe()),
-                None => println!(
-                    "整个文件系统的保留空间：没有设置，用内置默认（{}）",
-                    reserve::BUILTIN_RESERVE.describe()
-                ),
-            }
-        }
-        FsCommand::CheckEvery { value, builtin } => {
-            use filestore_core::periodic::{self, CheckEvery};
-            let meta = open_meta(db, true)?;
-            if let Some(v) = value {
-                periodic::set_global(&meta, Some(CheckEvery::parse(&v)?))
-                    .map_err(|e| e.to_string())?;
-            } else if builtin {
-                periodic::set_global(&meta, None).map_err(|e| e.to_string())?;
-            }
-            match periodic::global(&meta).map_err(|e| e.to_string())? {
-                Some(c) => println!("整个文件系统的定期检查：{}", c.describe()),
-                None => println!(
-                    "整个文件系统的定期检查：没有设置，用内置默认（{}）",
-                    periodic::BUILTIN.describe()
-                ),
-            }
-            check_cost(&meta, None)?;
-        }
-        FsCommand::Compression { value, builtin } => {
-            use filestore_core::compression;
-            let meta = open_meta(db, true)?;
-            let on = match value.as_deref() {
-                Some("on") => Some(true),
-                Some("off") => Some(false),
-                Some(_) => return Err("只能是 on 或 off".into()),
-                None => None,
-            };
-            if on.is_some() || builtin {
-                compression::set(&meta, on).map_err(|e| e.to_string())?;
-            }
-            let now = compression::get(&meta).map_err(|e| e.to_string())?;
-            println!(
-                "压缩以后写入的数据：{}{}。已有的数据不动，照样读得出来（以前写的用 maintain compact 压上）",
-                if now.value { "开" } else { "关" },
-                now.note()
-            );
-        }
-        FsCommand::CheckValidFor { value, builtin } => {
-            use filestore_core::check_valid_for;
-            let meta = open_meta(db, true)?;
-            if let Some(v) = value {
-                let ms = check_valid_for::parse(&v)?;
-                check_valid_for::set(&meta, Some(ms)).map_err(|e| e.to_string())?;
-            } else if builtin {
-                check_valid_for::set(&meta, None).map_err(|e| e.to_string())?;
-            }
-            let now = check_valid_for::get(&meta).map_err(|e| e.to_string())?;
-            println!(
-                "删副本前，最近多久内核对过的不再重读：{}{}",
-                check_valid_for::describe(now.value),
-                now.note()
-            );
-        }
-        FsCommand::Policy {
-            parts,
-            fallback,
-            fallback_at,
-            dry_run,
+        FsCommand::Info => fs_info(&*open_meta(db, true)?)?,
+        FsCommand::Set {
+            name,
+            reserve,
+            check_every,
+            compression,
+            check_valid_for,
+            snapshot_every,
+            snapshot_keep,
         } => {
+            use filestore_core::{check_valid_for as valid_for, compression as compress};
+            use filestore_core::{periodic, snapshot};
+            // 先核对全部参数再改：有一项不对时什么都不写。
+            let reserve = or_default(reserve, Reserve::parse)?;
+            let check_every = or_default(check_every, periodic::CheckEvery::parse)?;
+            let compression = or_default(compression, |v| match v {
+                "on" => Ok(true),
+                "off" => Ok(false),
+                _ => Err("--compression 只能是 on、off 或 default".to_string()),
+            })?;
+            let check_valid_for = or_default(check_valid_for, valid_for::parse)?;
+            let snapshot_every = or_default(snapshot_every, snapshot::Every::parse)?;
+            let snapshot_keep = or_default(snapshot_keep, |v| {
+                v.parse::<usize>()
+                    .map_err(|_| "--snapshot-keep 要写成份数，或者 default".to_string())
+            })?;
             let meta = open_meta(db, true)?;
-            crate::policy_cmd::policy(&meta, *parts, fallback, fallback_at, dry_run)?;
+            let err = |e: filestore_core::data::DataError| e.to_string();
+            // 份数的范围在写的时候才核对：先写它。
+            if let Some(v) = snapshot_keep {
+                snapshot::set_keep(&meta, v).map_err(err)?;
+                println!("{}", snapshot_keep_line(&meta)?);
+            }
+            if let Some(name) = name {
+                meta.set_fs_name(&name).map_err(err)?;
+                println!("{}", name_line(&meta)?);
+            }
+            if let Some(v) = reserve {
+                reserve::set_global(&meta, v).map_err(err)?;
+                println!("{}", reserve_line(&meta)?);
+            }
+            if let Some(v) = check_every {
+                periodic::set_global(&meta, v).map_err(err)?;
+                println!("{}", check_every_line(&meta)?);
+                check_cost(&meta, None)?;
+            }
+            if let Some(v) = compression {
+                compress::set(&meta, v).map_err(err)?;
+                println!(
+                    "{}。已有的数据不动，照样读得出来（以前写的用 maintain compact 压上）",
+                    compression_line(&meta)?
+                );
+            }
+            if let Some(v) = check_valid_for {
+                valid_for::set(&meta, v).map_err(err)?;
+                println!("{}", check_valid_for_line(&meta)?);
+            }
+            if let Some(v) = snapshot_every {
+                snapshot::set_every(&meta, v).map_err(err)?;
+                println!("{}", snapshot_every_line(&meta)?);
+            }
         }
-        FsCommand::Requirement(cmd) => {
-            let meta = open_meta(db, true)?;
-            crate::policy_cmd::requirement(&meta, cmd)?;
-        }
-        FsCommand::Binding(cmd) => {
-            let meta = open_meta(db, true)?;
-            crate::policy_cmd::binding(&meta, cmd)?;
-        }
+    }
+    Ok(())
+}
+
+/// 一项设置的新值：`default` 是去掉设置（里面是 `None`），没有给是外面的 `None`。
+fn or_default<T>(
+    value: Option<String>,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<Option<Option<T>>, Failure> {
+    value
+        .map(|v| match v.trim() {
+            "default" => Ok(None),
+            v => parse(v).map(Some),
+        })
+        .transpose()
+}
+
+/// 整个文件系统的一项设置写成的说法：没有设置时写明用的是内置默认。
+fn or_builtin(own: Option<String>, builtin: String) -> String {
+    own.unwrap_or_else(|| format!("{builtin}（内置默认）"))
+}
+
+fn name_line(meta: &Meta) -> Result<String, Failure> {
+    let name = meta.fs_name().map_err(|e| e.to_string())?;
+    Ok(format!(
+        "名称：{}",
+        name.unwrap_or_else(|| "（没有起名字）".into())
+    ))
+}
+
+fn reserve_line(meta: &Meta) -> Result<String, Failure> {
+    let own = reserve::global(meta).map_err(|e| e.to_string())?;
+    let text = or_builtin(
+        own.map(|r| r.describe()),
+        reserve::BUILTIN_RESERVE.describe(),
+    );
+    Ok(format!("保留空间：{text}"))
+}
+
+fn check_every_line(meta: &Meta) -> Result<String, Failure> {
+    use filestore_core::periodic;
+    let own = periodic::global(meta).map_err(|e| e.to_string())?;
+    let text = or_builtin(own.map(|c| c.describe()), periodic::BUILTIN.describe());
+    Ok(format!("定期检查：{text}"))
+}
+
+fn compression_line(meta: &Meta) -> Result<String, Failure> {
+    let now = filestore_core::compression::get(meta).map_err(|e| e.to_string())?;
+    let on = if now.value { "开" } else { "关" };
+    Ok(format!("压缩以后写入的数据：{on}{}", now.note()))
+}
+
+fn check_valid_for_line(meta: &Meta) -> Result<String, Failure> {
+    use filestore_core::check_valid_for;
+    let now = check_valid_for::get(meta).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "核对有效期（删副本前，最近这么久内核对过的不再重读）：{}{}",
+        check_valid_for::describe(now.value),
+        now.note()
+    ))
+}
+
+fn snapshot_every_line(meta: &Meta) -> Result<String, Failure> {
+    let now = filestore_core::snapshot::every(meta).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "元数据库快照：{}{}，serve 或 mount 运行时做",
+        now.value.describe(),
+        now.note()
+    ))
+}
+
+fn snapshot_keep_line(meta: &Meta) -> Result<String, Failure> {
+    let now = filestore_core::snapshot::keep(meta).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "每个存储位置留几份元数据库快照：最新的 {} 份{}",
+        now.value,
+        now.note()
+    ))
+}
+
+/// `fs info`：文件系统的信息和整个文件系统的各项设置。
+fn fs_info(meta: &Meta) -> Result<(), Failure> {
+    let err = |e: filestore_core::data::DataError| e.to_string();
+    println!("{}", name_line(meta)?);
+    let tile = meta.tile_size().map_err(err)?;
+    println!(
+        "tile 大小：{}（创建后不可改）",
+        tile.map_or("未初始化".to_string(), size_text)
+    );
+    if let Some((u, g)) = filestore_core::naming::root_owner(meta).map_err(|e| e.to_string())? {
+        println!("所有者：{u}:{g}（根目录的属主；网页、WebDAV、命令行新建的文件归它）");
+    }
+    let locs = locations::list(meta).map_err(|e| e.to_string())?;
+    println!("存储位置：{} 个（见 location list）", locs.len());
+    println!("设置（用 fs set 改；放置策略见 policy show）：");
+    for line in [
+        reserve_line(meta)?,
+        check_every_line(meta)?,
+        compression_line(meta)?,
+        check_valid_for_line(meta)?,
+        snapshot_every_line(meta)?,
+        snapshot_keep_line(meta)?,
+    ] {
+        println!("  {line}");
+    }
+    for w in reserve::unreadable(meta).map_err(err)? {
+        println!("注意：{w}");
     }
     Ok(())
 }
@@ -356,7 +407,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     .map_err(|e| e.to_string())?;
             } else {
                 println!(
-                    "待启用：启用之前不往这里放任何数据。要设标签先设好（location set {name} --tag 键=值），再启用：location set {name} --desired enabled"
+                    "待启用：启用之前不往这里放任何数据。要设标签先设好（location set {name} --tag 键=值），再启用：location enable {name}"
                 );
             }
         }
@@ -374,7 +425,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     DesiredState::Offline | DesiredState::Drained
                         if r.resume_desired == DesiredState::ReadOnly =>
                     {
-                        "（之后回到 read-only）"
+                        "（之后回到只读）"
                     }
                     _ => "",
                 };
@@ -383,7 +434,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     r.id,
                     r.name,
                     r.driver,
-                    locations::desired_name(r.desired),
+                    locations::desired_text(&meta, &r).map_err(|e| e.to_string())?,
                     tags.join(",")
                 );
             }
@@ -392,54 +443,49 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let o = open_all(db, Need::Report)?;
             write_locations(&mut std::io::stdout().lock(), &o.meta, &o.live, false)?;
         }
-        LocationCommand::Usage { name } => {
-            // 排空中的要按规划算别处放不下的副本，规划要看存储位置现在的状态：接入它们，
-            // 像 `location status` 一样如实报告接不上的。
-            let draining = locations::list(&*open_meta(db, true)?)
-                .map_err(|e| e.to_string())?
-                .iter()
-                .any(|r| r.name == name && r.desired == DesiredState::Drained);
-            let opened = open_all(
-                db,
-                if draining {
-                    Need::Report
-                } else {
-                    Need::Nothing
-                },
+        LocationCommand::Show { name } => {
+            let o = open_all(db, Need::Report)?;
+            show_location(
+                &mut std::io::stdout().lock(),
+                &o.meta,
+                &o.layer,
+                &o.live,
+                &name,
+                false,
             )?;
-            let o = locations::occupancy(&opened.meta, &name).map_err(|e| e.to_string())?;
-            println!(
-                "副本 {}，其中只有这一份的 object {}（{} 字节），备用副本 {}（{} 字节），等待删除的文件 {}，被隔离的副本 {}；这些副本占 {} 字节，压缩前是 {} 字节",
-                o.replica_count,
-                o.only_copy_count,
-                o.only_copy_bytes,
-                o.fallback_replica_count,
-                o.fallback_replica_bytes,
-                o.pending_delete_count,
-                o.quarantined_count,
-                o.replica_bytes,
-                o.content_bytes
-            );
-            let rec = locations::by_name(&opened.meta, &name).map_err(|e| e.to_string())?;
-            let named = opened
-                .meta
-                .with(|c| policy_store::named_by(c, rec.id))
-                .map_err(|e| e.to_string())?;
-            if !named.is_empty() {
-                println!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
+        }
+        LocationCommand::Enable { name, dry_run } => {
+            preview_first(db, &name, &LocationChange::Enable, dry_run)?;
+            if dry_run {
+                return Ok(());
             }
-            if rec.desired == DesiredState::Drained {
-                let blockers = opened
-                    .layer
-                    .drain_blockers(rec.id)
-                    .map_err(|e| e.to_string())?;
-                let (protected, waits) = (blockers.protected, blockers.waits);
-                let names = locations::names(&opened.meta).map_err(|e| e.to_string())?;
-                let config = policy_store::config(&opened.meta).map_err(|e| e.to_string())?;
-                let named_by = policy_store::placements_text(&config, &waits.named_placements);
+            set_desired(db, &name, DesiredState::Enabled)?;
+        }
+        LocationCommand::ReadOnly { name } => set_desired(db, &name, DesiredState::ReadOnly)?,
+        LocationCommand::Offline { name } => set_desired(db, &name, DesiredState::Offline)?,
+        LocationCommand::Drain {
+            name,
+            no_fallback,
+            dry_run,
+        } => {
+            let fallback = !no_fallback;
+            preview_first(db, &name, &LocationChange::Drain { fallback }, dry_run)?;
+            if dry_run {
+                return Ok(());
+            }
+            let meta = open_meta(db, true)?;
+            let before = locations::by_name(&meta, &name).map_err(|e| e.to_string())?;
+            locations::drain(&meta, &name, fallback).map_err(|e| e.to_string())?;
+            println!(
+                "{name} 开始排空：serve 或 mount 在运行时在后台搬，没有在运行的运行 maintain reconcile；进度看 location show {name}"
+            );
+            if let Some(note) = named_while_draining(&meta, &name)? {
+                println!("{note}");
+            }
+            if before.desired == DesiredState::Offline {
                 println!(
-                    "{}",
-                    drain_note(rec.drain_fallback, protected, &waits, &named_by, &names)
+                    "{}。上线之前，只有这里有的数据搬不走，排空不会完成",
+                    still_offline(&name)
                 );
             }
         }
@@ -451,7 +497,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
         } => {
             if dry_run || (force && !yes) {
                 refuse_removal_while_held(&*open_meta(db, true)?)?;
-                preview_first(db, &name, &[LocationChange::Remove], true)?;
+                preview_first(db, &name, &LocationChange::Remove, true)?;
                 println!(
                     "没有移除 {name}。看过上面这些，确认要移除就运行 {}",
                     force_remove(&name)
@@ -462,7 +508,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 // 会读不到多少总要先说出来，算不出来就不移除。能走到这里说明没有常驻进程。
                 let o = open_all(db, Need::Report)?;
                 locations::by_name(&o.meta, &name).map_err(|e| e.to_string())?;
-                let shown = preview_here(&o, &name, &[LocationChange::Remove])
+                let shown = preview_here(&o, &name, &LocationChange::Remove)
                     .map_err(|e| format!("没有移除 {name}：算不出会读不到多少数据（{e}）"))?;
                 let view = o.layer.location_view();
                 locations::remove_confirmed(&o.meta, &name, true, &view, Some(shown.loss_digest))
@@ -471,7 +517,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             };
             let r = removed.map_err(|e| match e {
                 locations::ControlError::StillNamed(_) => format!(
-                    "{e}。副本要求用 fs requirement set（--clause 和 --at）改、fs requirement rm 删；备用存储位置用 fs policy --fallback-at 换，--fallback '' 不用"
+                    "{e}。副本要求用 policy requirement set（--clause 和 --at）改、policy requirement remove 去掉；备用存储位置用 policy set --fallback-at 换，--fallback '' 不用"
                 ),
                 e => e.to_string(),
             })?;
@@ -505,7 +551,7 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                     "没有点名别的存储位置时等于没有备用存储位置"
                 };
                 println!(
-                    "还点名它的设置：{}。它们从此显示“已移除的存储位置”，{effect}。请改掉它们（fs requirement set、fs policy）",
+                    "还点名它的设置：{}。它们从此显示“已移除的存储位置”，{effect}。请改掉它们（policy requirement set、policy set）",
                     r.named_by.join("、")
                 );
             }
@@ -514,8 +560,8 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             let meta = open_meta(db, true)?;
             let back = locations::cancel_drain(&meta, &name).map_err(|e| e.to_string())?;
             println!(
-                "已取消排空 {name}，回到 {}；已经搬走的数据不再搬回",
-                locations::desired_name(back)
+                "已取消排空 {name}，回到{}；已经搬走的数据不再搬回",
+                back.label()
             );
         }
         LocationCommand::Online { name } => {
@@ -533,86 +579,39 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
             name,
             tags,
             clear_tags,
-            desired,
-            no_fallback,
             reserve,
-            inherit_reserve,
             check_every,
-            inherit_check_every,
-            dry_run,
             auto_online,
+            dry_run,
         } => {
             // 先核对全部参数再改：有一项不对时什么都不写。
-            let reserve = reserve.map(|v| Reserve::parse(&v)).transpose()?;
-            let check_every = check_every
-                .map(|v| filestore_core::periodic::CheckEvery::parse(&v))
+            let reserve = or_default(reserve, Reserve::parse)?;
+            let check_every = or_default(check_every, filestore_core::periodic::CheckEvery::parse)?;
+            let tags = (clear_tags || !tags.is_empty())
+                .then(|| parse_tags(&tags))
                 .transpose()?;
-            let auto_online = auto_online
-                .map(|v| match v.as_str() {
-                    "on" => Ok(true),
-                    "off" => Ok(false),
-                    _ => Err("--auto-online 只能是 on 或 off"),
-                })
-                .transpose()?;
-            let desired = desired
-                .map(|i| locations::parse_settable_desired(&i).map_err(|e| e.to_string()))
-                .transpose()?;
-            let map = parse_tags(&tags)?;
-            let changes = set_changes(&tags, clear_tags, desired, no_fallback)?;
-            if dry_run && changes.is_empty() {
-                return Err(NOTHING_TO_PREVIEW.into());
-            }
-            if !changes.is_empty() {
-                preview_first(db, &name, &changes, dry_run)?;
+            if let Some(tags) = &tags {
+                preview_first(db, &name, &LocationChange::Tags(tags.clone()), dry_run)?;
             }
             if dry_run {
                 return Ok(());
             }
             let meta = open_meta(db, true)?;
-            let was_offline = locations::list(&meta)
-                .map_err(|e| e.to_string())?
-                .iter()
-                .any(|r| r.name == name && r.desired == DesiredState::Offline);
-            if clear_tags || !tags.is_empty() {
-                locations::set_tags(&meta, &name, &map).map_err(|e| e.to_string())?;
+            if let Some(tags) = &tags {
+                locations::set_tags(&meta, &name, tags).map_err(|e| e.to_string())?;
             }
-            match desired {
-                Some(DesiredState::Drained) => {
-                    locations::drain(&meta, &name, !no_fallback).map_err(|e| e.to_string())?;
-                    if let Some(note) = named_while_draining(&meta, &name)? {
-                        println!("{note}");
-                    }
-                }
-                Some(i) => {
-                    locations::set_desired(&meta, &name, i).map_err(|e| e.to_string())?;
-                }
-                None => {}
+            if let Some(v) = reserve {
+                locations::set_reserve(&meta, &name, v).map_err(|e| e.to_string())?;
             }
-            if let Some(d) = desired
-                && was_offline
-                && d != DesiredState::Offline
-            {
-                println!(
-                    "{name} 是下线的，只改期望状态不会接入它：serve 或 mount 在运行时，用 location online {name} 上线；\
-                     没有在运行的，下次启动时会接入它{}",
-                    if d == DesiredState::Drained {
-                        "。上线之前，只有这里有的数据搬不走，排空不会完成"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            if reserve.is_some() || inherit_reserve {
-                locations::set_reserve(&meta, &name, reserve).map_err(|e| e.to_string())?;
-            }
-            if check_every.is_some() || inherit_check_every {
-                locations::set_check_every(&meta, &name, check_every).map_err(|e| e.to_string())?;
+            if let Some(v) = check_every {
+                locations::set_check_every(&meta, &name, v).map_err(|e| e.to_string())?;
                 check_cost(&meta, Some(&name))?;
             }
-            if let Some(on) = auto_online {
+            if let Some(to) = auto_online {
+                let on = to == OnOff::On;
                 locations::set_auto_online(&meta, &name, on).map_err(|e| e.to_string())?;
                 println!(
-                    "{name}：意外离线后{}",
+                    "{name}：离线后{}",
                     if on {
                         "自动上线（又能访问、确认还是它自己，过一会儿就上线）"
                     } else {
@@ -621,6 +620,107 @@ pub(crate) fn location(db: &Option<PathBuf>, cmd: LocationCommand) -> Result<(),
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// 下线着的改成别的期望状态时的说明：只改这个不会接入它。
+fn still_offline(name: &str) -> String {
+    format!(
+        "{name} 是下线的，只改期望状态不会接入它：serve 或 mount 在运行时，用 location online {name} 上线；\
+         没有在运行的，下次启动时会接入它"
+    )
+}
+
+/// 启用、设为只读、下线。
+fn set_desired(db: &Option<PathBuf>, name: &str, to: DesiredState) -> Result<(), Failure> {
+    let meta = open_meta(db, true)?;
+    let before = locations::by_name(&meta, name).map_err(|e| e.to_string())?;
+    locations::set_desired(&meta, name, to).map_err(|e| e.to_string())?;
+    match to {
+        DesiredState::ReadOnly => {
+            println!("{name} 现在是只读：不再往这里放新数据，已有的照样读")
+        }
+        DesiredState::Offline => {
+            println!("{name} 已设为下线：不再读写它，直到 location online {name}")
+        }
+        _ => println!("已启用 {name}"),
+    }
+    if before.desired == DesiredState::Offline && to != DesiredState::Offline {
+        println!("{}", still_offline(name));
+    }
+    Ok(())
+}
+
+/// `location show`：一个存储位置的设置、状态和上面有多少数据。`daemon` 见 [`write_locations`]。
+pub(crate) fn show_location(
+    out: &mut dyn std::io::Write,
+    meta: &Meta,
+    layer: &DataLayer,
+    live: &locations::LiveLocations,
+    name: &str,
+    daemon: bool,
+) -> Result<(), Failure> {
+    let rec = locations::by_name(meta, name).map_err(|e| e.to_string())?;
+    let o = locations::occupancy(meta, name).map_err(|e| e.to_string())?;
+    let tags: Vec<String> = rec.tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut lines = vec![
+        format!("{}（{}）", rec.name, rec.id),
+        format!(
+            "驱动：{}  {}",
+            rec.driver,
+            crate::drivers_cmd::shown_config(&rec.driver, &rec.config)
+        ),
+        format!(
+            "标签：{}",
+            if tags.is_empty() {
+                "没有".to_string()
+            } else {
+                tags.join("、")
+            }
+        ),
+    ];
+    lines.extend(location_facts(meta, live, rec.id, daemon)?);
+    lines.push(format!(
+        "数据：{} 份副本，占 {}，压缩前是 {}",
+        o.replica_count,
+        size_text(o.replica_bytes),
+        size_text(o.content_bytes)
+    ));
+    lines.push(format!(
+        "只有这一份的 object {} 个（{}）；备用副本 {} 份（{}）；等待删除的文件 {} 个；被隔离的副本 {} 份",
+        o.only_copy_count,
+        size_text(o.only_copy_bytes),
+        o.fallback_replica_count,
+        size_text(o.fallback_replica_bytes),
+        o.pending_delete_count,
+        o.quarantined_count,
+    ));
+    let named = meta
+        .with(|c| policy_store::named_by(c, rec.id))
+        .map_err(|e| e.to_string())?;
+    if !named.is_empty() {
+        lines.push(format!(
+            "点名它的设置：{}（移除之前要先改掉）",
+            named.join("、")
+        ));
+    }
+    if rec.desired == DesiredState::Drained {
+        let blockers = layer.drain_blockers(rec.id).map_err(|e| e.to_string())?;
+        let (protected, waits) = (blockers.protected, blockers.waits);
+        let names = locations::names(meta).map_err(|e| e.to_string())?;
+        let config = policy_store::config(meta).map_err(|e| e.to_string())?;
+        let named_by = policy_store::placements_text(&config, &waits.named_placements);
+        lines.push(drain_note(
+            rec.drain_fallback,
+            protected,
+            &waits,
+            &named_by,
+            &names,
+        ));
+    }
+    for l in lines {
+        writeln!(out, "{l}").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -634,82 +734,46 @@ fn parse_tags(tags: &[String]) -> Result<Tags, Failure> {
     Ok(map)
 }
 
-const NOTHING_TO_PREVIEW: &str = "--dry-run 只预览改标签（--tag、--clear-tags）、启用（--desired enabled）和排空（--desired drained）；别的改动不会引起数据的复制";
-
-/// `location set` 的参数里会引起复制和移除的改动；参数不合理时说明。
-fn set_changes(
-    tags: &[String],
-    clear_tags: bool,
-    desired: Option<DesiredState>,
-    no_fallback: bool,
-) -> Result<Vec<LocationChange>, Failure> {
-    if no_fallback && desired != Some(DesiredState::Drained) {
-        return Err("--no-fallback 只能和 --desired drained 一起用".into());
-    }
-    let mut changes = Vec::new();
-    if clear_tags || !tags.is_empty() {
-        changes.push(LocationChange::Tags(parse_tags(tags)?));
-    }
-    match desired {
-        Some(DesiredState::Enabled) => changes.push(LocationChange::Enable),
-        Some(DesiredState::Drained) => changes.push(LocationChange::Drain {
-            fallback: !no_fallback,
-        }),
-        _ => {}
-    }
-    Ok(changes)
-}
-
-/// 带着 `--dry-run` 的 `location set`、`location remove` 预览哪个存储位置的什么改动。参数不合理、
-/// 没有可以预览的改动时说明。
-fn previewed(c: &LocationCommand) -> Result<(&str, Vec<LocationChange>), Failure> {
+/// 带着 `--dry-run` 的 `location set|enable|drain|remove` 预览哪个存储位置的什么改动。
+fn previewed(c: &LocationCommand) -> Result<(&str, LocationChange), Failure> {
     match c {
-        LocationCommand::Remove { name, .. } => Ok((name, vec![LocationChange::Remove])),
-        LocationCommand::Set {
+        LocationCommand::Remove { name, .. } => Ok((name, LocationChange::Remove)),
+        LocationCommand::Enable { name, .. } => Ok((name, LocationChange::Enable)),
+        LocationCommand::Drain {
+            name, no_fallback, ..
+        } => Ok((
             name,
-            tags,
-            clear_tags,
-            desired,
-            no_fallback,
-            ..
-        } => {
-            let desired = desired
-                .as_deref()
-                .map(|d| locations::parse_settable_desired(d).map_err(|e| e.to_string()))
-                .transpose()?;
-            let changes = set_changes(tags, *clear_tags, desired, *no_fallback)?;
-            if changes.is_empty() {
-                return Err(NOTHING_TO_PREVIEW.into());
-            }
-            Ok((name, changes))
+            LocationChange::Drain {
+                fallback: !no_fallback,
+            },
+        )),
+        LocationCommand::Set { name, tags, .. } => {
+            Ok((name, LocationChange::Tags(parse_tags(tags)?)))
         }
         _ => Err("这条命令没有预览".into()),
     }
 }
 
-/// 只预览这些改动的命令行参数（不含程序名）。
-fn preview_args(name: &str, changes: &[LocationChange]) -> Vec<String> {
+/// 只预览这个改动的命令行参数（不含程序名）。
+fn preview_args(name: &str, change: &LocationChange) -> Vec<String> {
     let mut flags = Vec::new();
-    for c in changes {
-        match c {
-            LocationChange::Remove => {
-                return ["location", "remove", "--dry-run", "--", name]
-                    .map(String::from)
-                    .into();
-            }
-            // 预览的是整体替换成这些。
-            LocationChange::Tags(tags) => {
-                flags.push("--clear-tags".to_string());
-                flags.extend(tags.iter().map(|(k, v)| format!("--tag={k}={v}")));
-            }
-            LocationChange::Enable => flags.push("--desired=enabled".into()),
-            LocationChange::Drain { fallback } => {
-                flags.push("--desired=drained".into());
-                flags.extend((!fallback).then(|| "--no-fallback".into()));
-            }
+    let command = match change {
+        LocationChange::Remove => "remove",
+        LocationChange::Enable => "enable",
+        LocationChange::Drain { fallback } => {
+            flags.extend((!fallback).then(|| "--no-fallback".to_string()));
+            "drain"
         }
-    }
-    let mut args = ["location", "set", "--dry-run"].map(String::from).to_vec();
+        // 预览的是整体替换成这些。
+        LocationChange::Tags(tags) => {
+            flags.push("--clear-tags".to_string());
+            flags.extend(tags.iter().map(|(k, v)| format!("--tag={k}={v}")));
+            "set"
+        }
+    };
+    let mut args = ["location", command, "--dry-run"]
+        .map(String::from)
+        .to_vec();
     args.extend(flags);
     args.extend(["--".into(), name.into()]);
     args
@@ -730,21 +794,21 @@ pub(crate) fn force_remove(name: &str) -> String {
 fn preview_first(
     db: &Option<PathBuf>,
     name: &str,
-    changes: &[LocationChange],
+    change: &LocationChange,
     only: bool,
 ) -> Result<(), Failure> {
     let result = (|| {
         if let Some(path) = db
             && let Some(ep) = running_daemon(path)?
         {
-            let args: Vec<_> = preview_args(name, changes)
+            let args: Vec<_> = preview_args(name, change)
                 .into_iter()
                 .map(Into::into)
                 .collect();
             return crate::remote::call(&ep, &args, None, &mut std::io::stdout().lock());
         }
         let o = open_all(db, Need::Report)?;
-        preview_here(&o, name, changes).map(drop)
+        preview_here(&o, name, change).map(drop)
     })();
     match result {
         Err(e) if !only => {
@@ -759,14 +823,14 @@ fn preview_first(
 fn preview_here(
     o: &Opened,
     name: &str,
-    changes: &[LocationChange],
+    change: &LocationChange,
 ) -> Result<LocationPreview, Failure> {
     for l in o.live.waiting() {
         let why = l.reason.map_or(String::new(), |r| format!("（{r}）"));
         println!("注意：存储位置 {} 没有接入{why}，预览按它离线估算", l.name);
     }
     let mut told = told_now_and_then(|text| eprintln!("{text}"));
-    print_preview(&o.layer, name, changes, &mut std::io::stdout(), &mut |at| {
+    print_preview(&o.layer, name, change, &mut std::io::stdout(), &mut |at| {
         told(at);
         true
     })
@@ -785,27 +849,28 @@ pub(crate) fn told_now_and_then(tell: impl Fn(String)) -> impl FnMut(Progress) {
     }
 }
 
-/// 执行带着 `--dry-run` 的 `location set`、`location remove`：打印预览，什么也不改。
+/// 执行带着 `--dry-run` 的 `location set|enable|drain|remove`：打印预览，什么也不改。
 pub(crate) fn preview_location(
     layer: &DataLayer,
     c: &LocationCommand,
     out: &mut dyn std::io::Write,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<(), Failure> {
-    let (name, changes) = previewed(c)?;
-    print_preview(layer, name, &changes, out, progress).map(drop)
+    let (name, change) = previewed(c)?;
+    print_preview(layer, name, &change, out, progress).map(drop)
 }
 
 fn print_preview(
     layer: &DataLayer,
     name: &str,
-    changes: &[LocationChange],
+    change: &LocationChange,
     out: &mut dyn std::io::Write,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<LocationPreview, Failure> {
+    let changes = std::slice::from_ref(change);
     let p = location_preview::preview(layer, name, changes, progress).map_err(|e| e.to_string())?;
     let p = p.ok_or("预览被取消了")?;
-    let mut text = String::from("预览（估算，按现在的副本和存储位置的状态）：\n");
+    let mut text = String::from("会引起的改动（估算，按现在的副本和存储位置的状态）：\n");
     for line in p.lines(changes) {
         text += &format!("  {line}\n");
     }
@@ -822,11 +887,11 @@ pub(crate) fn bring_online(
     match live.bring_online(layer, drivers().as_ref(), name) {
         Ok(locations::BroughtOnline::Already) => Ok(format!("{name} 已经在线")),
         Ok(locations::BroughtOnline::Online(DesiredState::Pending)) => Ok(format!(
-            "{name} 已上线：身份标记核对一致。它还没有启用，启用之前不往那里放任何数据：location set {name} --desired enabled"
+            "{name} 已上线：身份标记核对一致。它还没有启用，启用之前不往那里放任何数据：location enable {name}"
         )),
         Ok(locations::BroughtOnline::Online(d)) => Ok(format!(
-            "{name} 已上线：身份标记核对一致，恢复使用。现在的期望状态是 {}；要停用它，用 location set {name} --desired offline",
-            locations::desired_name(d)
+            "{name} 已上线：身份标记核对一致，恢复使用。现在的期望状态是{}；要停用它，用 location offline {name}",
+            d.label()
         )),
         Err(e) => Err(format!("{name} 没有上线：{e}")),
     }
@@ -859,7 +924,7 @@ fn check_cost(meta: &Meta, only: Option<&str>) -> Result<(), Failure> {
                     r.name,
                     every.describe(),
                     layer.label(),
-                    filestore_core::reserve::size_text(bytes)
+                    size_text(bytes)
                 );
             }
         }
@@ -894,12 +959,12 @@ fn named_while_draining(meta: &Meta, name: &str) -> Result<Option<String>, Failu
     }
     let mut out = format!("点名它的设置：{}（移除之前要先改掉）", named.join("、"));
     if named.iter().any(|n| n != policy_store::FALLBACK_LABEL) {
-        out += "。持久副本要求里没有别的存储位置可选时，这里的副本搬不走，排空不会完成：用 fs requirement set 换成或加上别的存储位置；搬不走的有多少看 location usage";
+        out += "。持久副本要求里没有别的存储位置可选时，这里的副本搬不走，排空不会完成：用 policy requirement set 换成或加上别的存储位置；搬不走的有多少看 location show";
     }
     Ok(Some(out))
 }
 
-/// 排空中的存储位置在 `location usage` 里多出的一行：这次排空用不用备用存储位置，挡着排空
+/// 排空中的存储位置在 `location show` 里多出的一行：这次排空用不用备用存储位置，挡着排空
 /// 完成的副本：别处放不下的、等别的存储位置上线的副本，和受保护的缓存副本（保底份数还要
 /// 它们、别处放不下）。`protected` 是（份数, 字节数），`named_by` 是因为点名了它、让 `waits.named`
 /// 放不下的设置。
@@ -923,10 +988,14 @@ fn drain_note(
             "这次排空不放到备用存储位置；其中保底份数需要的，重新排空并允许用备用存储位置后会放到那里"
         };
         let naming = format!(
-            "点名它的设置（{}）没有别的存储位置可选，用 fs requirement set 换成或加上别的存储位置，排空才能完成",
+            "点名它的设置（{}）没有别的存储位置可选，用 policy requirement set 换成或加上别的存储位置，排空才能完成",
             named_by.join("、")
         );
-        out += &format!("；别处放不下的副本 {}（{} 字节）：", unplaced.0, unplaced.1);
+        out += &format!(
+            "；别处放不下的副本 {} 份（{}）：",
+            unplaced.0,
+            size_text(unplaced.1)
+        );
         if waits.named.0 == unplaced.0 {
             out += &format!("{naming}。{why}");
         } else {
@@ -935,8 +1004,9 @@ fn drain_note(
             );
             if waits.named.0 > 0 {
                 out += &format!(
-                    "。其中 {} 份（{} 字节）是因为{naming}",
-                    waits.named.0, waits.named.1
+                    "。其中 {} 份（{}）是因为{naming}",
+                    waits.named.0,
+                    size_text(waits.named.1)
                 );
             }
         }
@@ -948,10 +1018,10 @@ fn drain_note(
             .map(|l| names.show(*l))
             .collect();
         out += &format!(
-            "；等存储位置 {} 上线的副本 {}（{} 字节）：策略要的副本里有的在那里，现在读不到；读得到之前这里的先留着，上线之后排空接着进行",
+            "；等存储位置 {} 上线的副本 {} 份（{}）：策略要的副本里有的在那里，现在读不到；读得到之前这里的先留着，上线之后排空接着进行",
             at.join("、"),
             waits.unreachable.0,
-            waits.unreachable.1
+            size_text(waits.unreachable.1)
         );
     }
     if protected.0 > 0 {
@@ -961,8 +1031,9 @@ fn drain_note(
             "别处放不下，这次排空不放到备用存储位置；要让排空完成，可以重新排空并允许用备用存储位置"
         };
         out += &format!(
-            "；受保护的缓存副本 {}（{} 字节）：保底份数还要它们，{why}。它们留在这里，排空不会完成",
-            protected.0, protected.1
+            "；受保护的缓存副本 {} 份（{}）：保底份数还要它们，{why}。它们留在这里，排空不会完成",
+            protected.0,
+            size_text(protected.1)
         );
     }
     out
@@ -974,7 +1045,7 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             let path = db.as_ref().ok_or("没有可用的默认位置，请用 --db 指定")?;
             println!("{}", path.display());
         }
-        MetadataCommand::Verify {
+        MetadataCommand::Check {
             file,
             master_key_file,
         } => {
@@ -1010,59 +1081,28 @@ pub(crate) fn metadata(db: &Option<PathBuf>, cmd: MetadataCommand) -> Result<(),
             println!("已从 {} 恢复到 {}", source.display(), target.display());
             println!("{}", next_steps(target));
         }
-        MetadataCommand::Snapshot { .. } => {
+        MetadataCommand::Snapshot(SnapshotCommand::Create { .. }) => {
             // 有常驻进程时已经转给它了，到这里说明没有：在这个进程里直接做。
             let o = open_all(db, Need::Data)?;
             let r = filestore_core::snapshot::take(&o.layer, &mut |_, _| true)
                 .map_err(|e| format!("元数据库快照失败：{e}"))?;
             println!("{}", r.message());
         }
-        MetadataCommand::Snapshots => {
+        MetadataCommand::Snapshot(SnapshotCommand::List { from }) if from.is_empty() => {
             let o = open_all(db, Need::Report)?;
             print_snapshots(None, &o.layer, &o.meta, &mut std::io::stdout().lock())?;
         }
-        MetadataCommand::SnapshotEvery { value, builtin } => {
-            use filestore_core::snapshot::{Every, every, set_every};
-            let meta = open_meta(db, true)?;
-            if builtin {
-                set_every(&meta, None).map_err(|e| e.to_string())?;
-            } else if let Some(v) = value {
-                set_every(&meta, Some(Every::parse(&v)?)).map_err(|e| e.to_string())?;
-            }
-            let now = every(&meta).map_err(|e| e.to_string())?;
-            println!(
-                "元数据库快照：{}{}（serve 或 mount 运行时按它做）",
-                now.value.describe(),
-                now.note()
-            );
-        }
-        MetadataCommand::SnapshotKeep { value, builtin } => {
-            use filestore_core::snapshot::{keep, set_keep};
-            let meta = open_meta(db, true)?;
-            if builtin {
-                set_keep(&meta, None).map_err(|e| e.to_string())?;
-            } else if let Some(v) = value {
-                set_keep(&meta, Some(v)).map_err(|e| e.to_string())?;
-            }
-            let now = keep(&meta).map_err(|e| e.to_string())?;
-            println!(
-                "每个存储位置留最新的 {} 份元数据库快照{}（下一次放好快照之后清理）",
-                now.value,
-                now.note()
-            );
-        }
-        MetadataCommand::Recover {
+        MetadataCommand::Snapshot(SnapshotCommand::List { from }) => list_snapshots_in(&from)?,
+        MetadataCommand::Snapshot(SnapshotCommand::Restore {
             from,
             fs,
             snapshot,
-            list,
             master_key_file,
-        } => recover(
+        }) => restore_snapshot(
             db,
             &from,
             fs.as_deref(),
             snapshot.as_deref(),
-            list,
             master_key_file.as_deref(),
         )?,
     }
@@ -1078,7 +1118,7 @@ fn taken(now: u64, at: u64) -> String {
     }
 }
 
-/// `metadata snapshots` 的输出：设置、最近一次、下一次、各存储位置上的快照。`tasks` 是常驻进程
+/// `metadata snapshot list` 的输出：设置、最近一次、下一次、各存储位置上的快照。`tasks` 是常驻进程
 /// 里的登记处；没有常驻进程时是 `None`，下一次的时间只是“它运行时”的。
 pub(crate) fn print_snapshots(
     tasks: Option<&filestore_core::tasks::Tasks>,
@@ -1125,7 +1165,7 @@ pub(crate) fn print_snapshots(
     let all = snapshot::list(layer).map_err(err)?;
     let next = match (snapshot::due_at(layer).map_err(err)?, running) {
         (_, true) => "正在做".to_string(),
-        (None, _) => "不定期做，只在手动时做（metadata snapshot）".to_string(),
+        (None, _) => "不定期做，只在手动时做（metadata snapshot create）".to_string(),
         (Some(_), _) if all.is_empty() => "还没有存储位置，添加之后才做".to_string(),
         (Some(t), _) if t <= now => "已经到期".to_string(),
         (Some(t), _) => format!("{}（{}后）", readable_time(t), length(t - now)),
@@ -1152,12 +1192,12 @@ pub(crate) fn print_snapshots(
             Ok(v) => w(
                 out,
                 format!(
-                    "  {}：{} 份，最新的是第 {} 份，取于 {}，{} 字节",
+                    "  {}：{} 份，最新的是第 {} 份，取于 {}，{}",
                     l.location,
                     v.len(),
                     v[0].seq,
                     taken(now, v[0].at_ms),
-                    v[0].size
+                    size_text(v[0].size)
                 ),
             )?,
         }
@@ -1212,16 +1252,9 @@ fn lock_for_recovery(
     Ok(lock)
 }
 
-/// `metadata recover`：元数据库丢失时，从存储位置目录里的快照恢复成 `--db` 指定的新元数据库。
-fn recover(
-    db: &Option<PathBuf>,
-    from: &[PathBuf],
-    fs: Option<&str>,
-    pick: Option<&str>,
-    list: bool,
-    master_key_file: Option<&std::path::Path>,
-) -> Result<(), Failure> {
-    use filestore_core::snapshot::{self, Source};
+/// 给出的存储位置目录，只读地打开。
+fn snapshot_sources(from: &[PathBuf]) -> Result<Vec<filestore_core::snapshot::Source>, Failure> {
+    use filestore_core::snapshot::Source;
     use filestore_core::storage::local::LocalStore;
     let mut sources = Vec::new();
     let mut given = std::collections::BTreeSet::new();
@@ -1244,43 +1277,61 @@ fn recover(
             store: Arc::new(store),
         });
     }
+    Ok(sources)
+}
+
+/// `metadata snapshot list --from`：这些目录里有哪些快照。
+fn list_snapshots_in(from: &[PathBuf]) -> Result<(), Failure> {
+    use filestore_core::snapshot;
+    let sources = snapshot_sources(from)?;
     let now = SystemClock.now().0;
-    if list {
-        let (by_fs, problems) = snapshot::scan(&sources);
-        for (label, why) in &problems {
-            println!("{label}：读不出：{why}");
-        }
-        if by_fs.is_empty() {
-            println!("没有找到元数据库快照");
-        }
-        for (id, found) in by_fs {
-            println!("文件系统 {id}：{} 份快照（新的在前）", found.len());
-            for f in &found {
-                println!(
-                    "  第 {} 份，取于 {}，{} 字节，在 {}\n    {}",
-                    f.name.seq,
-                    taken(now, f.name.at_ms),
-                    f.name.size,
-                    f.sources.join("、"),
-                    f.name.format()
-                );
-            }
-            let later = snapshot::later_than(&found, &found[0].name);
-            if let Some(newest) = later.first() {
-                println!(
-                    "  注意：有 {} 份序号没有第 {} 份大、时间却比它晚（其中最新的是第 {} 份，{}），像是两段历史：以前从旧的快照或备份恢复过，之后又取了新的（也可能只是时钟走错过）。恢复时要用 --snapshot 指定用哪一份",
-                    later.len(),
-                    found[0].name.seq,
-                    newest.name.seq,
-                    newest.name.format()
-                );
-            }
-        }
-        println!(
-            "恢复时用最新的（序号最大的）、核对通过的一份；要用别的，或者像是有两段历史时，加 --snapshot 名字"
-        );
-        return Ok(());
+    let (by_fs, problems) = snapshot::scan(&sources);
+    for (label, why) in &problems {
+        println!("{label}：读不出：{why}");
     }
+    if by_fs.is_empty() {
+        println!("没有找到元数据库快照");
+    }
+    for (id, found) in by_fs {
+        println!("文件系统 {id}：{} 份快照（新的在前）", found.len());
+        for f in &found {
+            println!(
+                "  第 {} 份，取于 {}，{}，在 {}\n    {}",
+                f.name.seq,
+                taken(now, f.name.at_ms),
+                size_text(f.name.size),
+                f.sources.join("、"),
+                f.name.format()
+            );
+        }
+        let later = snapshot::later_than(&found, &found[0].name);
+        if let Some(newest) = later.first() {
+            println!(
+                "  注意：有 {} 份序号没有第 {} 份大、时间却比它晚（其中最新的是第 {} 份，{}），像是两段历史：以前从旧的快照或备份恢复过，之后又取了新的（也可能只是时钟走错过）。恢复时要用 --snapshot 指定用哪一份",
+                later.len(),
+                found[0].name.seq,
+                newest.name.seq,
+                newest.name.format()
+            );
+        }
+    }
+    println!(
+        "恢复时用最新的（序号最大的）、核对通过的一份；要用别的，或者像是有两段历史时，加 --snapshot 名字"
+    );
+    Ok(())
+}
+
+/// `metadata snapshot restore`：元数据库丢失时，从存储位置目录里的快照恢复成 `--db` 指定的新元数据库。
+fn restore_snapshot(
+    db: &Option<PathBuf>,
+    from: &[PathBuf],
+    fs: Option<&str>,
+    pick: Option<&str>,
+    master_key_file: Option<&std::path::Path>,
+) -> Result<(), Failure> {
+    use filestore_core::snapshot;
+    let sources = snapshot_sources(from)?;
+    let now = SystemClock.now().0;
     let target = db.as_ref().ok_or("请用 --db 指定要恢复成的元数据库路径")?;
     if target.exists() {
         return Err(format!(
@@ -1377,7 +1428,7 @@ fn recover(
 /// 恢复成功之后接着做什么。
 fn next_steps(target: &std::path::Path) -> String {
     format!(
-        "接下来：接上所有的存储位置，启动 serve 或 mount，它会自己做一次完整性检查（也可以运行 filestore --db {} maintain check），认回后来搬过家的副本，找出读不出来的数据。检查查过全部存储位置之前不删除任何 object 文件、不移除任何副本（恢复后保护）",
+        "接下来：接上所有的存储位置，启动 serve 或 mount，它会自己做一次完整性检查（也可以运行 filestore --db {} check），认回后来搬过家的副本，找出读不出来的数据。检查查过全部存储位置之前不删除任何 object 文件、不移除任何副本（恢复后保护）",
         target.display()
     )
 }
@@ -1432,10 +1483,10 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
     }
 }
 
-/// `maintain tasks` 列出几条最近结束的任务。
+/// `task list` 列出几条最近结束的任务。
 const FINISHED_SHOWN: usize = 20;
 
-/// `maintain tasks` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
+/// `task list` 的输出。`tasks` 是常驻进程里的登记处；没有常驻进程时是 `None`，只说明这一点
 /// 并给出记在元数据库里的上次检查。
 pub(crate) fn print_tasks(
     tasks: Option<&filestore_core::tasks::Tasks>,
@@ -1454,7 +1505,7 @@ pub(crate) fn print_tasks(
     };
     let who = |o: Origin| match o {
         Origin::Manual => "手动开始",
-        Origin::Auto => "常驻进程发起",
+        Origin::Auto => "服务自己开始",
     };
     // 最近结束的任务：只列最近的几条，全部的在网页的任务页里。
     let print_finished = |out: &mut dyn std::io::Write,
@@ -1562,7 +1613,7 @@ pub(crate) fn print_tasks(
                         format!("下次约 {}后", length(s.next_at_ms - now))
                     } else if s.kind == Kind::PeriodicCheck {
                         // 到期之后要等常驻进程下一次查看，被同组的任务挡着，不只是同种。
-                        "已经到期：常驻进程每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）"
+                        "已经到期：服务每分钟看一次，看到就开始（同组的检查类任务在进行时等它结束）"
                             .into()
                     } else {
                         "等同种任务结束后就做".into()
@@ -1638,7 +1689,7 @@ pub(crate) fn exposed_text(meta: &Meta) -> Option<String> {
 }
 
 /// 概况：存储位置、策略、数据量，以及还有什么要处理。`daemon` 见 [`write_locations`]。
-pub(crate) fn maintain_status(
+pub(crate) fn print_status(
     out: &mut dyn std::io::Write,
     meta: &Meta,
     layer: &filestore_core::data::DataLayer,
@@ -1658,9 +1709,13 @@ pub(crate) fn maintain_status(
     .map_err(|e| e.to_string())?;
     writeln!(
         out,
-        "数据：{} 个 object，{} 字节，存下 {} 字节（压缩之后，一份副本）；可用空间 {free} / {total} 字节\
+        "数据：{} 个 object，{}，存下 {}（压缩之后，一份副本）；可用 {} / 总共 {}\
          （只算能接收新数据的存储位置，扣掉保留空间，同一个文件系统只算一次）",
-        survey.objects.0, survey.objects.1, survey.stored_bytes
+        survey.objects.0,
+        size_text(survey.objects.1),
+        size_text(survey.stored_bytes),
+        size_text(free),
+        size_text(total)
     )
     .map_err(|e| e.to_string())?;
     if let Some(w) = exposed_text(meta) {
@@ -1671,8 +1726,9 @@ pub(crate) fn maintain_status(
     if fallback > 0 {
         writeln!(
             out,
-            "{fallback} 个 object（{fallback_bytes} 字节）有副本临时放在备用存储位置上：\
-             持久副本补齐之后淘汰"
+            "{fallback} 个 object（{}）有副本临时放在备用存储位置上：\
+             持久副本补齐之后淘汰",
+            size_text(fallback_bytes)
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1683,7 +1739,7 @@ pub(crate) fn maintain_status(
         .map_err(|e| e.to_string())?
     {
         todo.push(format!(
-            "{text}：用 fs requirement set 或 fs policy 去掉或换掉。持久副本要求里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成"
+            "{text}：用 policy requirement set 或 policy set 去掉或换掉。持久副本要求里点名它的条目，剩下的凑得满份数的照常算达成，凑不满的、要求每个各一份的算未达成"
         ));
     }
     for l in live.waiting() {
@@ -1700,8 +1756,8 @@ pub(crate) fn maintain_status(
     let undecodable = filestore_core::data::undecodable_count(meta).map_err(|e| e.to_string())?;
     if undecodable > 0 {
         todo.push(format!(
-            "{undecodable} 个 object 的副本完好，但解不开，读不出来：运行 maintain check 看是哪些和原因。\
-             先用 metadata verify 看元数据库是否完好；是更新的版本写的就换用那个版本，不然只能从备份找回"
+            "{undecodable} 个 object 的副本完好，但解不开，读不出来：运行 filestore check 看是哪些和原因。\
+             先用 metadata check 看元数据库是否完好；是更新的版本写的就换用那个版本，不然只能从备份找回"
         ));
     }
     for s in &survey.short {
@@ -1710,7 +1766,7 @@ pub(crate) fn maintain_status(
             let selectors = s.policy.durable_requirement.iter().map(|c| &c.selector);
             let hint = policy_store::pending_hint(selectors, &live.locations());
             let how = if hint.is_empty() {
-                "先改持久副本要求（fs policy、fs binding、fs requirement set），或者添加符合条件的存储位置、取消排空"
+                "先改持久副本要求（policy set、policy binding、policy requirement set），或者添加符合条件的存储位置、取消排空"
             } else {
                 &hint
             };
@@ -1755,7 +1811,7 @@ pub(crate) fn maintain_status(
         let names = locations::names(meta).map_err(|e| e.to_string())?;
         for (loc, w) in &waits.at {
             todo.push(format!(
-                "{} 份副本（到期的缓存副本、多余的副本）等 {} 上线、确认别的副本完好之后才删：接上它就会自动处理，用 maintain waiting 查看",
+                "{} 份副本（到期的缓存副本、多余的副本）等 {} 上线、确认别的副本完好之后才删：接上它就会自动处理，用 maintain waiting list 查看",
                 w.cache.0 + w.surplus.0,
                 names.show(*loc)
             ));
@@ -1766,7 +1822,7 @@ pub(crate) fn maintain_status(
                 "{} 触到了保留空间，那里有 {} 份副本（{}）可以删，要先等 {} 上线，现在腾不出来",
                 names.show(*loc),
                 a.0,
-                filestore_core::reserve::size_text(a.1),
+                size_text(a.1),
                 needs.join("、")
             ));
         }
@@ -1784,7 +1840,7 @@ pub(crate) fn maintain_status(
         for p in pauses {
             let name = names.show(p.location);
             todo.push(format!(
-                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 maintain check 重新检查；确认真的丢了，用 maintain resume-repair {name} 继续修复",
+                        "{name} 暂停了自动修复，它上面 {} 份丢失、{} 份损坏的副本没有隔离：修好路径或挂载之后运行 filestore check 重新检查；确认真的丢了，用 maintain resume-repair {name} 继续修复",
                         p.missing, p.corrupt
                     ));
         }
@@ -1800,23 +1856,26 @@ pub(crate) fn maintain_status(
     Ok(())
 }
 
+fn status(db: &Option<PathBuf>) -> Result<(), Failure> {
+    let o = open_all(db, Need::Report)?;
+    let mut out = std::io::stdout().lock();
+    print_status(&mut out, &o.meta, &o.layer, &o.live, false)
+}
+
+fn check(db: &Option<PathBuf>) -> Result<(), Failure> {
+    let o = open_all(db, Need::Data)?;
+    let r = o.layer.check().map_err(|e| e.to_string())?;
+    let mut out = std::io::stdout().lock();
+    write_check_report(&mut out, &o.layer, &o.meta, &r)?;
+    // 修复改动了副本表：马上调和，补齐被隔离的、移除恢复之后多出来的。
+    if r.changed_replicas() {
+        reconcile_and_repair(&o.layer, &o.meta, "调和：", &mut out)?;
+    }
+    failed_check(&r)
+}
+
 pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(), Failure> {
     match cmd {
-        MaintainCommand::Tasks => {
-            // 有常驻进程时已经转给它了，到这里说明没有。
-            let o = open_all(db, Need::Nothing)?;
-            print_tasks(None, &o.layer, &o.meta, &mut std::io::stdout().lock())?;
-        }
-        MaintainCommand::Status => {
-            let o = open_all(db, Need::Report)?;
-            maintain_status(
-                &mut std::io::stdout().lock(),
-                &o.meta,
-                &o.layer,
-                &o.live,
-                false,
-            )?;
-        }
         MaintainCommand::Reclaim {
             now,
             location,
@@ -1842,27 +1901,16 @@ pub(crate) fn maintain(db: &Option<PathBuf>, cmd: MaintainCommand) -> Result<(),
                 .map_err(|e| e.to_string())?;
             println!("{}", reclaim_line(r));
         }
-        MaintainCommand::Check { .. } => {
-            let o = open_all(db, Need::Data)?;
-            let r = o.layer.check().map_err(|e| e.to_string())?;
-            let mut out = std::io::stdout().lock();
-            write_check_report(&mut out, &o.layer, &o.meta, &r)?;
-            // 修复改动了副本表：马上调和，补齐被隔离的、移除恢复之后多出来的。
-            if r.changed_replicas() {
-                reconcile_and_repair(&o.layer, &o.meta, "调和：", &mut out)?;
-            }
-            failed_check(&r)?;
-        }
-        MaintainCommand::Waiting => {
+        MaintainCommand::Waiting(WaitingCommand::List) => {
             let o = open_all(db, Need::Report)?;
             print_waiting(&o.layer, &o.meta, &mut std::io::stdout().lock())?;
         }
-        MaintainCommand::DeleteWaiting {
+        MaintainCommand::Waiting(WaitingCommand::Delete {
             location,
             surplus,
             no_cache,
             confirm,
-        } => {
+        }) => {
             let need = if confirm.is_some() {
                 Need::Data
             } else {
@@ -1990,7 +2038,7 @@ fn pending_lines(
         .filter(|(l, _)| only.is_none_or(|o| o == **l));
     Ok(shown
         .map(|(l, p)| {
-            let bytes = filestore_core::reserve::size_text(p.bytes);
+            let bytes = size_text(p.bytes);
             let size = match p.unsized_count {
                 0 => format!("，共 {bytes}"),
                 n if n < p.count => {
@@ -2206,7 +2254,7 @@ fn write_check_report(
     Ok(())
 }
 
-/// 常驻进程收到转来的 `maintain check|reconcile|reclaim`：作为手动开始的后台任务交给登记处
+/// 常驻进程收到转来的 `check`、`maintain reconcile|reclaim`：作为手动开始的后台任务交给登记处
 /// （同组的任务在进行时排在后面），结果同样记进后台事件。`no_wait` 时说明交出去了就返回；
 /// 否则等它做完，最多每两秒写一行进度，做完写出结果。命令行那一侧不再等（连接断了）时这边
 /// 也不再等，任务照常做完。任务失败、被取消或被中断，或者检查发现有 object 没有好副本时，
@@ -2289,7 +2337,7 @@ pub(crate) fn follow(
     if no_wait {
         writeln!(
             out,
-            "{label}已交给常驻进程（任务 {}），{state}。进度和结果用 maintain tasks 或网页的任务页查看",
+            "{label}已交给运行中的服务（任务 {}），{state}。进度和结果用 task list 或网页的任务页查看",
             s.id
         )
         .map_err(gone)?;
@@ -2297,7 +2345,7 @@ pub(crate) fn follow(
     }
     writeln!(
         out,
-        "{label}（任务 {}）{state}。按 Ctrl-C 只是不再等，任务在常驻进程里照常做完",
+        "{label}（任务 {}）{state}。按 Ctrl-C 只是不再等，任务在服务里照常做完",
         s.id
     )
     .map_err(gone)?;
@@ -2355,7 +2403,7 @@ fn unread_text(u: &filestore_core::data::Unconfirmed, names: &LocationNames) -> 
         let at: Vec<String> = u.too_many.iter().map(|l| names.show(*l)).collect();
         out += &format!("；{} 上读不出来的太多，暂时不再读那里来确认", at.join("、"));
     }
-    out + "：读出错的过一小时会再试，丢了、坏了的过一天；看看那些盘是不是坏了，修好之后运行 maintain check \
+    out + "：读出错的过一小时会再试，丢了、坏了的过一天；看看那些盘是不是坏了，修好之后运行 filestore check \
            马上重新检查"
 }
 
@@ -2365,7 +2413,6 @@ pub(crate) fn print_waiting(
     meta: &Meta,
     out: &mut dyn std::io::Write,
 ) -> Result<(), Failure> {
-    use filestore_core::reserve::size_text;
     let waits = layer.waits().map_err(|e| e.to_string())?;
     let mut lines = Vec::new();
     if waits.at.is_empty() {
@@ -2412,7 +2459,7 @@ pub(crate) fn print_waiting(
                 ""
             };
             lines.push(format!(
-                "  不想等：maintain delete-waiting {}{surplus}",
+                "  不想等：maintain waiting delete {}{surplus}",
                 names.show(*loc)
             ));
         }
@@ -2437,7 +2484,6 @@ pub(crate) fn delete_waiting_of(
     confirm: Option<String>,
     out: &mut dyn std::io::Write,
 ) -> Result<Option<filestore_core::data::DeleteWaiting>, Failure> {
-    use filestore_core::reserve::size_text;
     let id = locations::by_name(meta, location)
         .map_err(|e| e.to_string())?
         .id;
@@ -2495,7 +2541,7 @@ pub(crate) fn delete_waiting_of(
         lines.push(format!(
             "如果 {location} 已经坏了、找不回来，不要这样删，应当强制移除它：location remove {location} --force，先看会丢失什么"
         ));
-        let mut again = format!("maintain delete-waiting {location}");
+        let mut again = format!("maintain waiting delete {location}");
         if surplus {
             again += " --surplus";
         }
@@ -2551,15 +2597,15 @@ pub(crate) fn quarantine(
                 writeln!(out, "没有被隔离的副本。").map_err(gone)?;
                 return Ok(());
             }
-            writeln!(out, "被隔离的副本 {} 份，文件占用 {} 字节；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
-                t.count, t.bytes, t.missing_count, t.blocked_count).map_err(gone)?;
+            writeln!(out, "被隔离的副本 {} 份，文件占用 {}；其中丢失的 {} 份没有文件，{} 份要删除后才能在原处补一份",
+                t.count, size_text(t.bytes), t.missing_count, t.blocked_count).map_err(gone)?;
             for (id, at) in &t.by_location {
                 writeln!(
                     out,
-                    "  {}：{} 份，{} 字节",
+                    "  {}：{} 份，{}",
                     names.show(*id),
                     at.count,
-                    at.bytes
+                    size_text(at.bytes)
                 )
                 .map_err(gone)?;
             }
@@ -2578,7 +2624,7 @@ pub(crate) fn quarantine(
                     q.object,
                     names.show(q.location),
                     match q.reason {
-                        QuarantineReason::Corrupt => format!("损坏 {} 字节", q.size),
+                        QuarantineReason::Corrupt => format!("损坏 {}", size_text(q.size)),
                         QuarantineReason::Missing => "丢失".into(),
                     },
                     match q.refill {
@@ -2645,8 +2691,9 @@ pub(crate) fn quarantine(
                             until: t.latest_at,
                         },
                         format!(
-                            "{}{count} 份被隔离的副本（文件占用 {bytes} 字节）",
-                            on.map_or(String::new(), |n| format!("{n} 上的 "))
+                            "{}{count} 份被隔离的副本（文件占用 {}）",
+                            on.map_or(String::new(), |n| format!("{n} 上的 ")),
+                            size_text(bytes)
                         ),
                     )
                 }
@@ -2661,10 +2708,10 @@ pub(crate) fn quarantine(
                 .map_err(|e| e.to_string())?;
             writeln!(
                 out,
-                "已删除 {} 份被隔离的副本：{} 个文件（{} 字节）交给待删除，{} 份只删了记录",
+                "已删除 {} 份被隔离的副本：{} 个文件（{}）交给待删除，{} 份只删了记录",
                 done.count,
                 done.files,
-                done.bytes,
+                size_text(done.bytes),
                 done.count - done.files
             )
             .map_err(gone)?;

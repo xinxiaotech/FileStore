@@ -96,7 +96,7 @@ impl Part {
         }
     }
 
-    /// 接口和命令行里的代码名。
+    /// 接口里的代码名。
     pub fn code(self) -> &'static str {
         match self {
             Part::DurableRequirement => "durable_requirement",
@@ -104,10 +104,6 @@ impl Part {
             Part::Read => "read",
             Part::Write => "write",
         }
-    }
-
-    pub fn parse(s: &str) -> Option<Part> {
-        Part::ALL.into_iter().find(|p| p.code() == s)
     }
 }
 
@@ -1311,7 +1307,7 @@ pub fn pending_hint<'a>(
         return String::new();
     }
     format!(
-        "符合条件的存储位置 {} 还没有启用，不算在内：先启用（location set 名字 --desired enabled，或者在网页上点“启用”）。",
+        "符合条件的存储位置 {} 还没有启用，不算在内：先启用（location enable 名字，或者在网页上点“启用”）。",
         names.join("、")
     )
 }

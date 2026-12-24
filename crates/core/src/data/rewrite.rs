@@ -163,12 +163,9 @@ impl DataLayer {
                 continue;
             }
             let why = match l.desired {
-                DesiredState::ReadOnly => Some("只读"),
-                DesiredState::Drained => Some("排空中"),
-                DesiredState::Offline => Some("下线"),
-                DesiredState::Pending => Some("待启用"),
                 DesiredState::Enabled if !l.available() => Some("离线"),
                 DesiredState::Enabled => None,
+                desired => Some(desired.label()),
             };
             let unread = self.meta.with(|c| crate::unchecked::unread(c, l.id))?;
             let why = why.or(unread.then_some("还没有查过它上面实际有什么，查过之后再重写"));

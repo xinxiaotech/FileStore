@@ -390,6 +390,25 @@ pub fn desired_name(i: DesiredState) -> &'static str {
     }
 }
 
+/// 期望状态给人看的说法：设成排空的，这里已经没有副本时是“已排空”，还有时是“排空中”。
+pub fn desired_text(meta: &Meta, rec: &LocationRecord) -> Result<&'static str, DataError> {
+    if rec.desired == DesiredState::Drained && !has_replicas(meta, rec.id)? {
+        return Ok("已排空");
+    }
+    Ok(rec.desired.label())
+}
+
+/// 这里有没有算数的副本。
+fn has_replicas(meta: &Meta, id: LocationId) -> Result<bool, DataError> {
+    meta.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM replica WHERE location_id=?1 AND quarantined_at IS NULL)",
+            params![id.0.as_slice()],
+            |r| r.get(0),
+        )?)
+    })
+}
+
 pub fn parse_desired(s: &str) -> Option<DesiredState> {
     Some(match s {
         "pending" => DesiredState::Pending,
@@ -405,7 +424,8 @@ pub fn parse_desired(s: &str) -> Option<DesiredState> {
 pub fn parse_settable_desired(s: &str) -> Result<DesiredState, ControlError> {
     match parse_desired(s) {
         Some(DesiredState::Pending) => Err(ControlError::Invalid(
-            "不能改回待启用：它只在添加之后、启用之前。不想再往这里放数据时设为只读（read-only）或排空（drained）".into(),
+            "不能改回待启用：它只在添加之后、启用之前。不想再往这里放数据时设为只读，或者排空"
+                .into(),
         )),
         Some(d) => Ok(d),
         None => Err(ControlError::Invalid(
@@ -422,7 +442,7 @@ pub(crate) fn check_leaves_pending(
 ) -> Result<(), ControlError> {
     if from == DesiredState::Pending && to != DesiredState::Enabled {
         return Err(ControlError::NotNow(format!(
-            "存储位置 {name} 还没有启用，里面没有数据：先启用它（enabled），不要了就直接移除"
+            "存储位置 {name} 还没有启用，里面没有数据：先启用它，不要了就直接移除"
         )));
     }
     Ok(())
@@ -559,8 +579,8 @@ pub fn cancel_drain(meta: &Meta, name: &str) -> Result<DesiredState, ControlErro
         return Ok(back);
     }
     Err(ControlError::NotNow(format!(
-        "{name} 没有在排空（期望状态是 {}）",
-        desired_name(rec.desired)
+        "{name} 没有在排空（期望状态是{}）",
+        rec.desired.label()
     )))
 }
 
@@ -868,9 +888,7 @@ fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>
     match desired.as_deref().map(parse_desired) {
         None => return Ok(Some("它刚被移除了".into())),
         Some(Some(DesiredState::Enabled | DesiredState::ReadOnly)) => {
-            return Ok(Some(
-                "这个存储位置还在使用中：先设为排空（drained）或离线（offline）".into(),
-            ));
+            return Ok(Some("这个存储位置还在使用中：先排空，或者下线".into()));
         }
         Some(_) => {}
     }

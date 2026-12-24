@@ -379,6 +379,19 @@ pub enum DesiredState {
     Drained,
 }
 
+impl DesiredState {
+    /// 给人看的说法。排空是目标：搬完了的说成“已排空”，见 [`crate::locations::desired_text`]。
+    pub fn label(self) -> &'static str {
+        match self {
+            DesiredState::Pending => "待启用",
+            DesiredState::Enabled => "启用",
+            DesiredState::ReadOnly => "只读",
+            DesiredState::Offline => "下线",
+            DesiredState::Drained => "排空中",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservedState {
     Online,

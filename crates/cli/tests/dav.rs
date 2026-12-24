@@ -29,7 +29,7 @@ fn cli(db: &Path, args: &[&str]) {
 /// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
 fn create_fs(db: &Path, args: &[&str]) {
     cli(db, &[&["fs", "create"], args].concat());
-    cli(db, &["fs", "reserve", "0"]);
+    cli(db, &["fs", "set", "--reserve", "0"]);
 }
 
 fn start(db: &Path, auth: Option<&str>) -> (Server, String) {
@@ -419,7 +419,7 @@ fn a_chunked_upload_is_refused_instead_of_stored_empty() {
 fn an_upload_with_no_room_is_answered_as_insufficient_storage() {
     let (_dir, db) = setup();
     // 唯一的存储位置保留全部空间：放不下新数据。
-    cli(&db, &["fs", "reserve", "100%"]);
+    cli(&db, &["fs", "set", "--reserve", "100%"]);
     let (_server, addr) = start(&db, None);
     let (c, _, body) = req(&addr, "PUT", "/dav/full.bin", &[], &[7u8; 5000]);
     assert_eq!(c, 507, "{}", String::from_utf8_lossy(&body));
@@ -435,7 +435,7 @@ fn an_upload_with_no_room_is_answered_as_insufficient_storage() {
 fn an_upload_with_no_storage_location_to_take_it_is_not_called_insufficient_storage() {
     let (_dir, db) = setup();
     // 唯一的存储位置下线了：缺的不是空间，不能回答 507 让客户端以为盘满了。
-    cli(&db, &["location", "set", "d1", "--desired", "offline"]);
+    cli(&db, &["location", "offline", "d1"]);
     let (_server, addr) = start(&db, None);
     let (c, _, body) = req(&addr, "PUT", "/dav/off.bin", &[], &[7u8; 5000]);
     let body = String::from_utf8_lossy(&body);

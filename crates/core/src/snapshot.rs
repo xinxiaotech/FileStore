@@ -419,8 +419,8 @@ impl SnapshotReport {
             format!("{cancelled}元数据库快照一份也没有放成")
         } else {
             format!(
-                "{cancelled}元数据库快照（{} 字节）放到了 {} 个存储位置：{}",
-                self.size,
+                "{cancelled}元数据库快照（{}）放到了 {} 个存储位置：{}",
+                crate::reserve::size_text(self.size),
                 self.written.len(),
                 self.written.join("、")
             )
@@ -1172,10 +1172,6 @@ pub fn wanted(view: &dyn crate::placement::Locations) -> bool {
 /// 这个存储位置不能放 `size` 字节的快照的原因；能放是 `None`。
 fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String> {
     let why = match (l.desired, l.observed) {
-        (DesiredState::Pending, _) => "待启用",
-        (DesiredState::ReadOnly, _) => "只读",
-        (DesiredState::Offline, _) => "下线",
-        (DesiredState::Drained, _) => "排空中",
         (DesiredState::Enabled, ObservedState::Online) if layer.store_of(l.id).is_none() => {
             "没有接入"
         }
@@ -1190,6 +1186,7 @@ fn cannot_take(layer: &DataLayer, l: &LocationInfo, size: u64) -> Option<String>
             _ => return None,
         },
         (DesiredState::Enabled, _) => "离线，或正在确认是不是离线",
+        (desired, _) => desired.label(),
     };
     Some(why.into())
 }

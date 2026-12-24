@@ -25,14 +25,15 @@ mod remote;
 mod rules_cmd;
 mod serve;
 
-use clap::Parser;
+use clap::FromArgMatches;
 
 use cli::Cli;
 use commands::run;
 use open::default_db_path;
 
 fn main() -> ExitCode {
-    let mut cli = Cli::parse();
+    let parsed = cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&parsed).unwrap_or_else(|e| e.exit());
     if cli.db.is_none() {
         cli.db = default_db_path();
     }

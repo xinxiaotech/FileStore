@@ -57,7 +57,7 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
         )
         .map_err(|e| e.to_string())?;
         eprintln!(
-            "还没有文件系统 {}：请在浏览器打开 http://{}/ 创建。如果原来有、是元数据库丢了，不要创建：停止这个进程，用 metadata recover 从存储位置里的快照恢复",
+            "还没有文件系统 {}：请在浏览器打开 http://{}/ 创建。如果原来有、是元数据库丢了，不要创建：停止这个进程，用 metadata snapshot restore 从存储位置里的快照恢复",
             path.display(),
             setup.addr
         );
@@ -102,7 +102,7 @@ pub(crate) fn mount(
     db: &Option<PathBuf>,
     mountpoint: PathBuf,
     flags: MountFlags,
-    web: Option<String>,
+    listen: Option<String>,
     webdav: bool,
     subtree: String,
 ) -> Result<(), Failure> {
@@ -122,7 +122,7 @@ pub(crate) fn mount(
     {
         return Err(format!(
             "{shown} 记在这台机器的自动挂载里，记下的选项和这次给的不同（记下的：{}），没有挂载任何东西。\
-             要按这次的选项挂，先用 filestore mounts auto {shown} --off 去掉那条记录再运行；\
+             要按这次的选项挂，先用 filestore mounts auto {shown} off 去掉那条记录再运行；\
              要按记下的选项挂，就给同样的选项，或者用 serve 启动；也可以换一个目录",
             crate::mounts::line(&r.mountpoint, None, &r.subtree, r.flags, true, false)
         ));
@@ -131,7 +131,7 @@ pub(crate) fn mount(
     let stop = tx.clone();
     let daemon = start_daemon(
         opened,
-        web.as_deref(),
+        listen.as_deref(),
         webdav,
         Arc::new(move || {
             let _ = stop.send(());
@@ -185,7 +185,7 @@ pub(crate) fn mount(
     _db: &Option<PathBuf>,
     _mountpoint: PathBuf,
     _flags: MountFlags,
-    _web: Option<String>,
+    _listen: Option<String>,
     _webdav: bool,
     _subtree: String,
 ) -> Result<(), Failure> {

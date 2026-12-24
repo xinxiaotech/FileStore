@@ -109,8 +109,9 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
         let mut state = if l.encrypted { "加密" } else { "不加密" }.to_string();
         if l.left_count > 0 {
             state += &format!(
-                "，还有 {} 份以前写的副本（{} 字节）没有换过来，serve 或 mount 运行时会接着换",
-                l.left_count, l.left_bytes
+                "，还有 {} 份以前写的副本（{}）没有换过来，serve 或 mount 运行时会接着换",
+                l.left_count,
+                filestore_core::reserve::size_text(l.left_bytes)
             );
         }
         if !l.behind.is_empty() {
@@ -157,7 +158,7 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
         }
         if !l.snapshots_newer.is_empty() {
             state += &format!(
-                "。{} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了就删掉它们，再运行 metadata snapshot",
+                "。{} 上有恢复元数据库之前留下的、序号更大的快照，不会自动删：确认不要了就删掉它们，再运行 metadata snapshot create",
                 l.snapshots_newer.join("、")
             );
         }

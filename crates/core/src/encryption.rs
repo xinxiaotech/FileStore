@@ -197,7 +197,9 @@ fn room_for_overhead(
     let max = store.limits().max;
     if max < needed {
         return Err(KeyError::Other(format!(
-            "存储位置 {name} 的驱动一次最多存 {max} 字节，加密之后最大的一份要 {needed} 字节，放不下，不能启用加密"
+            "存储位置 {name} 的驱动一次最多存 {}，加密之后最大的一份要 {}，放不下，不能启用加密",
+            crate::reserve::size_text(max),
+            crate::reserve::size_text(needed)
         )));
     }
     Ok(())

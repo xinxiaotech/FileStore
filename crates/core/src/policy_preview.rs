@@ -17,6 +17,7 @@ use crate::data::{BlobId, DataError, replicas_judged};
 use crate::meta::Meta;
 use crate::placement::{DesiredState, LocationInfo, ObservedState, Policy, Selector, Tags};
 use crate::policy_store::{self, PolicyConfig};
+use crate::reserve::size_text;
 use crate::storage::{LocationId, ObjectId};
 
 /// 一条复制路线：从哪个存储位置（没有可读的持久副本时为空）复制到哪个，多少字节。
@@ -63,8 +64,8 @@ impl Later {
             until.push("恢复后保护结束".into());
         }
         format!(
-            "另有 {} 字节多余的副本现在先留着，等{}之后会回收",
-            self.bytes,
+            "另有 {} 多余的副本现在先留着，等{}之后会移除",
+            size_text(self.bytes),
             until.join("、")
         )
     }
@@ -111,16 +112,16 @@ impl Preview {
                 .iter()
                 .map(|r| {
                     format!(
-                        "{} → {} {} 字节",
+                        "{} → {} {}",
                         r.from.as_deref().unwrap_or("（没有可读的持久副本）"),
                         r.to,
-                        r.bytes
+                        size_text(r.bytes)
                     )
                 })
                 .collect();
             out.push(format!(
-                "预计复制 {} 字节：{}",
-                self.copy_bytes,
+                "预计复制 {}：{}",
+                size_text(self.copy_bytes),
                 routes.join("；")
             ));
         }
@@ -128,11 +129,11 @@ impl Preview {
             let from: Vec<String> = self
                 .reclaim_from
                 .iter()
-                .map(|(l, b)| format!("{l} {b} 字节"))
+                .map(|(l, b)| format!("{l} {}", size_text(*b)))
                 .collect();
             out.push(format!(
-                "预计回收 {} 字节：{}",
-                self.reclaim_bytes,
+                "预计移除 {}：{}",
+                size_text(self.reclaim_bytes),
                 from.join("；")
             ));
         }
@@ -148,12 +149,15 @@ impl Preview {
         for s in &self.short {
             out.push(match s.room {
                 Some(room) => format!(
-                    "存储位置 {} 空间不够：要放 {} 字节，扣掉保留空间还能放 {room} 字节",
-                    s.location, s.need
+                    "存储位置 {} 空间不够：要放 {}，扣掉保留空间还能放 {}",
+                    s.location,
+                    size_text(s.need),
+                    size_text(room)
                 ),
                 None => format!(
-                    "存储位置 {} 的可用空间未知，要放 {} 字节",
-                    s.location, s.need
+                    "存储位置 {} 的可用空间未知，要放 {}",
+                    s.location,
+                    size_text(s.need)
                 ),
             });
         }

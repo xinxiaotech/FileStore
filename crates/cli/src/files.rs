@@ -26,11 +26,12 @@ pub enum FileCommand {
         #[arg(short, long)]
         parents: bool,
     },
-    /// 把本地文件（或标准输入）写成一个文件，已存在则覆盖内容
+    /// 把本地文件写成一个文件，已存在则覆盖内容
     Put {
+        /// 本地文件；写 - 是从标准输入读
+        #[arg(value_name = "本地文件")]
+        source: PathBuf,
         path: String,
-        #[arg(long)]
-        file: Option<PathBuf>,
     },
     /// 读出文件内容到标准输出
     Cat { path: String },
@@ -68,8 +69,10 @@ pub enum FileCommand {
     /// 文件标签：决定普通文件按哪条绑定放置
     #[command(subcommand)]
     Tag(TagCommand),
-    /// 测速：在一个目录里建临时子目录，经过整个文件系统写、读、删一些文件，再直接测放了副本的存储
-    /// 位置，看慢在盘还是慢在系统。要一两分钟，测完删掉
+    /// 测速：看慢在盘还是慢在系统
+    ///
+    /// 在一个目录里建临时子目录，经过整个文件系统写、读、删一些文件，再直接测放了副本的存储位置。要
+    /// 一两分钟，测完删掉。
     Benchmark {
         dir: String,
         /// 要用到的存储位置在网络上时，确认可以占用流量（不加时说明最多要多少，不开始）
@@ -79,7 +82,7 @@ pub enum FileCommand {
         #[arg(long)]
         mounted: bool,
     },
-    /// 新文件规则：设在目录上，新建的普通文件自动打哪些标签；以及对已有文件应用
+    /// 新文件规则：设在目录上，新建的普通文件自动打哪些标签
     #[command(subcommand)]
     Rule(crate::rules_cmd::RuleCommand),
 }
@@ -87,7 +90,8 @@ pub enum FileCommand {
 #[derive(Subcommand)]
 pub enum TagCommand {
     /// 列出标签和各自的来源
-    Ls { path: String },
+    #[command(alias = "ls")]
+    List { path: String },
     /// 打标签：同一个键后写的生效，来源记成这次
     Set {
         path: String,
@@ -108,7 +112,8 @@ pub enum TagCommand {
         note: String,
     },
     /// 去掉标签
-    Rm {
+    #[command(alias = "rm")]
+    Remove {
         path: String,
         #[arg(value_name = "键", required = true)]
         keys: Vec<String>,
@@ -117,22 +122,25 @@ pub enum TagCommand {
 
 #[derive(Subcommand)]
 pub enum XattrCommand {
-    Get {
-        path: String,
-        name: String,
-    },
+    /// 读出一个扩展属性
+    Get { path: String, name: String },
+    /// 设置一个扩展属性
     Set {
         path: String,
         name: String,
         value: String,
     },
-    List {
-        path: String,
-    },
-    Rm {
-        path: String,
-        name: String,
-    },
+    /// 列出扩展属性的名字
+    #[command(alias = "ls")]
+    List { path: String },
+    /// 去掉一个扩展属性
+    #[command(alias = "rm")]
+    Remove { path: String, name: String },
+}
+
+/// `file put` 的本地文件写成 `-`：从标准输入读。
+pub fn is_stdin(source: &std::path::Path) -> bool {
+    source == std::path::Path::new("-")
 }
 
 fn e(err: FsError) -> String {
@@ -226,13 +234,12 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                 fs.mkdir(&ctx, dir, &name, 0o755, 0o022).map_err(e)?;
             }
         }
-        FileCommand::Put { path, file } => {
+        FileCommand::Put { source, path } => {
             let mut data = Vec::new();
-            match file {
-                Some(p) => data = std::fs::read(&p).map_err(|x| format!("{}：{x}", p.display()))?,
-                None => {
-                    io.stdin.read_to_end(&mut data).map_err(|x| x.to_string())?;
-                }
+            if is_stdin(&source) {
+                io.stdin.read_to_end(&mut data).map_err(|x| x.to_string())?;
+            } else {
+                data = std::fs::read(&source).map_err(|x| format!("{}：{x}", source.display()))?;
             }
             let (dir, name) = parent_of(fs, &ctx, &path)?;
             let ino = match fs.lookup(&ctx, dir, &name) {
@@ -330,13 +337,10 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
             let ino = resolve(fs, &ctx, &path)?;
             let a = fs.getattr(ino).map_err(e)?;
             outln!(io, "{}", describe(&a));
-            outln!(
-                io,
-                "修改 {}  变更 {}  访问 {}（毫秒）",
-                a.mtime.0,
-                a.ctime.0,
-                a.atime.0
-            );
+            let at = filestore_core::snapshot::readable_time;
+            outln!(io, "修改 {}", at(a.mtime.0));
+            outln!(io, "变更 {}", at(a.ctime.0));
+            outln!(io, "访问 {}", at(a.atime.0));
         }
         FileCommand::Chmod { mode, path } => {
             let m = u16::from_str_radix(&mode, 8).map_err(|_| format!("不是八进制权限：{mode}"))?;
@@ -364,7 +368,7 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
             .map_err(e)?;
         }
         FileCommand::Tag(t) => match t {
-            TagCommand::Ls { path } => {
+            TagCommand::List { path } => {
                 let ino = resolve(fs, &ctx, &path)?;
                 let now = SystemClock.now().0;
                 for t in fs.tags(&ctx, ino).map_err(e)? {
@@ -416,7 +420,7 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                         .map_err(|x| format!("{t}：{x}"))?;
                 }
             }
-            TagCommand::Rm { path, keys } => {
+            TagCommand::Remove { path, keys } => {
                 let ino = resolve(fs, &ctx, &path)?;
                 for k in &keys {
                     fs.remove_tag(&ctx, ino, k)
@@ -452,7 +456,7 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                     outln!(io, "{n}");
                 }
             }
-            XattrCommand::Rm { path, name } => {
+            XattrCommand::Remove { path, name } => {
                 let ino = resolve(fs, &ctx, &path)?;
                 fs.remove_xattr(&ctx, ino, &name).map_err(e)?;
             }

@@ -22,19 +22,24 @@ pub enum DriverCommand {
     /// 列出内置的和这台机器上装着的驱动：版本、状态、配置项、哪些存储位置在用
     ///
     /// 只读说明文件，不运行任何驱动。
+    #[command(alias = "ls")]
     List,
-    /// 启用一个外部驱动：同意在这台机器上运行它。程序变了（例如更新了）要重新启用
+    /// 启用一个外部驱动：同意在这台机器上运行它
+    ///
+    /// 程序变了（例如更新了）要重新启用。
     Enable {
         id: String,
         /// 不问，直接启用（脚本用）
         #[arg(long)]
         yes: bool,
     },
-    /// 停用一个外部驱动：不再运行它。还有没下线的存储位置在用时拒绝
-    Disable { id: String },
-    /// 测试一个外部驱动合不合乎存储的约定（给写驱动的人，也可以先用它试试网盘通不通）
+    /// 停用一个外部驱动：不再运行它
     ///
-    /// 在给出的目录下另起一个随机名字的子目录，做完删掉。驱动要先启用。
+    /// 还有没下线的存储位置在用时拒绝。
+    Disable { id: String },
+    /// 测试一个外部驱动合不合乎存储的约定
+    ///
+    /// 给写驱动的人用，也可以先用它试试网盘通不通。在给出的目录下另起一个随机名字的子目录，做完删掉。驱动要先启用。
     Test {
         id: String,
         /// 驱动的配置项，可重复，例如 -c path=/tmp/x
@@ -75,7 +80,7 @@ pub(crate) fn driver(db: &Option<PathBuf>, cmd: DriverCommand) -> Result<(), Fai
                 .collect();
             if !users.is_empty() {
                 return Err(format!(
-                    "存储位置 {} 在用驱动 {id}，没有停用。先把它们下线（filestore location set 名字 --desired offline；还没有启用的移除）再停用",
+                    "存储位置 {} 在用驱动 {id}，没有停用。先把它们下线（filestore location offline 名字；还没有启用的移除）再停用",
                     users.join("、")
                 ));
             }
@@ -87,6 +92,29 @@ pub(crate) fn driver(db: &Option<PathBuf>, cmd: DriverCommand) -> Result<(), Fai
             test(&id, &drivers().absolute(&id, parse_config(&config)?)?, big)
         }
     }
+}
+
+/// 一个存储位置的配置，给人看：密钥的值遮住。读不到驱动的说明时不知道哪些是密钥，外部驱动的只列出
+/// 配置项的名字。
+pub(crate) fn shown_config(driver: &str, config: &Config) -> String {
+    let builtin = builtin_drivers().iter().any(|d| d.info().name == driver);
+    let manifest = drivers().get(driver).ok().and_then(|d| d.manifest);
+    let shown = |k: &str| {
+        builtin
+            || manifest.as_ref().is_some_and(|m| {
+                let mut settings = m.settings.iter();
+                settings.any(|s| s.key == k && s.kind != Kind::Secret)
+            })
+    };
+    let items: Vec<String> = config
+        .0
+        .iter()
+        .map(|(k, v)| match shown(k) {
+            true => format!("{k}={v}"),
+            false => format!("{k}=（不显示）"),
+        })
+        .collect();
+    items.join("  ")
 }
 
 /// 用这个驱动的存储位置和期望状态。没有元数据库时是空的。

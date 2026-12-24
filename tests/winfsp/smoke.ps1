@@ -17,7 +17,7 @@ trap { Annotate ("失败：" + $_.Exception.Message + " @ 第 " + $_.InvocationI
 
 Fs fs create
 # 不保留空间：测试结果不取决于运行机器上还剩多少磁盘空间。
-Fs fs reserve 0
+Fs fs set --reserve 0
 Fs location add --enable d1 --driver local-dir -c "path=$work\disk"
 
 $log = "$work\mount.log"
@@ -87,7 +87,7 @@ try {
 
     Fs file mkdir /a
     Set-Content -Path "$work\x.txt" -Value "in a" -NoNewline
-    Fs file put /a/x.txt --file "$work\x.txt"
+    Fs file put "$work\x.txt" /a/x.txt
     Fs mount Y: --subtree /a
     Fs mount Z: --read-only
     $deadline = (Get-Date).AddSeconds(20)

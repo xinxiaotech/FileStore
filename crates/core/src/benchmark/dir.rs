@@ -478,7 +478,7 @@ pub fn test_os_dir(
     if m.cached {
         out.push("  读的速度可能来自系统缓存，比盘实际的快".into());
     } else {
-        out.push("  挂载点里的目录，读的数据可能还在常驻进程那一边的系统缓存里".into());
+        out.push("  挂载点里的目录，读的数据可能还在服务那一边的系统缓存里".into());
     }
     if let Some(why) = stopped {
         out.push(format!("  只测完 {} 轮就停下了：{why}", m.rounds.len()));

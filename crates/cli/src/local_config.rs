@@ -162,7 +162,7 @@ impl AutoMounts {
         };
         self.parse(&text).map_err(|e| {
             format!(
-                "本机配置 {} 看不懂（{e}）；没有改动它，修好或移走它之后重启常驻进程",
+                "本机配置 {} 看不懂（{e}）；没有改动它，修好或移走它之后重启服务（serve 或 mount）",
                 self.file.display()
             )
         })
@@ -234,7 +234,7 @@ impl AutoMounts {
 
     fn render(&self, saved: &Saved) -> Result<String, String> {
         let mut s = format!(
-            "# FileStore 的本机配置：常驻进程启动时要自动挂载的挂载，和 WebDAV 开不开。由 filestore 写入，常驻进程运行时不要手工修改。\n{HEADER} {VERSION}\ndb {}\n",
+            "# FileStore 的本机配置：服务（serve 或 mount）启动时要自动挂载的挂载，和 WebDAV 开不开。由 filestore 写入，服务运行时不要手工修改。\n{HEADER} {VERSION}\ndb {}\n",
             escape(&self.db)
         );
         if saved.webdav {

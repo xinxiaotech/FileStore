@@ -833,7 +833,7 @@ fn finish(
             interrupted,
             lost,
             message: if interrupted {
-                format!("常驻进程停止，被中断（{message}）")
+                format!("服务停止，被中断（{message}）")
             } else {
                 message
             },
@@ -989,7 +989,7 @@ fn load(meta: &Meta, mark: bool) -> Result<(u64, VecDeque<Finished>), DataError>
 }
 
 /// 常驻进程上次没有正常停止、任务没来得及记下结果时的说法。
-pub const INTERRUPTED_UNCLEAN: &str = "常驻进程没有正常停止，被中断";
+pub const INTERRUPTED_UNCLEAN: &str = "服务没有正常停止，被中断";
 
 fn record(st: &mut State, f: Finished) {
     st.finished.push_back(f);
@@ -1308,7 +1308,7 @@ impl Tasks {
                 ok: true,
                 cancelled: true,
                 interrupted: true,
-                message: "排着时常驻进程停止，被中断，没有开始".into(),
+                message: "排着时服务停止，被中断，没有开始".into(),
                 lost: 0,
             };
             record(&mut st, f.clone());
@@ -1961,7 +1961,7 @@ mod tests {
         let q = f.iter().find(|f| f.id == queued.id).unwrap();
         assert!(q.interrupted && q.message.contains("没有开始"));
         let r = f.iter().find(|f| f.id != queued.id).unwrap();
-        assert!(r.interrupted && r.message.starts_with("常驻进程停止，被中断"));
+        assert!(r.interrupted && r.message.starts_with("服务停止，被中断"));
         assert!(ran.lock().unwrap().is_empty());
     }
 

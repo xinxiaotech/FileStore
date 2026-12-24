@@ -280,7 +280,7 @@ impl RecoveryHold {
         let from = self.origin.label();
         let Some(c) = &self.checked else {
             return format!(
-                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复后保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 maintain check；被打断了会接着查，已经核对过的不重读"
+                "元数据库是从{from}恢复的，还没有做完恢复之后的完整性检查。做完之前不删除任何 object 文件、不移除任何副本（恢复后保护）。serve 或 mount 运行时会自己开始这次检查，也可以运行 filestore check；被打断了会接着查，已经核对过的不重读"
             );
         };
         let pending = |id: &&LocationId| {
@@ -308,11 +308,11 @@ impl RecoveryHold {
                 names(&unused)
             ));
             then.push(
-                "启用还没有启用的（location set 名字 --desired enabled）之后，serve 或 mount 运行时会自己再检查一次",
+                "启用还没有启用的（location enable 名字）之后，serve 或 mount 运行时会自己再检查一次",
             );
         }
         format!(
-            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复后保护）。{}；确定不等它们了，运行 maintain release-recovery-hold",
+            "元数据库是从{from}恢复的，恢复之后的完整性检查没有查全这些存储位置：{}。快照或备份之后可能有副本搬到了那里，所以仍然不删除任何 object 文件、不移除任何副本（恢复后保护）。{}；确定不等它们了，运行 filestore maintain release-recovery-hold",
             unchecked.join("；"),
             then.join("；")
         )
@@ -389,7 +389,7 @@ pub fn release(meta: &Meta) -> Result<RecoveryHold, DataError> {
     let h = hold(meta)?.ok_or_else(|| DataError::NotNow("现在没有恢复后保护，不用解除".into()))?;
     if h.checked.is_none() {
         return Err(DataError::NotNow(
-            "恢复之后还没有做完过一次完整性检查，不能解除恢复后保护：先检查（maintain check，或等 serve 做完）".into(),
+            "恢复之后还没有做完过一次完整性检查，不能解除恢复后保护：先检查（check，或等 serve 做完）".into(),
         ));
     }
     clear(meta)?;

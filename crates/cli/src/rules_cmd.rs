@@ -14,10 +14,11 @@ use crate::files::{Io, outln};
 #[derive(Subcommand)]
 pub enum RuleCommand {
     /// 列出全部新文件规则（目录已删除的失效规则也列出，带编号）
-    Ls,
+    #[command(alias = "ls")]
+    List,
     /// 查看一个目录的规则，以及它从哪个上级目录继承规则
     Show { dir: String },
-    /// 设置一个目录的规则（整组替换）。已经打下的标签不动
+    /// 设置一个目录的规则（整组替换）；已经打下的标签不动
     Set {
         dir: String,
         #[arg(
@@ -32,8 +33,11 @@ pub enum RuleCommand {
         )]
         lines: Vec<String>,
     },
-    /// 删除规则：给目录，或者用 --id 给编号（失效的规则只能用编号）。它打过的标签保留
-    Rm {
+    /// 去掉一个目录的规则；它打过的标签保留
+    ///
+    /// 给目录，或者用 --id 给编号（失效的规则只能用编号）。
+    #[command(alias = "rm")]
+    Remove {
         #[arg(required_unless_present = "id", conflicts_with = "id")]
         dir: Option<String>,
         #[arg(long)]
@@ -41,7 +45,9 @@ pub enum RuleCommand {
     },
     /// 把一条失效的规则（按编号）重新设到一个目录上
     Attach { id: i64, dir: String },
-    /// 对一个目录下已有的普通文件按规则算一遍：列出改动，再按选中的组执行
+    /// 对一个目录下已有的普通文件应用规则
+    ///
+    /// 按规则算一遍，列出改动，再按选中的组执行。
     Apply {
         dir: String,
         /// 只列出改动，不执行
@@ -129,7 +135,7 @@ fn changes_text(c: &[TagChange]) -> String {
 pub(crate) fn run(fs: &Fs, cmd: RuleCommand, io: &mut Io) -> Result<(), String> {
     let e = |x: filestore_core::naming::FsError| x.to_string();
     match cmd {
-        RuleCommand::Ls => {
+        RuleCommand::List => {
             let rules = fs.new_file_rules().map_err(e)?;
             if rules.is_empty() {
                 outln!(io, "没有新文件规则。");
@@ -178,7 +184,7 @@ pub(crate) fn run(fs: &Fs, cmd: RuleCommand, io: &mut Io) -> Result<(), String> 
                 }
             );
         }
-        RuleCommand::Rm { dir, id } => {
+        RuleCommand::Remove { dir, id } => {
             let id = match (dir, id) {
                 (_, Some(id)) => id,
                 (Some(dir), None) => {

@@ -15,7 +15,7 @@ pub(crate) fn parse_kind(req: &Request) -> Result<Kind, (u16, String)> {
     match Kind::parse(param(req, "task")?) {
         Some(Kind::ResumeRepair) => Err(bad("继续修复要指定存储位置，用 /api/repair/resume")),
         Some(Kind::DeleteWaiting) => Err(bad("不等了直接删要说是哪一批，用 /api/waiting/delete")),
-        Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由常驻进程自己发起")),
+        Some(Kind::Recheck) => Err(bad("读到损坏之后的核对由服务自己开始")),
         Some(Kind::ApplyRules) => Err(bad(
             "对已有文件应用新文件规则要先列出改动再挑选开始，用 /api/rules/apply/plan 和 /api/rules/apply/start",
         )),
