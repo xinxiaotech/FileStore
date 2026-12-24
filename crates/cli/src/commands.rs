@@ -2159,7 +2159,7 @@ fn reconcile_and_repair(
 /// 一次调和的结果的一句话。
 fn reconcile_line(r: &filestore_core::data::ReconcileReport) -> String {
     format!(
-        "检查 {} 个 object：复制 {}，移除多余 {}，未达成 {}，出错 {}{}",
+        "看了 {} 个 object：复制 {}，移除多余 {}，未达成 {}，出错 {}{}",
         r.checked,
         r.copied,
         r.removed,

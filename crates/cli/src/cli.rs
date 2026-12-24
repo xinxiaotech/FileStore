@@ -701,10 +701,10 @@ fn tidied(c: clap::Command) -> clap::Command {
 fn joined(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let wide = |i: usize| chars.get(i).is_some_and(|c| !c.is_ascii());
-    let kept = chars
-        .iter()
-        .enumerate()
-        .filter(|&(i, c)| *c != ' ' || i == 0 || !wide(i - 1) || !wide(i + 1));
+    let kept = chars.iter().enumerate().filter(|&(i, c)| {
+        let stop = i > 0 && "。，：；、（）".contains(chars[i - 1]);
+        *c != ' ' || i == 0 || !(stop || wide(i - 1) && wide(i + 1))
+    });
     kept.map(|(_, c)| *c).collect()
 }
 
