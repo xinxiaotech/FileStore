@@ -284,7 +284,6 @@ fn is_local_host(h: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Host 和 Origin 检查，拒绝时返回响应。
 /// 是否设置了登录（环境变量 `FILESTORE_AUTH=用户名:密码`）。
 pub(crate) fn auth_configured() -> bool {
     std::env::var("FILESTORE_AUTH").is_ok_and(|v| !v.is_empty())
@@ -326,6 +325,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 登录，没有设置登录时是 Host 和 Origin 的检查；拒绝时返回响应。
 fn guard(req: &Request) -> Option<Response> {
     if auth_configured() {
         // 有登录保护时，没有通过认证的请求一律拒绝；通过的可以从任何地址访问，
@@ -340,16 +340,15 @@ fn guard(req: &Request) -> Option<Response> {
         ));
         return Some(r);
     }
-    if svc_is_loopback_required() {
-        match req.headers.get("host") {
-            Some(h) if is_local_host(h) => {}
-            _ => return Some(Response::error(403, "host not allowed")),
-        }
-        if let Some(o) = req.headers.get("origin") {
-            let host = o.split("://").nth(1).unwrap_or("");
-            if !is_local_host(host) {
-                return Some(Response::error(403, "origin not allowed"));
-            }
+    // 没有登录时只接受用本机的地址打开的页面，免得别的网页借浏览器发请求。
+    match req.headers.get("host") {
+        Some(h) if is_local_host(h) => {}
+        _ => return Some(Response::error(403, "host not allowed")),
+    }
+    if let Some(o) = req.headers.get("origin") {
+        let host = o.split("://").nth(1).unwrap_or("");
+        if !is_local_host(host) {
+            return Some(Response::error(403, "origin not allowed"));
         }
     }
     None
@@ -394,11 +393,6 @@ fn handle(svc: &Services, mut req: Request) -> Response {
         Ok(r) => r,
         Err((code, msg)) => Response::error(code, &msg),
     }
-}
-
-/// Host 校验始终开启（监听在非本机地址时用户也是用自己的地址访问，这时放开）。
-fn svc_is_loopback_required() -> bool {
-    std::env::var("FILESTORE_WEB_ANY_HOST").is_err()
 }
 
 type R = Result<Response, (u16, String)>;
@@ -1080,8 +1074,6 @@ fn status(svc: &Services) -> Response {
                     .is_none_or(|l| listen_is_loopback(l))
                     .to_string(),
             ),
-            // 没有登录时也接受用别的地址打开的请求（FILESTORE_WEB_ANY_HOST）。
-            ("any_host", (!svc_is_loopback_required()).to_string()),
             (
                 // 只数挂着的：被外部卸载的留在列表里，但不算。
                 "mount_count",

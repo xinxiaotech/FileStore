@@ -8,7 +8,6 @@ export const accessLocal: AccessInfo = {
   listenLocal: true,
   viaProxy: false,
   auth: false,
-  anyHost: false,
   canChange: true,
   webdav: { on: false, address: 'http://127.0.0.1:8080/dav/', byFlag: false, recorded: false },
 }
@@ -37,11 +36,8 @@ export const accessProxy: AccessInfo = {
 /** 监听在网络上，没有登录。 */
 export const accessExposed: AccessInfo = { ...accessNetwork, webAddress: 'http://127.0.0.1:8080/', auth: false, webdav: { on: true, address: 'http://127.0.0.1:8080/dav/', byFlag: true, recorded: false } }
 
-/** 同上，还放开了用别的地址打开；页面从别的机器打开，不能开关。 */
-export const accessExposedAnyHost: AccessInfo = { ...accessNetwork, auth: false, anyHost: true, canChange: false, webdav: { ...accessNetwork.webdav, on: false, recorded: false } }
+/** 同上，页面经端口转发（比如容器的）打开：服务看到的不是本机来的连接，不能开关。 */
+export const accessForwarded: AccessInfo = { ...accessExposed, canChange: false, webdav: { ...accessExposed.webdav, on: false, byFlag: false } }
 
 /** 在代理后面，没有登录：代理放进来的谁都能用。 */
 export const accessProxyExposed: AccessInfo = { ...accessProxy, auth: false, webdav: { ...accessProxy.webdav, byFlag: false } }
-
-/** 只监听本机、没有登录，为代理放开了用别的地址打开；页面在本机打开。 */
-export const accessLocalAnyHost: AccessInfo = { ...accessLocalWebdav, anyHost: true }

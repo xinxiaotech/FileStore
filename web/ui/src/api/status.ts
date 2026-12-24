@@ -42,8 +42,6 @@ export interface Status {
   auth: boolean
   /** 只监听本机。 */
   listenLocal: boolean
-  /** 没有登录时也接受用别的地址打开的请求。 */
-  anyHost: boolean
   mountCount: number
   tileSize: number | null
   /** 元数据库的结构版本。 */

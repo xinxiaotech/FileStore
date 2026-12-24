@@ -1,8 +1,8 @@
 import type { AccessInfo } from '../model/access'
 import { Card, Chip, Kv, Note } from './parts'
 
-/** 没有登录，别的机器又连得到：监听在网络上，或者只监听本机但前面有代理（或者为代理放开了地址）。 */
-const exposed = (a: AccessInfo) => !a.auth && (!a.listenLocal || a.viaProxy || a.anyHost)
+/** 没有登录，别的机器又连得到：监听在网络上，或者只监听本机但前面有代理。 */
+const exposed = (a: AccessInfo) => !a.auth && (!a.listenLocal || a.viaProxy)
 
 const Login = () => <>设置登录（环境变量 <span className="mono">FILESTORE_AUTH=用户名:密码</span>）</>
 
@@ -12,9 +12,8 @@ export function ExposedNote({ a }: { a: AccessInfo }) {
   if (a.listenLocal) {
     return (
       <Note kind="bad">
-        <b>{a.viaProxy ? '没有登录，却能经代理连到。' : '没有登录，却放开了用别的地址打开。'}</b>
-        {a.viaProxy ? '服务只监听本机，但这个页面是经代理打开的：' : '服务只监听本机，但前面有代理时，'}
-        {`代理放进来的任何人都能看、改、删全部文件${a.canChange ? '，还能管理挂载、开关 WebDAV' : ''}。`}
+        <b>没有登录，却能经代理连到。</b>
+        {`服务只监听本机，但这个页面是经代理打开的：代理放进来的任何人都能看、改、删全部文件${a.canChange ? '，还能管理挂载、开关 WebDAV' : ''}。`}
         请<Login />再重新启动服务，或者确认代理自己要求登录。
       </Note>
     )
@@ -23,9 +22,7 @@ export function ExposedNote({ a }: { a: AccessInfo }) {
     <Note kind="bad">
       <b>没有登录，却能从网络上连到。</b>
       {`服务监听在 ${a.listen}。`}
-      {a.anyHost
-        ? '能连到这里的任何设备都能看、改、删全部文件。'
-        : '普通的浏览器和客户端用别的地址打开会被拒绝，但伪造一个请求头就能绕过去，之后能看、改、删全部文件。'}
+      普通的浏览器和客户端用别的地址打开会被拒绝，但伪造一个请求头就能绕过去，之后能看、改、删全部文件。
       请<Login />，或者只监听本机（<span className="mono">--listen 127.0.0.1:端口</span>），再重新启动服务。
     </Note>
   )
@@ -35,17 +32,17 @@ function whoText(a: AccessInfo) {
   if (a.listenLocal) {
     const direct = `直接连的只有 ${a.host} 这台机器`
     if (a.viaProxy) return `${direct}；你现在是经代理打开的，还有谁能连由代理决定`
-    return a.anyHost ? `${direct}；前面有代理时，还有谁能连由代理决定` : direct
+    return direct
   }
-  return a.auth || a.anyHost ? `能从网络上连到 ${a.host} 的设备` : `能从网络上连到 ${a.host} 的设备（用别的地址打开会被拒绝，但拦不住有意的人）`
+  return a.auth ? `能从网络上连到 ${a.host} 的设备` : `能从网络上连到 ${a.host} 的设备（用别的地址打开会被拒绝，但拦不住有意的人）`
 }
 
 const loginText = (a: AccessInfo) => (a.auth ? '要用户名和密码' : exposed(a) ? <Chip kind="bad">没有登录</Chip> : '不用登录')
 
 /** 手机连不连得上，怎么连。 */
 function phoneText(a: AccessInfo) {
-  if (a.listenLocal && !a.viaProxy) return a.anyHost ? '直接连不上，要经代理。' : `现在连不上：直接连的只有 ${a.host}。`
-  if (!a.listenLocal && !a.auth && !a.anyHost) return '现在连不上：没有登录时，用别的地址打开会被拒绝。先设置登录。'
+  if (a.listenLocal && !a.viaProxy) return `现在连不上：直接连的只有 ${a.host}。`
+  if (!a.listenLocal && !a.auth) return '现在连不上：没有登录时，用别的地址打开会被拒绝。先设置登录。'
   return '用支持 WebDAV 的文件管理应用，填上面的地址。'
 }
 
