@@ -18,7 +18,7 @@ use rusqlite::Connection;
 use crate::check_valid_for::Recent;
 use crate::data::forecast::{Forecast, forecast};
 use crate::data::replica_stream::{ReplicaStream, id_at};
-use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica};
+use crate::data::{BlobId, DataError, DataLayer, ObjectReplicas, Replica, unconfirmed};
 use crate::locations::{ControlError, LossDigest, LossKind};
 use crate::placement::{
     DesiredState, LocationInfo, ObservedState, Policy, ReplicaRequirementClause, Selector, Tags,
@@ -1075,6 +1075,11 @@ impl Compare<'_> {
                 return (Obstacle::Held, held.map(|r| r.loc).collect());
             }
             if self.input.draining() && self.on_hold {
+                // 保护结束之后还要等离线的上线才确认得了的，说后一个：和排空之后的状态一样。
+                let at = unconfirmed(&policy.min_copies, view, replicas, self.input.loc);
+                if !at.is_empty() {
+                    return (Obstacle::Unreachable, at);
+                }
                 return (Obstacle::RecoveryHold, Vec::new());
             }
             return (Obstacle::MinCopies, Vec::new());

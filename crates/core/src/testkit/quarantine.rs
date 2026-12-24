@@ -614,12 +614,13 @@ fn deleting_all_can_be_limited_to_one_location_and_to_what_was_listed() {
 
 // ---- 检查时修复 ----
 
-/// 写两个 object（各两份），返回按检查的顺序（记下的先后）排好的副本。
+/// 写两个 object（各两份），返回按检查的顺序（一个存储位置接一个，各自按记下的先后）排好的副本。
 fn two_objects(m: &Multi) -> Vec<(ObjectId, LocationId)> {
     one_object(m);
     one_object(m);
     let rows = m.meta.with(|c| {
-        let mut st = c.prepare("SELECT object_id, location_id FROM replica ORDER BY rowid")?;
+        let mut st =
+            c.prepare("SELECT object_id, location_id FROM replica ORDER BY location_id, rowid")?;
         let rows = st.query_map([], |r| Ok((ObjectId(r.get(0)?), LocationId(r.get(1)?))))?;
         Ok(rows.collect::<Result<_, _>>()?)
     });
@@ -732,9 +733,10 @@ fn a_replica_is_never_quarantined_on_the_strength_of_itself() {
 fn nothing_is_quarantined_when_the_good_replica_cannot_be_read_at_repair_time() {
     let m = Multi::new(2, copies(2));
     let rows = two_objects(&m);
-    let (object, bad) = rows[0];
-    let good = rows[1].1;
-    assert_eq!(rows[1].0, object);
+    // 好的那份先读，坏的那份在后读的存储位置上。
+    let (object, good) = rows[0];
+    let bad = rows[1..].iter().find(|r| r.0 == object).unwrap().1;
+    assert_ne!(good, bad);
     m.controls[Multi::index_of(bad)].overwrite_directly(object, b"garbage".to_vec());
     // 好的那份在扫描时通过了，之后它所在的存储位置离线：修复时找不到当下通过的副本。
     let r = m
