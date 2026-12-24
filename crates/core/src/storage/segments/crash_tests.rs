@@ -427,6 +427,97 @@ fn an_error_at_every_step_loses_nothing_confirmed() {
     }
 }
 
+/// 随机的一段经历：出错、断电、进程被杀、正常停下随便接在一起，接入的时候也会出错和断电，之后接着用。
+fn ordeal(seed: u64) -> Result<(), String> {
+    let mut r = Random(seed ^ 0x5eed);
+    let sim = Sim::new(seed);
+    if r.chance(20) {
+        sim.short();
+    }
+    let mut p = Play::new(sim, seed);
+    for _ in 0..2 + r.below(8) {
+        p.sim.no_fault();
+        match r.below(4) {
+            0 => p.sim.cut_after(1 + r.below(40)),
+            1 => p.sim.fault_after(1 + r.below(30), Fault::Io),
+            2 => p.sim.fault_after(1 + r.below(30), Fault::Full),
+            _ => {}
+        }
+        if p.engine.is_none() {
+            // 出错时不接入，再试；断电了就不试了。
+            while !p.sim.is_off() && p.open().is_err() {}
+            if !p.sim.is_off() {
+                let e = p.engine.take().unwrap();
+                p.model.check(&e, true).map_err(|e| format!("接入：{e}"))?;
+                p.engine = Some(e);
+            }
+        }
+        if !p.sim.is_off() {
+            p.run(r.below(25) as usize)?;
+        }
+        match r.below(5) {
+            0 if !p.sim.is_off() => {}
+            1 if !p.sim.is_off() => {
+                // 停下的中间断电、出错，或者被杀掉。
+                p.engine().close(true);
+                p.engine = None;
+                if r.chance(50) {
+                    p.sim = p.sim.restarted();
+                }
+            }
+            2 | 3 => {
+                p.engine = None;
+                p.sim = p.sim.restarted();
+            }
+            _ => {
+                p.engine = None;
+                let how = [
+                    Unsynced::Lost,
+                    Unsynced::Kept,
+                    Unsynced::Mixed,
+                    Unsynced::Mixed,
+                ];
+                p.sim = p.sim.power_cut(how[r.below(4) as usize], r.next());
+            }
+        }
+    }
+    p.sim.no_fault();
+    p.engine = None;
+    p.recover(Unsynced::Mixed, r.next())
+}
+
+fn ordeals(seeds: std::ops::Range<u64>) {
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= seeds.end {
+                        return;
+                    }
+                    ordeal(seed).unwrap_or_else(|e| panic!("种子 {seed}：{e}"));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn errors_kills_and_power_cuts_in_any_order_lose_nothing_confirmed() {
+    ordeals(0..3000);
+}
+
+/// 跑多久由环境变量 `ORDEALS` 定（多少段经历，默认二十万），从 `ORDEALS_FROM` 起：
+/// `cargo test --release -p filestore-core --lib -- --ignored a_long_random_run`
+#[test]
+#[ignore]
+fn a_long_random_run() {
+    let number = |name: &str, or| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let from = number("ORDEALS_FROM", 1 << 32);
+    ordeals(from..from + number("ORDEALS", 200_000));
+}
+
 /// 盘只有这么大，每次读写都可能只做一部分：写不下的说写不下，别的都在；删掉一些、合并之后又写得下。
 #[test]
 fn a_full_disk_refuses_and_recovers() {
