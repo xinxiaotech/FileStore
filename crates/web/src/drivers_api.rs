@@ -6,7 +6,9 @@ use filestore_core::storage::builtin_drivers;
 use filestore_core::storage::external::{DriverState, Installed, Kind, Manifest, Setting};
 
 use crate::http::{Request, Response};
-use crate::{R, Services, fs_err, json, need_post, ok, param};
+use crate::params::{need_post, param};
+use crate::reply::{R, fs_err, ok};
+use crate::{Services, json};
 
 /// 从这个请求不能启用驱动（也就是让这台机器运行一个程序）的原因；看不出不能的是 `None`。比别的写
 /// 操作严：只监听本机，而且请求来自这台机器上的浏览器、没有经过代理；有登录的也一样。
@@ -16,11 +18,11 @@ use crate::{R, Services, fs_err, json, need_post, ok, param};
 fn cannot_enable(svc: &Services, req: &Request) -> Option<&'static str> {
     let header = |k: &str| req.headers.get(k).map(String::as_str);
     let listen = svc.listen.get();
-    if !listen.is_some_and(|l| crate::listen_is_loopback(l)) {
+    if !listen.is_some_and(|l| crate::server::listen_is_loopback(l)) {
         return Some("服务监听的不是本机地址，别的机器也能访问");
     }
     let direct = req.peer_loopback
-        && header("host").is_some_and(crate::is_local_host)
+        && header("host").is_some_and(crate::auth::is_local_host)
         && ["forwarded", "x-forwarded-for", "x-real-ip", "via"]
             .iter()
             .all(|h| header(h).is_none());
@@ -34,7 +36,7 @@ fn cannot_enable(svc: &Services, req: &Request) -> Option<&'static str> {
 /// 根本不是浏览器。
 fn from_local_page(req: &Request) -> bool {
     let origin = req.headers.get("origin").and_then(|o| o.split_once("://"));
-    origin.is_some_and(|(_, host)| crate::is_local_host(host))
+    origin.is_some_and(|(_, host)| crate::auth::is_local_host(host))
 }
 
 fn setting_json(s: &Setting) -> String {

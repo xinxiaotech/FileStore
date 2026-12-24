@@ -39,6 +39,10 @@ pub fn array(items: Vec<String>) -> String {
     format!("[{}]", items.join(","))
 }
 
+pub(crate) fn strings(list: &[String]) -> String {
+    array(list.iter().map(|s| string(s)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

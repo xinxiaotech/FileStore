@@ -26,8 +26,8 @@ pub(crate) fn serve(db: &Option<PathBuf>, listen: String, webdav: bool) -> Resul
     // 数据库还不存在：先只提供一个创建页面，创建完成后换成正常的服务。
     let mut db = db.clone();
     if let Some(path) = db.clone().filter(|p| !p.exists()) {
-        if crate::daemon::held(&path) {
-            return Err(crate::daemon::still_held(&path));
+        if crate::daemon_lock::held(&path) {
+            return Err(crate::daemon_lock::still_held(&path));
         }
         // 旁边留着原来的 WAL：不是第一次用，是元数据库丢了，不能引导用户新建一个。
         filestore_core::recovery::refuse_leftovers(&path)?;

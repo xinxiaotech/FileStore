@@ -12,6 +12,7 @@
 mod cipher;
 pub(crate) mod copy;
 pub(crate) mod file;
+pub(crate) mod relock;
 pub(crate) mod store;
 pub(crate) mod stream;
 mod written;

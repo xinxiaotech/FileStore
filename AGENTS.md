@@ -4,9 +4,10 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 ## 代码结构
 
-- `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。
-- `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 命令的执行和分派；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`）；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`local_config.rs` 本机配置（自动挂载的记录，不进元数据库）；`files.rs`、`blob.rs` 文件和 blob 命令。
-- `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`crates/fuse`、`crates/winfsp`：挂载前端。
+- `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。大的一块是一个目录：`data/`（`read.rs` 读、`upload.rs` 写成新的 object、`repair.rs` 修复、`reclaim.rs` 回收、`rows.rs` 元数据库里的行）、`locations/`（`records.rs` 记录和设置、`attach.rs` 接入、`live.rs` 运行中的、`removal.rs` 移除）、`snapshot/`（`name.rs` 名字、`state.rs` 设置和记着的结果、`recover.rs` 恢复）、`keys/`（主密钥、密钥文件）。
+- `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 分派命令，每组命令自己的在 `…_cmd.rs`（`location_cmd.rs`、`metadata_cmd.rs` 等）；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`），`daemon_commands.rs` 执行转来的命令，`daemon_log.rs` 是它自己说的话，`daemon_lock.rs` 是它的锁；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`local_config.rs` 本机配置（自动挂载的记录，不进元数据库）；`files.rs`、`blob.rs` 文件和 blob 命令。
+- `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`lib.rs` 的 `route` 只分派，每组接口自己的在 `…_api.rs`；`server.rs` 收发请求，`auth.rs` 登录，`params.rs`、`reply.rs` 是读参数和回答的共同部分，`setup.rs` 是还没有文件系统时的服务。
+- `crates/fuse`、`crates/winfsp`：挂载前端。`crates/fuse` 里 `lib.rs` 是文件系统的各个操作，`mount.rs` 挂上和撤掉，`mount_table.rs` 读系统的挂载表。
 - 外部驱动（单独的程序，经标准输入输出通信，设计在 `docs/design/external-drivers.md`）：`crates/core/src/storage/external` 是说明文件、启用、进程和协议，`crates/core/src/storage/contract.rs` 是 `driver test` 逐项做的检查，`crates/cli/src/drivers_cmd.rs` 是命令；`crates/driver-rclone` 是 rclone 驱动，`drivers/example-dir` 是给写驱动的人看的 Python 例子（测试也用它）。改了协议要同时改这几处和设计文档。
 - `web/ui/src`：网页前端源码（React + TypeScript）。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
   - `views/`：各页面和对话框的视图，只收数据和回调，不取数据、不读时钟。`model/` 是界面用的数据形状（小驼峰），`fixtures/` 是示意数据，`showcase/` 是展示页，把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）：左边目录、右边一次一组，地址是 `#组/故事`（只写故事 id 也行）。故事在 `showcase/groups/` 里，一组一个文件，只给这一组用的部件也放在那个文件里；新的一组放一个新文件就会出现，不用登记；组和故事的 id 都不能重复。视图加展示页就是网页界面的预期样子。
@@ -34,11 +35,12 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - 改了 Windows 或 macOS 相关代码：在本机用交叉检查确认能编译，**带和不带 `--features winfsp` 两种都要查**（不带时用的是“不支持挂载”的桩函数，改了挂载相关函数的参数要同步改它）。例如 `env CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --target x86_64-pc-windows-gnu -p filestore-cli [--features winfsp]`。macOS 的挂载前端需要临时把 `crates/fuse/Cargo.toml` 里 fuser 的特性设为 `["macos-no-mount"]` 才能交叉检查，检查完必须还原。
 - CI（`.github/workflows/ci.yml`）有 Linux、macOS、Windows 的测试，网页前端核对，Windows 上用真实 WinFsp 的挂载冒烟测试。
 
-- 一条命令在哪里做（转给常驻进程、只在这个进程里、要不要独占），只写在 `cli.rs` 的 `Command::way`。命令行把参数和当前目录原样转过去，由 `daemon.rs` 的 `Service::run` 执行；加命令时这两处不补，编译不过。参数里有本机路径的，在那里用 `client.path` 按命令行的当前目录算。
+- 一条命令在哪里做（转给常驻进程、只在这个进程里、要不要独占），只写在 `cli.rs` 的 `Command::way`。命令行把参数和当前目录原样转过去，由 `daemon_commands.rs` 的 `Service::run` 执行；加命令时这两处不补，编译不过。参数里有本机路径的，在那里用 `client.path` 按命令行的当前目录算。
 - 改元数据库的表结构：改 `crates/core/src/meta.rs` 里的 `SCHEMA`，并把 `SCHEMA_VERSION` 加一（只加不减，改了里面存的内容的写法也要加）。第一个 release 之前不写升级步骤：别的版本的元数据库、备份、快照都拒绝打开，也不改动它们。第一个 release 之后，`OLDEST_VERSION` 停在那时的版本，每次改表在 `upgrade` 里加一步，并配一个从上一版升上来的测试。
 
 ## 其他测试
 
+- `crates/cli/tests` 是用真实的程序做的端到端测试。几组都用、完全一样的（运行命令、起常驻进程、发请求）在 `common/mod.rs`；网页接口的在 `web/`，按说的是什么分文件，是同一个测试程序。
 - 挂载相关的测试（`crates/cli/tests/mount.rs` 等）需要系统装有 FUSE 和 `/dev/fuse`。
 - `tests/pjdfstest/run.sh`：在容器里挂载并跑 POSIX 一致性测试（需要 Docker 和 `/dev/fuse`，先 `cargo build --release -p filestore-cli`）。改了命名层或挂载前端要跑。
 - `tests/winfsp/smoke.ps1`：Windows 上真实 WinFsp 的冒烟测试，只在 CI 的 `windows-mount` 任务里跑。
@@ -49,7 +51,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 改了界面不要只看构建通过，要在真实浏览器里点一遍（打开对话框、进入目录、提交表单）。本机没有浏览器时，可以在一个干净的 Linux 环境里克隆仓库、编译，用无头 Chromium 的调试接口（CDP）打开页面、点击并截图。各页面在各种状态下的样子集中在展示页（`/showcase.html`）。`sh web/check.sh [输出目录] [组或故事 id…]` 在容器里起开发服务器，用无头 Chromium 一组一组地给展示页的故事截图，并检查脚本错误和窄屏（480、390 像素）横向溢出；不写 id 就是全部，改界面时写上改到的组，提交前跑一次全部。第一次会构建本地镜像 `filestore-ui-check`（`web/check/Dockerfile`），之后复用。全部（两百多个故事）约一分半，一组约十几秒，机器忙时慢一倍。它只检查展示页能渲染、没有报错，看版面要自己看截图，点击之类的交互要另外试。向这类环境上传大文件可能很慢，克隆仓库再只传补丁更快。
 
-网页接口的约定：写操作（非 GET）要带请求头 `X-Requested-With: filestore`；参数放在查询串里，不是 JSON 请求体。例外：整组一起保存的放置设置和一个文件的全部标签放在表单编码的请求体里（同一个键可以出现几次），其余参数仍在查询串里。没有设置 `FILESTORE_AUTH` 时只接受本机的 `Host` 和 `Origin`。完整的接口见 `crates/web/src/lib.rs`、`mounts_api.rs`、`policy_api.rs` 等，没有单独的文档。
+网页接口的约定：写操作（非 GET）要带请求头 `X-Requested-With: filestore`；参数放在查询串里，不是 JSON 请求体。例外：整组一起保存的放置设置和一个文件的全部标签放在表单编码的请求体里（同一个键可以出现几次），其余参数仍在查询串里。没有设置 `FILESTORE_AUTH` 时只接受本机的 `Host` 和 `Origin`。完整的接口见 `crates/web/src/lib.rs` 的 `route` 和各个 `…_api.rs`，没有单独的文档。
 
 ## 进程与测试注意
 

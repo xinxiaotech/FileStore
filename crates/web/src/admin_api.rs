@@ -6,7 +6,9 @@ use filestore_core::meta::Meta;
 use filestore_core::util::now_ms;
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, fs_err, json, need_post, ok, param};
+use crate::params::{need_post, param};
+use crate::reply::{R, bad, fs_err, ok};
+use crate::{Services, json};
 
 /// 一次元数据库检查的结果。
 pub struct DbCheck {
@@ -71,7 +73,7 @@ pub(crate) fn metadata_backup(svc: &Services, req: &Request) -> R {
     if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
         return Err(bad(format!("目录 {} 不存在", dir.display())));
     }
-    let plain = crate::flag(req, "plain")?;
+    let plain = crate::params::flag(req, "plain")?;
     filestore_core::snapshot::backup(&svc.meta, path, plain).map_err(fs_err)?;
     svc.meta.record_backup(now_ms(), dest).map_err(fs_err)?;
     Ok(Response::json(200, backup_json(svc)))

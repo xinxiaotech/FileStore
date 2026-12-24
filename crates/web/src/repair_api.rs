@@ -3,7 +3,9 @@
 use filestore_core::locations;
 
 use crate::http::Request;
-use crate::{R, Services, fs_err, json, need_post, param};
+use crate::params::{need_post, param};
+use crate::reply::{R, fs_err};
+use crate::{Services, json};
 
 /// 暂停了自动修复的存储位置（JSON 数组）：名字、id、暂缓修复的副本里丢失和损坏的份数、
 /// 最近一次发现其中的副本有问题的时间。
@@ -60,7 +62,7 @@ pub(crate) fn release_hold(svc: &Services, req: &Request) -> R {
     filestore_core::recovery::release(&svc.meta).map_err(fs_err)?;
     svc.events
         .push("用户解除了恢复后保护，不再等没查全的存储位置：照常回收和移除多余的副本".into());
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }
 
 /// 继续修复一个存储位置（`location` 是名字）：在后台按修复的规则处理它上面暂缓修复的副本，

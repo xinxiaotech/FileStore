@@ -8,7 +8,9 @@ use filestore_core::periodic::{self, CheckEvery};
 use filestore_core::tasks::Kind;
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, flag, fs_err, json, need_post, param};
+use crate::params::{flag, need_post, param};
+use crate::reply::{R, bad, fs_err};
+use crate::{Services, json};
 
 /// `every`（毫秒，0 是不定期检查）。
 fn every_param(req: &Request) -> Result<CheckEvery, (u16, String)> {
@@ -74,5 +76,5 @@ pub(crate) fn location(svc: &Services, req: &Request) -> R {
         Some(every_param(req)?)
     };
     locations::set_check_every(&svc.meta, param(req, "name")?, setting).map_err(fs_err)?;
-    Ok(crate::ok())
+    Ok(crate::reply::ok())
 }

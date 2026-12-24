@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")] // 真实挂载测试只在 Linux 上跑；macOS 的 macFUSE 需要手动批准内核扩展。
 //! 真实挂载：需要 /dev/fuse 和 fusermount3，没有就跳过。
 
+mod common;
+
+use common::{cli, create_fs, web_address};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,27 +16,6 @@ fn fuse_available() -> bool {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-}
-
-fn cli(db: &Path, args: &[&str]) {
-    let out = Command::new(env!("CARGO_BIN_EXE_filestore"))
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{args:?}：{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// 创建文件系统，并把整个文件系统的保留空间设成 0。测试的存储位置都在临时目录里，内置默认的
-/// 保留空间比较的是那里真实的可用空间：不设成 0，测试过不过就取决于机器上还剩多少空间。
-fn create_fs(db: &Path, args: &[&str]) {
-    cli(db, &[&["fs", "create"], args].concat());
-    cli(db, &["fs", "set", "--reserve", "0"]);
 }
 
 /// 前台运行一个 mount，等它挂上。没挂上时把它的输出打出来。
@@ -492,7 +474,7 @@ fn df_counts_a_shared_file_system_once_and_subtracts_the_reserve() {
 /// 可以按原来的选项重新挂载，或清除记录。
 #[test]
 fn one_running_service_hosts_several_mounts_at_once() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{Read, Write};
     if !fuse_available() {
         eprintln!("没有 FUSE，跳过");
         return;
@@ -540,15 +522,7 @@ fn one_running_service_hosts_several_mounts_at_once() {
             .spawn()
             .unwrap(),
     );
-    let mut lines = BufReader::new(serve.0.stderr.take().unwrap());
-    let web = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0, "serve 没有起来");
-        if let Some(rest) = l.strip_prefix("网页界面：http://") {
-            break rest.trim().trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
+    let web = web_address(&mut serve.0);
 
     assert!(out(&run(&["mounts"])).contains("没有挂载"));
     for d in ["/a", "/b"] {
@@ -866,7 +840,6 @@ fn http(addr: &str, method: &str, path: &str, extra: &str) -> (u16, String) {
 /// 或清除记录；设置了登录后，没有认证的请求被拒绝。
 #[test]
 fn the_web_api_manages_mounts_and_browses_directories() {
-    use std::io::{BufRead, BufReader};
     if !fuse_available() {
         eprintln!("没有 FUSE，跳过");
         return;
@@ -898,15 +871,7 @@ fn the_web_api_manages_mounts_and_browses_directories() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut lines = BufReader::new(serve.stderr.take().unwrap());
-    let addr = loop {
-        let mut l = String::new();
-        assert!(lines.read_line(&mut l).unwrap() > 0);
-        if let Some(r) = l.strip_prefix("网页界面：http://") {
-            break r.trim().trim_end_matches('/').to_string();
-        }
-    };
-    std::thread::spawn(move || for _ in lines.lines() {});
+    let addr = web_address(&mut serve);
     let _stop = Stop(serve);
     let auth = "Authorization: Basic bWU6c2VjcmV0\r\n"; // me:secret
 

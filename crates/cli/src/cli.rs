@@ -723,7 +723,7 @@ pub enum Way {
 
 impl Command {
     /// 每条命令都要列出来，不用 `_`：加了命令而忘了说怎么做，编译不过。转给常驻进程的在
-    /// `daemon.rs` 的 `Service::run` 里执行。
+    /// `daemon_commands.rs` 的 `Service::run` 里执行。
     pub fn way(&self) -> Way {
         use crate::drivers_cmd::DriverCommand as V;
         use crate::policy_cmd::{BindingCommand as N, PolicyCommand as O, RequirementCommand as Q};

@@ -6,7 +6,7 @@ pub mod external;
 pub mod local;
 pub mod managed;
 pub mod memory;
-mod types;
+pub(super) mod types;
 
 pub use error::StorageError;
 

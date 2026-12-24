@@ -6,7 +6,9 @@ use filestore_core::locations;
 use filestore_core::tasks::{Kind, NotRunning, Status, Submitted};
 
 use crate::http::{Request, Response};
-use crate::{R, Services, bad, flag, fs_err, json, need_post, ok, param};
+use crate::params::{flag, need_post, param};
+use crate::reply::{R, bad, fs_err, ok};
+use crate::{Services, json};
 
 /// 能从任务接口开始的任务。继续修复要指定存储位置，走 `/api/repair/resume`；读到损坏之后的
 /// 核对只由常驻进程发起；对已有文件应用新文件规则要先列出改动、带着挑选开始，走
@@ -238,7 +240,7 @@ pub(crate) fn list(svc: &Services) -> R {
         .iter()
         .any(|t| t.kind == Kind::Reconcile && t.paused());
     let paused_short = if reconcile_paused {
-        let survey = crate::counts::survey(svc, false).ok_or_else(crate::uncounted)?;
+        let survey = crate::counts::survey(svc, false).ok_or_else(crate::reply::uncounted)?;
         survey.value.short_count().0.to_string()
     } else {
         "null".into()
@@ -276,5 +278,16 @@ pub(crate) fn list(svc: &Services) -> R {
             ),
             ("repair_paused", crate::repair_api::paused_json(svc)?),
         ]),
+    ))
+}
+
+/// `POST /api/maintain`：做一次维护，做完才回答。
+pub(crate) fn maintain(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    let kind = parse_kind(req)?;
+    let msg = run_blocking(svc, kind)?;
+    Ok(Response::json(
+        200,
+        json::object(&[("message", json::string(&msg))]),
     ))
 }

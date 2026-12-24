@@ -1,0 +1,154 @@
+//! 回收：删掉到期的、不再用的文件。
+
+use std::collections::BTreeSet;
+
+use rusqlite::{OptionalExtension, params};
+
+use super::rows::to16;
+use super::{DataError, DataLayer, copies, ts};
+use crate::keys::{KeyId, key_at};
+use crate::storage::{LocationId, ObjectId, StorageError};
+
+impl DataLayer {
+    /// 待删除表里的记录数：到期和没到期的都算。
+    pub fn pending_delete_count(&self) -> Result<u64, DataError> {
+        self.meta.with(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM reclaim_queue", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
+        })
+    }
+
+    /// 物理删除待删除表里已到期的 object，返回删除的个数，先到期的先删。
+    /// 先认领再删除；删除失败则保留已认领的记录，下次继续。
+    ///
+    /// 认领时记录必须还在、还是到期的：列出到期记录之后，写入可能已经提交（登记被撤销，
+    /// 文件成了副本），复制可能沿用了这条登记并延长了期限。这时文件有主，不能删。
+    ///
+    /// 认领之前还要复核副本表：这个存储位置上记着这个 object 的副本（不管什么状态）时，
+    /// 文件是那条副本记录的，丢弃待删除记录，不删文件。还要看代替它的那份真的在
+    /// （见 [`DataLayer::still_needed`]）。
+    pub fn reclaim(&self) -> Result<usize, DataError> {
+        Ok(self.reclaim_with(&mut |_, _| true)?.removed)
+    }
+
+    /// 同 [`DataLayer::reclaim`]，每处理一条到期记录之前调用 `progress(已处理的条数, 总数)`；
+    /// 它返回假就取消。取消在两条记录之间生效，认领、删除文件、删除记录不会做到一半就停；
+    /// 没处理的记录留在待删除表里，下次照常处理。
+    pub fn reclaim_with(
+        &self,
+        progress: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<ReclaimReport, DataError> {
+        // 恢复后保护期间一个文件也不删：记录留着，解除之后照常回收。
+        if self.recovery_hold()?.is_some() {
+            return Ok(ReclaimReport {
+                held: true,
+                ..Default::default()
+            });
+        }
+        let now = ts(self.clock.now());
+        let due: Vec<(ObjectId, LocationId, KeyId)> = self.meta.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT object_id, location_id, key_id FROM reclaim_queue WHERE due_at <= ?1
+                 ORDER BY due_at, object_id, location_id, key_id",
+            )?;
+            // 还没有查过的存储位置上一个文件也不删：记录说多余的那份可能是最后一份好的。
+            let unread: BTreeSet<LocationId> = crate::unchecked::all_in(c)?
+                .into_iter()
+                .filter(|u| u.read_at_ms.is_none())
+                .map(|u| u.location)
+                .collect();
+            let rows = stmt.query_map(params![now], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    key_at(r, 2)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (o, l, k) = row?;
+                let l = LocationId(to16(l)?);
+                if !unread.contains(&l) {
+                    v.push((ObjectId(to16(o)?), l, k));
+                }
+            }
+            Ok(v)
+        })?;
+        let mut report = ReclaimReport::default();
+        self.notice_online();
+        let total = due.len();
+        for (done, (oid, loc, data_key)) in due.into_iter().enumerate() {
+            if !progress(done, total) {
+                report.cancelled = true;
+                break;
+            }
+            let Some(store) = self.store(loc) else {
+                continue;
+            };
+            if self.still_needed(oid, loc, data_key)? {
+                continue;
+            }
+            let claimed = self.meta.with(|c| {
+                let tx = c.transaction()?;
+                let file = params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()];
+                let key = params![
+                    oid.0.as_slice(),
+                    loc.0.as_slice(),
+                    now,
+                    data_key.0.as_slice()
+                ];
+                let recorded: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM replica WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                        file,
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let n = if recorded.is_some() {
+                    tx.execute(
+                        "DELETE FROM reclaim_queue
+                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
+                        key,
+                    )?;
+                    0
+                } else {
+                    tx.execute(
+                        "UPDATE reclaim_queue SET claimed=1
+                         WHERE object_id=?1 AND location_id=?2 AND due_at <= ?3 AND key_id=?4",
+                        key,
+                    )?
+                };
+                tx.commit()?;
+                Ok(n)
+            })?;
+            if claimed == 0 {
+                continue;
+            }
+            match copies::delete_copy(store.as_ref(), oid, data_key) {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(_) => continue,
+            }
+            self.meta.with(|c| {
+                c.execute(
+                    "DELETE FROM reclaim_queue WHERE object_id=?1 AND location_id=?2 AND key_id=?3",
+                    params![oid.0.as_slice(), loc.0.as_slice(), data_key.0.as_slice()],
+                )?;
+                Ok(())
+            })?;
+            report.removed += 1;
+        }
+        Ok(report)
+    }
+}
+
+/// 一次回收的统计。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimReport {
+    /// 删除了的文件数。
+    pub removed: usize,
+    /// 中途被取消：没处理的到期记录留在待删除表里。
+    pub cancelled: bool,
+    /// 恢复后保护期间（见 [`crate::recovery`]），一个也没删。
+    pub held: bool,
+}
