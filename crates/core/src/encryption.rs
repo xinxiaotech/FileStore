@@ -9,7 +9,7 @@ use rusqlite::params;
 use crate::data::{DataError, DataLayer};
 use crate::keys::{
     self, COPY_OVERHEAD, KeyError, KeyId, LockedKey, MasterInfo, MasterStatus, Secret, file,
-    fs_bytes,
+    fs_bytes, relock,
 };
 use crate::meta::{Meta, param, set_param};
 use crate::placement::DesiredState;
@@ -270,7 +270,7 @@ pub fn change_master(layer: &DataLayer, leaked: bool) -> Result<OldMasterUse, Ke
         }
         keys::export_master(meta, next)?;
         // 要接着做什么和换主密钥记在同一个事务里：不会只有一半。
-        file::relock_to(meta, next, leaked)?;
+        relock::relock_to(meta, next, leaked)?;
         #[cfg(test)]
         step(meta, 3);
         meta.with(|c| crate::snapshot::ask_soon(c))?;
@@ -563,7 +563,7 @@ pub fn upkeep(layer: &DataLayer) -> Vec<(String, String)> {
     // 放弃了的主密钥又找到了：用它锁着的改用现在的锁。
     let found = {
         let _one = meta.keys.change.lock().unwrap();
-        file::relock(meta)
+        relock::relock(meta)
     };
     if let Err(e) = found {
         problems.push(("加密".into(), e.to_string()));
