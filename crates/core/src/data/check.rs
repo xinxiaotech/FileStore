@@ -120,11 +120,10 @@ pub struct LastCheck {
 }
 
 impl LastCheck {
-    /// 第三项是以前“这次检查要求了修复”的标记，现在检查总是修复，写 1、读时不看。
     pub(super) fn encode(&self) -> String {
         let at: Vec<String> = self.unreachable_at.iter().map(|l| l.to_string()).collect();
         format!(
-            "1 {} 1 {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             self.at_ms,
             self.good,
             self.corrupt,
@@ -136,22 +135,22 @@ impl LastCheck {
         )
     }
 
-    /// 认不出的写法（以后的版本写的）当作没有记录。
+    /// 认不出的写法当作没有记录。
     fn decode(line: &str) -> Option<LastCheck> {
         let f: Vec<&str> = line.split(' ').collect();
-        if f.len() != 10 || f[0] != "1" {
+        if f.len() != 8 {
             return None;
         }
         let n = |i: usize| f[i].parse::<usize>().ok();
         Some(LastCheck {
-            at_ms: f[1].parse().ok()?,
-            good: n(3)?,
-            corrupt: n(4)?,
-            missing: n(5)?,
-            unreachable: n(6)?,
-            lost: n(7)?,
-            repaired: n(8)?,
-            unreachable_at: f[9]
+            at_ms: f[0].parse().ok()?,
+            good: n(1)?,
+            corrupt: n(2)?,
+            missing: n(3)?,
+            unreachable: n(4)?,
+            lost: n(5)?,
+            repaired: n(6)?,
+            unreachable_at: f[7]
                 .split(',')
                 .filter(|s| !s.is_empty())
                 .map(|s| crate::util::parse_hex16(s).map(LocationId))

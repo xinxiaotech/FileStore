@@ -91,11 +91,15 @@ impl MasterStore {
                 if id != Some(secret.master_id()) {
                     return Err("有一把主密钥和它的编号对不上，文件可能坏了".into());
                 }
+                let (created_at_ms, confirmed) = k["created_at_ms"]
+                    .as_u64()
+                    .zip(k["confirmed"].as_bool())
+                    .ok_or("有一把主密钥没有写什么时候做的、备份过没有")?;
                 Ok(StoredMaster {
                     id: secret.master_id(),
                     secret,
-                    created_at_ms: k["created_at_ms"].as_u64().unwrap_or(0),
-                    confirmed: k["confirmed"].as_bool().unwrap_or(false),
+                    created_at_ms,
+                    confirmed,
                 })
             })
             .collect()

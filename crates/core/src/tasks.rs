@@ -955,7 +955,7 @@ fn load(meta: &Meta, mark: bool) -> Result<(u64, VecDeque<Finished>), DataError>
             })?;
             for row in rows {
                 let (id, kind, origin, target, started, finished, outcome, message) = row?;
-                // 以后的版本才有的种类：跳过。
+                // 读不懂的种类：跳过。
                 let Some(kind) = Kind::parse(&kind) else {
                     continue;
                 };

@@ -248,7 +248,7 @@ impl RecoveryHold {
             let (at, ids) = (f.next()?.parse().ok()?, f.next()?);
             Some(HoldCheck {
                 at_ms: at,
-                started_ms: f.next().map_or(Some(at), |s| s.parse().ok())?,
+                started_ms: f.next()?.parse().ok()?,
                 missing: ids
                     .split(',')
                     .filter(|s| !s.is_empty())
