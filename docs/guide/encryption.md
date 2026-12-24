@@ -60,7 +60,7 @@ filestore key backup
 2. 从盘上的快照恢复，按提示输入主密钥的 14 组：
 
    ```sh
-   filestore metadata recover --from /mnt/disk1
+   filestore metadata snapshot restore --from /mnt/disk1
    ```
 
    当时存成文件的，加上 `--master-key-file 文件名`。

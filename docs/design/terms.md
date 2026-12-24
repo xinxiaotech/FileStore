@@ -53,7 +53,7 @@
 | 确认丢失的副本 | confirmed，`repair_held` 里 reason 为 `confirmed` 的行 | | 继续修复时没能隔离（找不到另一份好副本）的暂缓修复的副本：不再暂缓，也不计入大量丢失的判定 |
 | 算数的副本 | counted replica，字段里写作 `counted` | | 没有被隔离的副本：满足条目、算进保底份数、可以读的只有它们 |
 | 持久副本 | durable replica | | 满足持久副本要求里某个条目的副本 |
-| 副本不足（的 object） | short，字段 `short_object_count`；其中按配置也凑不满的 unfillable，字段 `unfillable_object_count` | | 按它所属文件的策略，持久副本要求里有条目还缺副本 |
+| 副本不足（的 object） | short，字段 `short_object_count`、`short_bytes`；其中按配置也凑不满的 unfillable，字段 `unfillable_object_count` | | 按它所属文件的策略，持久副本要求里有条目还缺副本 |
 | 缓存副本 | cached replica | | 不满足任何条目的副本，带有效期 |
 | 受保护的缓存副本 | protected cached replica，字段里写作 `protected`、`protected_cache` | | 去掉它剩下的副本就少于保底份数（或一份都不剩）的缓存副本：过了有效期也不淘汰 |
 | 内存缓存 | memory cache，`MemoryCache`，参数 `memory_cache_bytes` | | 常驻进程（或一次命令）内存里留着的、最近读过的 object 的内容；和读缓存、缓存副本不是一回事，那些是存储位置上的副本 |
@@ -105,7 +105,7 @@
 | 孤儿 | orphan | | 不属于任何文件的 blob、没有被引用的 object；放它们的检查还没有设计 |
 | 现在就删 | `end_grace_now`，接口 `/api/reclaim/now` | `maintain reclaim --now` | 不等宽限期，把等着删除的都算到期，接着回收一次 |
 | 删副本前的核对 | 模块 `data/confirm` | | 还在用的 object 的一份副本被删之前，把剩下的副本读出来核对，确认完好的够保底份数才删 |
-| 核对有效期 | `check_valid_for`（`param` 表的键，毫秒数；接口里同名），模块 `check_valid_for` | `fs set --check-valid-for`；网页“核对过的副本，多久之内不用再读一遍” | 一次核对的结果多久之内还算数：这么久之内核对过的副本，删别的副本之前不再重读；0 是每次都重读 |
+| 核对有效期 | `check_valid_for`（`param` 表的键，毫秒数；接口里同名），模块 `check_valid_for` | `fs set --check-valid-for`；网页同名，说明写“核对过的副本，多久之内不用再读一遍” | 一次核对的结果多久之内还算数：这么久之内核对过的副本，删别的副本之前不再重读；0 是每次都重读 |
 | 等待确认（的副本） | waiting，`Waits`，`WaitingAt`，模块 `data/waits` | `maintain waiting list` | 该删、但剩下的副本现在确认不了的副本，按在等哪个离线的存储位置上线汇总 |
 | 其他副本读不出来（因而先留着的） | `Unconfirmed`，模块 `data/unreadable`，接口 `unread` | | 该删、但靠来确认的副本丢失、损坏或读出错，因而没有删的 object；不是在等哪个存储位置上线 |
 | 不等了，直接删 | `delete_waiting`，任务种类 `delete-waiting` | `maintain waiting delete` | 用户让一批等待确认的副本不等那个存储位置上线就删：那里的副本不经核对就算数 |
@@ -156,7 +156,7 @@
 | 分散键 | `spread_by` | | 条目的分散条件用的存储位置标签的键：取值相同的存储位置至多选一个 |
 | 副本要求 | `ReplicaRequirement` | | 一组条目，可以起名字，被持久副本要求和缓存要求引用 |
 | 起了名字的副本要求 | `NamedRequirement`，表 `replica_requirement`（条目在 `replica_requirement_clause`） | `policy requirement` | 存下来、被绑定和默认策略按编号引用的副本要求 |
-| 持久副本要求 | `durable_requirement` | `--durable`；网页的字段写“持久副本放在哪里” | 策略里说持久副本放几份、放在哪里的那个副本要求 |
+| 持久副本要求 | `durable_requirement` | `--durable`；网页的说明写“持久副本放几份、放在哪里” | 策略里说持久副本放几份、放在哪里的那个副本要求 |
 | 保底份数 | `MinCopies`，字段 `min_copies` | `--min-copies` | 任何时候至少保有几份互相独立的副本，写入时达到才回报 |
 | 计数键 | `count_by` | `--count-by` | 保底份数按哪个存储位置标签的键去重计数 |
 | 保留空间 | `Reserve`，列 `location.reserve`（存储位置自己的设置），`param` 里的键 `reserve`（整个文件系统的设置）；字段 `reserve`（生效的字节数）、`reserve_setting`（存储位置自己的设置）、`reserve_from`（生效值来自哪一层：`location`、`global`、`builtin`）、`reserve_share_unknown`（有比例而总空间不知道） | `fs set --reserve`、`location set --reserve` | 存储位置的可用空间不高于它时不再往那里放新数据；绝对值、占总空间的比例或两者（取较大者） |

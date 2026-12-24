@@ -12,7 +12,7 @@
 - 数据层
   - [data-layer.md](data-layer.md) — 数据模型、读写路径、整理、元数据表
   - [placement.md](placement.md) — 放置策略：副本要求、保底份数、缓存、读写策略
-  - [reclaim.md](reclaim.md) — 回收：待删除表、租约、gc 命令
+  - [reclaim.md](reclaim.md) — 回收：待删除表、租约、回收命令
   - [concurrency.md](concurrency.md) — 并发：blob 锁与缓冲、读的一致性
 - 存储层
   - [storage-layer.md](storage-layer.md) — 驱动接口、错误分类、持久性约定、存储管理器、本地目录驱动

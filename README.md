@@ -7,11 +7,11 @@
 ## 能做什么
 
 - 多个存储位置合成一个目录树，可以随时添加、排空、移除存储位置。
-- 副本和缓存：每个对象存几份，按标签分散放置；可设读缓存、写缓存。
+- 副本和缓存：每个 object 存几份，按标签分散放置；可设读缓存、写缓存。
 - 加密：每个存储位置可以选要不要加密，拿到那块盘或那个网盘账号的人看不到内容和文件名。怎么用、机器坏了怎么恢复见 [docs/guide/encryption.md](docs/guide/encryption.md)。
 - 目录结构和文件属性存在元数据库里，不依赖存储位置在线。
 - 访问方式：命令行、网页界面、WebDAV（需要时开启），以及挂载成普通目录（Linux、macOS 用 FUSE，Windows 用 WinFsp）。
-- 一个常驻进程可以同时提供网页界面和多个挂载（不同子树挂到不同目录）。
+- 一个服务（`serve` 或 `mount`）可以同时提供网页界面和多个挂载（不同子树挂到不同目录）。
 
 还没做的内容见 [docs/design/status.md](docs/design/status.md)，例如加密本机的元数据库。
 
@@ -37,7 +37,7 @@ filestore serve
 
 1. 第一次会进入创建页面，创建文件系统（元数据库放在各平台的默认位置）。
 2. 在“存储位置”页添加存储位置：一个本地目录、外置盘或分区。
-3. 在“文件”页上传文件。想让每份数据存两份，再添加一个存储位置，并在“存储位置”页把“每个 object 存几份”设成 2。
+3. 在“文件”页上传文件。想让每份数据存两份，再添加一个存储位置，并在“放置策略”页编辑默认策略：给持久副本要求新建一个存 2 份的副本要求。
 4. 在“访问方式”页可以把文件系统（或其中一个子目录）挂载成普通目录。
 
 WebDAV 默认不开。需要时在网页的“访问方式”页打开（记在这台机器上，重启后不变），或者用 `filestore serve --webdav` 启动，它就在同一个地址的 `/dav/` 下（<http://127.0.0.1:8080/dav/>）：系统自带的“连接到服务器”或“映射网络驱动器”、`rclone` 等都能连。
@@ -47,9 +47,9 @@ WebDAV 默认不开。需要时在网页的“访问方式”页打开（记在�
 ```sh
 filestore fs create
 filestore location add disk1 --driver local-dir -c path=/mnt/disk1 --enable   # 不带 --enable 时先停在“待启用”
-filestore file put /a.txt            # 从标准输入写入，或用 --file 指定本地文件
+filestore file put 照片.jpg /a.jpg   # 本地文件在前；写 - 是从标准输入读
 filestore mount /mnt/filestore       # 挂载成普通目录（挂载点是一个空目录）
-filestore fs policy --copies 2       # 每个 object 存两份
+filestore policy set --copies 2      # 每个 object 存两份，要有两个存储位置
 ```
 
 想让局域网里别的电脑、或 k3s 的 Pod 用它的空间，见[经 NFS 共享的教程](docs/guide/nfs.md)。
@@ -86,7 +86,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
    对象存储的 `path` 要带上桶名，例如 `我的桶/filestore`。
 
-要知道的：同一个目录同时只能有一个 FileStore 在用，靠远端目录里的租约文件 `.lease` 看着，不是真的锁，不要在两台机器上故意同时用。上一次没有正常退出的机器不再用了、要换一台机器接手时，要等最多 10 分钟租约到期。很多网盘给不出剩余空间，这时保留空间对它不起作用。元数据库丢了要从网盘上的快照恢复时，先用 rclone 把那个目录里的 `.location` 和 `metadata/` 复制到本机的一个目录，再把这个目录给 `metadata recover --from`。
+要知道的：同一个目录同时只能有一个 FileStore 在用，靠远端目录里的租约文件 `.lease` 看着，不是真的锁，不要在两台机器上故意同时用。上一次没有正常退出的机器不再用了、要换一台机器接手时，要等最多 10 分钟租约到期。很多网盘给不出剩余空间，这时保留空间对它不起作用。元数据库丢了要从网盘上的快照恢复时，先用 rclone 把那个目录里的 `.location` 和 `metadata/` 复制到本机的一个目录，再把这个目录给 `metadata snapshot restore --from`。
 
 ### 自己写一个驱动
 
@@ -98,7 +98,7 @@ filestore fs policy --copies 2       # 每个 object 存两份
 
 ## 自动挂载与随系统启动
 
-挂载时勾上“常驻进程启动时自动挂载”（命令行是 `filestore mount <目录> --auto-mount`，要先有运行中的 `serve`），这个挂载就记在这台机器的用户配置目录里（Linux `~/.config/filestore`，macOS `~/Library/Application Support/FileStore`，Windows `%LOCALAPPDATA%\FileStore`），不进元数据库；以后 `serve` 每次启动时自动挂上。`filestore mounts` 列出挂载和自动挂载的记录。
+挂载时勾上“服务启动时自动挂载”（命令行是 `filestore mount <目录> --auto-mount`，要先有运行中的 `serve`），这个挂载就记在这台机器的用户配置目录里（Linux `~/.config/filestore`，macOS `~/Library/Application Support/FileStore`，Windows `%LOCALAPPDATA%\FileStore`），不进元数据库；以后 `serve` 每次启动时自动挂上。`filestore mounts` 列出挂载和自动挂载的记录。
 
 FileStore 不会自己随系统启动。要开机或登录后就有网页界面和挂载，用系统自带的办法让 `filestore serve` 随登录启动，例如（把路径换成自己的；元数据库不在默认位置时加上 `--db`）：
 
@@ -142,15 +142,15 @@ Windows（任务计划程序）：在命令提示符里运行下面这一行，�
 schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\filestore.exe\" serve"
 ```
 
-这几个例子没有在真机上逐一试过；Windows 上这样启动的进程在注销、关机时能不能把没落盘的数据写完，也还没有核对过，停止之前可以先在网页的设置页里停止常驻进程。
+这几个例子没有在真机上逐一试过；Windows 上这样启动的进程在注销、关机时能不能把没落盘的数据写完，也还没有核对过，停止之前可以先在网页的设置页里停止服务。
 
 ## 元数据库的快照与恢复
 
 元数据库记着目录结构、文件名和文件在哪些存储位置，没有它就还原不出文件。`serve` 或 `mount` 运行时每 6 小时取一份元数据库快照，放到每个能接收新数据的存储位置里（本地目录的 `metadata/` 下），读回核对，每个存储位置留最新的 8 份：
 
-- 查看：`filestore metadata snapshots`（设置、最近一次的结果、下一次的时间、各存储位置上有几份），网页的设置页也有。
-- 现在做一份：`filestore metadata snapshot`。
-- 改间隔和份数：`filestore metadata snapshot-every 12h`（`off` 是只在手动时做）、`filestore metadata snapshot-keep 20`。
+- 查看：`filestore metadata snapshot list`（设置、最近一次的结果、下一次的时间、各存储位置上有几份），网页的设置页也有。
+- 现在做一份：`filestore metadata snapshot create`。
+- 改间隔和份数：`filestore fs set --snapshot-every 12h --snapshot-keep 20`（`--snapshot-every off` 是只在手动时做）。
 
 另外也可以把元数据库备份到别处：`filestore metadata backup <文件>`，用 `filestore --db <新路径> metadata restore <文件>` 恢复。
 
@@ -160,13 +160,13 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 0. 停掉 `serve` 和 `mount`，先不要对损坏的元数据库运行别的 `filestore` 命令（打开它就可能用掉旁边的 WAL）。原来的元数据库不要删，连同它旁边的文件一起挪到别的目录里留着：`fs.db`（如果还在）、`fs.db-wal`、`fs.db-shm`、`fs.db-journal`（有哪个挪哪个，名字不要改）。WAL 里可能有快照还没有的最新改动；它们留在原处时恢复会拒绝，因为它们会弄坏新的元数据库。`filestore metadata path` 显示元数据库的路径。
 1. 接上存储位置的盘，找到它们的目录（目录里有 `.location` 和 `metadata/`）。把能接上的都接上、都用 `--from` 给出：有一个放着快照的就能恢复，但很久没接的盘上只有旧的快照，用它恢复会丢掉更多。
-2. 先列出找到的快照：`filestore metadata recover --from /mnt/disk1 --from /mnt/disk2 --list`。目录里有几个文件系统的快照时，记下要恢复的那个文件系统 id。
-3. 恢复成一个新的元数据库（这个路径不能已有文件）：`filestore --db ~/.local/share/filestore/fs.db metadata recover --from /mnt/disk1 --from /mnt/disk2`，有几个文件系统时加 `--fs <id>`。它从新到旧逐份核对（大小、校验和、完整性、文件系统 id），用第一份通过的（最新的一份是别的版本的程序取的、打不开时会停下；是更新的版本取的，请升级程序，或者用 `--snapshot` 指定更早的）；要用别的一份，加 `--snapshot <名字>`（名字在列表里）。新旧看序号，不看时间：时钟可能不准。
+2. 先列出找到的快照：`filestore metadata snapshot list --from /mnt/disk1 --from /mnt/disk2`。目录里有几个文件系统的快照时，记下要恢复的那个文件系统 id。
+3. 恢复成一个新的元数据库（这个路径不能已有文件）：`filestore --db ~/.local/share/filestore/fs.db metadata snapshot restore --from /mnt/disk1 --from /mnt/disk2`，有几个文件系统时加 `--fs <id>`。它从新到旧逐份核对（大小、校验和、完整性、文件系统 id），用第一份通过的（最新的一份是别的版本的程序取的、打不开时会停下；是更新的版本取的，请升级程序，或者用 `--snapshot` 指定更早的）；要用别的一份，加 `--snapshot <名字>`（名字在列表里）。新旧看序号，不看时间：时钟可能不准。
    以前从旧的快照或备份恢复过的话，存储位置里会有两段历史的快照：恢复之前的序号可能更大，恢复之后的时间更晚。这时不加 `--snapshot` 会停下，什么也不写，列出两边的快照。看时间和在哪个盘上选：要的多半是时间更晚的那一段里最新的一份；只是时钟走错过、没有恢复过的话，选序号最大的。
    看到“已从……恢复到……”才算恢复成了：这时新的元数据库已经打开、核对过；没成时不会留下写了一半的文件。
    会丢失的：取快照之后写入的数据；之后删除的文件会重新出现，但内容多半已经回收、读不出来；之后被**整理**过的部分（反复小块改写的文件，系统会把它的碎片合并成新的存储、回收旧的），哪怕文件内容没有变，也读不出来。所以快照隔得越久，丢得越多。
 4. 看输出：恢复出的元数据库里记着哪些存储位置、给出的目录各是哪一个、哪些没有给出（那里可能有更新的快照）。快照之后才添加的存储位置不在里面，现在还不能认回来，请留着它、不要清空。记录里的路径和现在的不一样时，把盘挂到记录里的路径上（或建一个链接）。
-5. 接上**所有**的存储位置，启动 `filestore serve`。它会自己做一次完整性检查（没有常驻进程时运行 `filestore maintain check`）：认回快照之后搬过家的副本，找出读不出来的数据。数据很多时检查要很久，可以中途停掉 `serve`，下次启动接着查，已经核对过的不重读。检查查过全部存储位置之前是**恢复后保护**：不删除任何 object 文件、不移除任何副本。`filestore maintain status` 显示它还在等哪些存储位置：接上它们再上线（`filestore location online 名字`，或在网页上点“上线”；重新启动 `serve` 也会接入），会自己再检查一次；确定有的再也接不上了，用 `filestore maintain release-recovery-hold` 解除。
+5. 接上**所有**的存储位置，启动 `filestore serve`。它会自己做一次完整性检查（不启动服务的话运行 `filestore check`）：认回快照之后搬过家的副本，找出读不出来的数据。数据很多时检查要很久，可以中途停掉 `serve`，下次启动接着查，已经核对过的不重读。检查查过全部存储位置之前是**恢复后保护**：不删除任何 object 文件、不移除任何副本。`filestore status` 显示它还在等哪些存储位置：接上它们再上线（`filestore location online 名字`，或在网页上点“上线”；重新启动 `serve` 也会接入），会自己再检查一次；确定有的再也接不上了，用 `filestore maintain release-recovery-hold` 解除。
 
 `metadata restore` 从备份恢复之后同样有恢复后保护，步骤 0 和 5 一样要做。
 
