@@ -1786,21 +1786,23 @@ codec,
                 });
                 let intact = matches!(&got, Ok(d) if is_intact(d, stored_size, checksum));
                 let elsewhere = match &got {
-                    Err(CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_))) => {
-                        true
+                    Ok(_) => !intact,
+                    Err(CopyError::Damaged) => true,
+                    Err(CopyError::Storage(e)) => {
+                        matches!(e, StorageError::NotFound | StorageError::NoKey(_))
                     }
-                    Err(CopyError::Storage(_)) => false,
-                    Ok(_) if intact => false,
-                    Ok(_) | Err(CopyError::Damaged) => self.look_beside_damaged(r.loc),
                 };
                 if elsewhere {
-                    // 元数据库和盘不是同一个时候的时，副本可能在两者之间换过密钥。
                     let known = (stored_size, checksum);
-                    match self.find_under_other_keys(object_id, r.loc, r.key, known) {
-                        Ok(Some((data, _))) => return Ok(data),
+                    match self.find_copy(object_id, r.loc, Some(r.key), known) {
+                        // 记录不对，也许还该重写：记下来核对。
+                        Ok(Some((data, _))) => {
+                            self.note_suspect(object_id, &[r.loc]);
+                            return Ok(data);
+                        }
                         Ok(None) => {}
                         // 记着的那份坏了的，还是说它坏了。
-                        Err(e) if got.is_err() => got = Err(e.into()),
+                        Err(e) if matches!(got, Err(CopyError::Storage(_))) => got = Err(e.into()),
                         Err(_) => {}
                     }
                 }

@@ -2,7 +2,7 @@
 //!
 //! 元数据库从快照或备份恢复之后，它说的副本、密钥可能都是旧的；反过来，一块盘被换成以前的拷贝之后，
 //! 旧的是盘。这两种情况下程序不知道那里的文件实际用着什么，所以在一次整体检查读过它之前：不删它的
-//! 副本，不重写它的副本；记着的那份读不出来时，别的密钥的、没有加密的好副本也认。解除恢复保护（用户决定不等它）不去掉这个记号。
+//! 副本，不重写它的副本。解除恢复保护（用户决定不等它）不去掉这个记号。
 //!
 //! 每个存储位置一条，记在 `param` 里：`unchecked.<存储位置 id>` = `<从什么时候起> <读过没有>`。
 
@@ -18,7 +18,7 @@ const PREFIX: &str = "unchecked.";
 pub struct Unchecked {
     pub location: LocationId,
     pub since_ms: u64,
-    /// 整体检查读过它，但有副本读不出来，所以还不能算查完：别的密钥的副本仍然认，回收、重写照常。
+    /// 整体检查读过它，但有副本读不出来，所以还不能算查完：回收、重写照常，过后再查。
     pub read_at_ms: Option<u64>,
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn of(c: &Connection, loc: LocationId) -> Result<Option<Unchecked>, D
     Ok(v.map(|v| Unchecked::decode(loc, &v)))
 }
 
-/// 元数据库和这个存储位置可能不是同一个时候的，所以记着的那份之外也找找。
+/// 元数据库和这个存储位置可能不是同一个时候的：还没有查完。
 pub(crate) fn may_differ(c: &Connection, loc: LocationId) -> Result<bool, DataError> {
     Ok(of(c, loc)?.is_some())
 }

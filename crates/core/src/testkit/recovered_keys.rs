@@ -1,7 +1,7 @@
 //! 元数据库和存储位置不是同一个时候的：密钥怎么也不能少一把，读得到的不能变成读不到。
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::encryption::{World, confirm, files, sources};
 use crate::data::BlobId;
@@ -512,33 +512,58 @@ fn a_location_put_back_to_an_older_state_gets_the_present_keys_before_it_is_writ
     w.assert_reads(&all);
 }
 
-/// 能写存储位置的人把内容换成大小、CRC32 都一样的没有加密的文件：不接受。
+/// 加密的存储位置上，副本换成了没有加密的（以前的那份又放了回来）：内容对就用，记下来，重写成加密的。
+/// 内容被人改过的不接受。
 #[test]
-fn a_plain_file_put_in_place_of_an_encrypted_copy_is_not_accepted() {
-    let mut w = World::new(1);
-    w.master();
-    w.add("a", false);
-    let (id, _) = w.write(1, 3000);
-    // 以前没有加密时的那份被人留了下来。
-    let kept: Vec<_> = w
-        .object_files("a")
-        .into_iter()
-        .map(|f| (std::fs::read(&f).unwrap(), f))
-        .collect();
-    encryption::set_encrypted(&w.r().layer, "a", true).unwrap();
-    w.rewrite();
-    w.reclaim();
-    for f in w.object_files("a") {
-        std::fs::remove_file(f).unwrap();
+fn a_plain_file_in_place_of_an_encrypted_copy_is_used_only_if_its_content_is_right() {
+    for changed in [false, true] {
+        let mut w = World::new(1);
+        w.master();
+        w.add("a", false);
+        let all: Files = vec![w.write(1, 3000)];
+        let kept = take_files(&w, "a");
+        encryption::set_encrypted(&w.r().layer, "a", true).unwrap();
+        settle(&w);
+        for f in w.object_files("a") {
+            std::fs::remove_file(f).unwrap();
+        }
+        put_files(&kept, changed);
+        w.start();
+        assert!(!w.status("a").unchecked);
+        if changed {
+            assert!(w.r().layer.read_at(all[0].0, 0, u64::MAX).is_err());
+            let r = w.r().layer.check().unwrap();
+            assert!(!r.missing.is_empty() && !r.lost.is_empty(), "{r:?}");
+            assert!(r.refound.is_empty(), "{r:?}");
+            continue;
+        }
+        w.assert_reads(&all);
+        assert!(w.r().layer.has_suspects(), "读到了就去改记录");
+        w.assert_check_is_clean();
+        settle(&w);
+        assert!(!super::encryption::found_in(
+            &w.location_dir("a").join("object"),
+            super::encryption::PLAINTEXT
+        ));
+        w.assert_one_file_per_copy("a");
+        w.assert_reads(&all);
     }
-    for (bytes, f) in &kept {
+}
+
+/// `name` 上现在的副本文件和内容。
+pub(super) fn take_files(w: &World, name: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let read = |f: PathBuf| (f.clone(), std::fs::read(&f).unwrap());
+    w.object_files(name).into_iter().map(read).collect()
+}
+
+/// 放回 [`take_files`] 取走的，`changed` 时每个改动一个字节。
+pub(super) fn put_files(files: &[(PathBuf, Vec<u8>)], changed: bool) {
+    for (f, bytes) in files {
+        let mut bytes = bytes.clone();
+        bytes[0] ^= changed as u8;
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(f, bytes).unwrap();
     }
-    w.start();
-    assert!(w.r().layer.read_at(id, 0, u64::MAX).is_err());
-    let r = w.r().layer.check().unwrap();
-    assert!(!r.missing.is_empty() && r.refound.is_empty(), "{r:?}");
 }
 
 /// 准备新的主密钥（怀疑泄露）时，以前确认过备份的一把都不丢：恢复旧的元数据库之后，“还没有用过”的那把

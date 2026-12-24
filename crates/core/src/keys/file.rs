@@ -37,8 +37,8 @@ pub(crate) struct KeyFile {
     pub master: KeyId,
     /// 现在写入用的数据密钥；全 0 是不加密。
     pub write_key: KeyId,
-    /// 上面的副本都换成写入用的那把了。写进来是为了让序号变一次：盘换成换完之前的拷贝时看得出来，那时没有
-    /// 加密的好副本才认。
+    /// 上面的副本都换成写入用的那把了。写进来是为了让序号变一次：盘换成换完之前的拷贝时看得出来，接上就把它
+    /// 整个检查一遍，在那之前不删、不重写。
     pub settled: bool,
     pub data_keys: Vec<LockedKey>,
     pub old_masters: Vec<LockedKey>,

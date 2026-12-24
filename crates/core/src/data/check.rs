@@ -238,8 +238,8 @@ impl DataLayer {
         (result, its_own)
     }
 
-    /// 从设备上读出记录说的那一份，大小和校验和对的才返回。那个名字下没有时（还没有查过这个存储位置的话，坏了时也）用别的密钥的
-    /// 名字找，找到了就把记录改对。
+    /// 从设备上读出记录说的那一份，大小和校验和对的才返回。没有，或者坏了时，用这里别的密钥的名字找，找到
+    /// 了就把记录改对。
     fn read_from_device(
         &self,
         object: ObjectId,
@@ -268,14 +268,23 @@ impl DataLayer {
             };
             match &otherwise {
                 // 记着的那把打不开：也许其实用着别的。都不是时，不知道有没有，不是不在了。
-                Err(CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_))) => {}
-                Err(CopyError::Damaged) if self.look_beside_damaged(loc) => {}
+                Err(
+                    CopyError::Damaged
+                    | CopyError::Storage(StorageError::NotFound | StorageError::NoKey(_)),
+                ) => {}
                 _ => return otherwise,
             }
         }
         let was = last.flatten().unwrap_or(KeyId::PLAIN);
-        match self.find_under_other_keys(object, loc, was, (size, checksum))? {
-            Some((data, now)) if self.correct_key(object, loc, was, now).map_err(db)? => Ok(data),
+        let damaged = matches!(otherwise, Err(CopyError::Damaged));
+        match self.find_copy(object, loc, Some(was), (size, checksum))? {
+            Some((data, now))
+                if self
+                    .correct_key(object, loc, was, now, damaged)
+                    .map_err(db)? =>
+            {
+                Ok(data)
+            }
             _ => otherwise,
         }
     }

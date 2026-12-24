@@ -9,13 +9,12 @@ use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::copies::CopyError;
 use super::repair::Found;
 use super::verify::ReplicaCheck;
-use super::{Checksum, DataError, DataLayer, is_intact, replicas_of};
+use super::{Checksum, DataError, DataLayer, replicas_of};
 use crate::keys::KeyId;
 use crate::placement::DesiredState;
-use crate::storage::{LocationId, ObjectId, StorageError};
+use crate::storage::{LocationId, ObjectId};
 
 /// 找了一遍的结果。
 #[derive(Debug, Default)]
@@ -113,11 +112,11 @@ impl DataLayer {
                 }
                 // 身份标记每次只核对一遍：之后不对了，读的时候也会失败。
                 relied.insert(loc);
-                let found_with = self.look_for(object, loc, size, checksum);
+                let found_with = self.find_copy(object, loc, None, (size, checksum));
                 if found_with.is_err() {
                     out.unsearched.insert(loc);
                 }
-                if let Ok(Some(key)) = found_with
+                if let Ok(Some((_, key))) = found_with
                     && self.record_refound(object, loc, key, size, checksum)?
                 {
                     out.copies.push((object, loc));
@@ -134,50 +133,6 @@ impl DataLayer {
             }
         }
         Ok(out)
-    }
-
-    /// 在 `loc` 上找 `object`：没有加密的名字（见 [`DataLayer::plain_is_possible`]）和这里每把密钥的名字
-    /// 都试。找到核对通过的返回它用的密钥；有一个名字读的时候出了“不存在”以外的错，就不知道有没有。
-    fn look_for(
-        &self,
-        object: ObjectId,
-        loc: LocationId,
-        size: u64,
-        checksum: Checksum,
-    ) -> Result<Option<KeyId>, StorageError> {
-        let plain = self
-            .plain_is_possible(object, loc)
-            .map_err(|e| StorageError::Transient(e.to_string()))?;
-        if plain {
-            match self.copy_at(loc, KeyId::PLAIN)?.get(object) {
-                Ok(d) if is_intact(&d, size, checksum) => return Ok(Some(KeyId::PLAIN)),
-                Ok(_) | Err(CopyError::Damaged | CopyError::Storage(StorageError::NotFound)) => {}
-                Err(CopyError::Storage(e)) => return Err(e),
-            }
-        }
-        let known = (size, checksum);
-        let found = self.find_under_other_keys(object, loc, KeyId::PLAIN, known)?;
-        Ok(found.map(|(_, key)| key))
-    }
-
-    /// `loc` 上没有加密的 `object` 能不能信：这里现在写入就不加密，还没有查过它，或者元数据库记着
-    /// 这里有它没有加密的一份（等着删）。别的时候，加密的存储位置上没有加密的文件不是我们写的。
-    fn plain_is_possible(&self, object: ObjectId, loc: LocationId) -> Result<bool, DataError> {
-        self.meta.with(|c| {
-            if crate::keys::write_key(c, loc)?.is_plain() || crate::unchecked::may_differ(c, loc)? {
-                return Ok(true);
-            }
-            Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM gc_queue
-                                WHERE object_id=?1 AND location_id=?2 AND key_id=?3)",
-                params![
-                    object.0.as_slice(),
-                    loc.0.as_slice(),
-                    KeyId::PLAIN.0.as_slice()
-                ],
-                |r| r.get(0),
-            )?)
-        })
     }
 
     /// 把 `loc` 上刚核对通过的文件记成 `object` 的副本，返回记下了没有。object 已经不在、这里已经有
