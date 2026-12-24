@@ -132,6 +132,9 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
         for f in &l.unopened {
             state += &format!("，上面有打不开的密钥文件，没有动它：{f}");
         }
+        if let Some(old) = &l.old_content {
+            state += &format!("，{}", old.describe(l.leaked));
+        }
         if l.leaked {
             state += "，还有数据用着泄露之前的密钥";
         }
@@ -461,6 +464,11 @@ pub(crate) fn encrypt(
         let s = encryption::status_of(layer, name).map_err(text)?;
         Ok(s.map_or(0, |l| l.left_count))
     };
+    let merges = |layer: &DataLayer| {
+        let mut all = layer.location_view().into_iter();
+        let l = all.find(|l| l.name == name);
+        l.is_some_and(|l| layer.merge_state(l.id).is_some())
+    };
     let mut line = |l: String| writeln!(out, "{l}").map_err(text);
     match to {
         EncryptTo::On => {
@@ -473,6 +481,9 @@ pub(crate) fn encrypt(
                 line(format!(
                     "以前写的 {n} 份还没有加密，serve 或 mount 运行时会在后台一份份换过来，期间照常读写。"
                 ))?;
+                if merges(layer) {
+                    line("它把数据接着写在大文件里：换过来之后、合并之前，没有加密的旧内容还在里面，直接看文件就找得到。全部换过来之后会自动合并掉，做完没有用 key status 看。".into())?;
+                }
                 line(
                     "换掉的旧内容只是删除：用专门的恢复工具可能还找得回来。很在意的话，换一块盘、从一开始就加密，再把旧盘彻底擦除。".into(),
                 )?;

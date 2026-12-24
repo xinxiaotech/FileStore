@@ -98,6 +98,16 @@ pub(crate) fn status(svc: &Services) -> R {
             ("left_bytes", l.left_bytes.to_string()),
             // 上面还有什么要用旧主密钥打开。
             ("behind", still_old(&l.behind)),
+            // 删掉了、可能还留在盘上的旧内容，合并之后才没有；没有是 null。
+            (
+                "old_content",
+                l.old_content.as_ref().map_or("null".into(), |o| {
+                    json::object(&[
+                        ("bytes", json::opt_u64(o.bytes)),
+                        ("problem", json::opt_string(o.problem.as_deref())),
+                    ])
+                }),
+            ),
             // 上面可能还有没有加密的旧快照。
             ("plain_snapshots", l.plain_snapshots.to_string()),
             // 元数据库和它可能不是同一个时候的，还没有整个检查过它。

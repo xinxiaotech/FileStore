@@ -1,0 +1,680 @@
+//! 合并：真的目录、真的元数据库文件，段文件和本地目录混着用。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use proptest::prelude::*;
+
+use super::encryption::{PLAINTEXT, World, confirm, content, files};
+use crate::data::{BlobId, MergeAsk, MergeReport};
+use crate::encryption;
+use crate::keys;
+use crate::locations;
+use crate::placement::{
+    CacheRequirement, DesiredState, Locations as _, MinCopies, Policy, ReplicaRequirementClause,
+    Selector,
+};
+use crate::storage::{TunedDriver, Tuning, builtin_drivers};
+
+const SEGMENTS: &str = "local-segments";
+
+/// 几十 KiB 的段文件：几个小文件就能写满几个。
+fn small() -> Tuning {
+    Tuning {
+        segment: 48 << 10,
+        batch: 16 << 10,
+        spare: 4096,
+        margin: 4096,
+        ..Tuning::default()
+    }
+}
+
+fn world(copies: usize) -> World {
+    let mut w = World::new(copies);
+    let mut drivers = builtin_drivers();
+    drivers.retain(|d| d.info().name != SEGMENTS);
+    drivers.push(Arc::new(TunedDriver(small())));
+    w.drivers = drivers;
+    w
+}
+
+impl World {
+    /// 常驻进程自己做的那样：到时候该合并的都合并掉，直到没有了。
+    fn merge_due(&self) -> MergeReport {
+        let l = &self.r().layer;
+        let mut out = MergeReport::default();
+        for _ in 0..20 {
+            self.look();
+            if !l.wants_merge() {
+                break;
+            }
+            let r = l.merge_with(MergeAsk::Due, &mut |_, _| true).unwrap();
+            out.at.extend(r.at);
+        }
+        out
+    }
+
+    /// 重新查一次空间，和常驻进程的巡视一样。
+    fn look(&self) {
+        for l in self.r().layer.location_view() {
+            if let Some(s) = self.r().layer.store_of(l.id) {
+                let _ = s.stat();
+            }
+        }
+    }
+
+    fn held(&self, name: &str) -> Option<u64> {
+        self.look();
+        let mut all = self.r().live.locations().into_iter();
+        all.find(|l| l.name == name).unwrap().reclaimable
+    }
+
+    fn remove(&self, id: BlobId) {
+        self.r().layer.delete(id).unwrap();
+    }
+
+    /// 这个存储位置上的文件里（不算元数据库快照）找得到没有加密的内容。
+    fn shows_plaintext(&self, name: &str) -> bool {
+        let dir = self.location_dir(name);
+        ["segment", "incoming", "object"]
+            .iter()
+            .flat_map(|d| files(&dir.join(d)))
+            .any(|f| {
+                let bytes = std::fs::read(f).unwrap();
+                bytes.windows(PLAINTEXT.len()).any(|w| w == PLAINTEXT)
+            })
+    }
+
+    fn bytes_on(&self, name: &str) -> u64 {
+        let all = files(&self.location_dir(name).join("segment"));
+        all.iter().map(|f| f.metadata().unwrap().len()).sum()
+    }
+}
+
+#[test]
+fn what_is_half_unused_is_merged_by_itself_and_the_rest_on_request() {
+    let mut w = world(1);
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..40).map(|i| w.write(i, 4000)).collect();
+    assert_eq!(w.held("s"), Some(0));
+    assert_eq!(w.merge_due().at, []);
+    // 每个段文件里都删掉一点：平时不动它。
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        all.iter().cloned().enumerate().partition(|x| x.0 % 5 == 0);
+    gone.iter().for_each(|(_, f)| w.remove(f.0));
+    assert_eq!(w.reclaim(), 8);
+    let held = w.held("s").unwrap();
+    assert!(held > 8 * 3500, "{held}");
+    assert_eq!(w.merge_due().at, []);
+    assert_eq!(w.held("s"), Some(held));
+    // 要求了就都腾出来。
+    let before = w.bytes_on("s");
+    let s = locations::by_name(&w.r().meta, "s").unwrap().id;
+    let now = |w: &World| {
+        let ask = MergeAsk::Now(Some(s));
+        w.r().layer.merge_with(ask, &mut |_, _| true).unwrap()
+    };
+    let r = now(&w);
+    assert!(r.freed() >= held && r.at[0].why.is_none(), "{r:?}");
+    assert!(w.bytes_on("s") < before - held / 2);
+    assert_eq!(w.held("s"), Some(0));
+    let kept: Vec<_> = kept.into_iter().map(|(_, f)| f).collect();
+    w.assert_reads(&kept);
+    // 删掉一大半：自己就合并。
+    let (gone, kept) = kept.split_at(24);
+    gone.iter().for_each(|f| w.remove(f.0));
+    w.reclaim();
+    let held = w.held("s").unwrap();
+    let r = w.merge_due();
+    assert!(r.freed() > 0, "{held} {r:?}");
+    assert!(w.held("s").unwrap() < 24 << 10);
+    w.assert_reads(kept);
+    w.assert_check_is_clean();
+    // 没有事做时一步也不做。
+    let store = w.r().layer.store_of(s).unwrap();
+    let calls = store.activity().0;
+    assert_eq!(w.merge_due().at, []);
+    assert_eq!(store.activity().0, calls);
+}
+
+#[test]
+fn a_driver_that_frees_at_once_shows_and_does_nothing() {
+    let mut w = world(1);
+    let d = w.add("d", false);
+    let (id, _) = w.write(1, 9000);
+    w.remove(id);
+    w.reclaim();
+    assert_eq!((w.held("d"), w.r().layer.merge_state(d)), (None, None));
+    assert!(!w.r().layer.wants_merge());
+    let all = w
+        .r()
+        .layer
+        .merge_with(MergeAsk::Now(None), &mut |_, _| true);
+    assert_eq!(all.unwrap().message(), "合并：没有要合并的");
+    let one = w
+        .r()
+        .layer
+        .merge_with(MergeAsk::Now(Some(d)), &mut |_, _| true);
+    assert!(one.unwrap_err().to_string().contains("不用合并"));
+}
+
+/// 启用加密，直到真的没有没加密的内容了：每一步之后都重新启动，状态一直如实说。
+#[test]
+fn encryption_is_not_called_done_before_the_old_content_is_merged_away() {
+    let mut w = world(1);
+    w.master();
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..12).map(|i| w.write(i, 9000)).collect();
+    // 启用之前就删掉了的也算。
+    w.remove(all[0].0);
+    w.reclaim();
+    let kept = &all[1..];
+    encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+    let told = |w: &World| w.status("s").old_content;
+    assert!(told(&w).is_some());
+    w.start();
+    assert_eq!(w.rewrite().failed, 0);
+    // 副本都换过来了，旧的还没有删：不能合并完就说没有了。
+    assert_eq!(w.status("s").left_count, 0);
+    w.merge_due();
+    assert!(told(&w).is_some() && w.shows_plaintext("s"));
+    w.start();
+    assert!(w.reclaim() > 20);
+    w.start();
+    // 删掉了，内容还在。
+    let old = told(&w).unwrap();
+    assert!(w.shows_plaintext("s"), "测试没有测到要测的");
+    assert_eq!(old.problem, None);
+    // 做到一半取消，再重新启动。
+    let mut steps = 0;
+    let r = w.r().layer.merge_with(MergeAsk::Due, &mut |_, _| {
+        steps += 1;
+        steps < 1
+    });
+    assert!(r.unwrap().cancelled);
+    assert!(told(&w).is_some());
+    // 用户取消了的，过一阵才再试。
+    assert!(!w.r().layer.wants_merge());
+    w.start();
+    assert!(told(&w).is_some());
+    w.merge_due();
+    assert_eq!(told(&w), None);
+    assert!(!w.shows_plaintext("s"));
+    w.assert_reads(kept);
+    w.assert_check_is_clean();
+    w.start();
+    w.assert_reads(kept);
+    assert_eq!(told(&w), None);
+    // 之后删掉的都是加密的，不再说。
+    w.remove(kept[0].0);
+    w.reclaim();
+    assert_eq!(told(&w), None);
+    // 本地目录不说这些。
+    w.add("d", false);
+    encryption::set_encrypted(&w.r().layer, "d", true).unwrap();
+    assert_eq!(told(&w), None);
+    assert_eq!(w.status("d").old_content, None);
+}
+
+/// 都干净了之后，又删掉以前就隔离着的没有加密的副本：又有旧内容了，要再合并一遍。
+#[test]
+fn deleting_a_quarantined_plain_copy_later_counts_as_old_content_again() {
+    let mut w = world(2);
+    w.master();
+    w.add("d", false);
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..6).map(|i| w.write(i, 9000)).collect();
+    w.stop();
+    let segment = files(&w.location_dir("s").join("segment"));
+    let segment = segment.iter().find(|f| f.extension().is_some()).unwrap();
+    let mut bytes = std::fs::read(segment).unwrap();
+    let mut at = bytes.windows(PLAINTEXT.len());
+    let at = at.position(|x| x == PLAINTEXT).unwrap();
+    bytes[at + PLAINTEXT.len() + 5] ^= 1;
+    std::fs::write(segment, bytes).unwrap();
+    w.start();
+    assert_eq!(w.r().layer.check().unwrap().quarantined_count, 1);
+    encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+    w.rewrite();
+    w.reclaim();
+    w.merge_due();
+    let s = w.status("s");
+    assert_eq!((s.old_content, s.plain_quarantined), (None, 1));
+    assert!(w.shows_plaintext("s"));
+    let every = crate::data::QuarantineSelection::All {
+        location: None,
+        until: None,
+    };
+    w.r().layer.delete_quarantined(&every).unwrap();
+    w.reclaim();
+    assert!(w.status("s").old_content.is_some());
+    w.merge_due();
+    assert_eq!(w.status("s").old_content, None);
+    assert!(!w.shows_plaintext("s"));
+    w.assert_reads(&all);
+}
+
+/// 一开始就加密的没有旧内容。
+#[test]
+fn a_location_encrypted_from_the_start_has_no_old_content() {
+    let mut w = world(1);
+    w.master();
+    w.add_with("s", SEGMENTS, true);
+    assert_eq!(w.status("s").old_content, None);
+    let (id, _) = w.write(1, 9000);
+    w.remove(id);
+    w.reclaim();
+    assert_eq!(w.status("s").old_content, None);
+    assert!(!w.shows_plaintext("s"));
+}
+
+#[test]
+fn a_suspected_leak_lasts_until_what_the_old_key_opens_is_merged_away() {
+    let mut w = world(1);
+    w.master();
+    w.add_with("s", SEGMENTS, true);
+    let all: Vec<_> = (0..6).map(|i| w.write(i, 9000)).collect();
+    // 说泄露之前就用旧密钥加密、删掉了的，也打得开。
+    w.remove(all[0].0);
+    w.reclaim();
+    let old: Vec<u8> = {
+        let f = files(&w.location_dir("s").join("segment"));
+        // 正在写的那个：重写出来的新的也接在里面，不会因为整个用不着就删掉。
+        let f = f.iter().rfind(|f| f.extension().is_some()).unwrap();
+        let bytes = std::fs::read(f).unwrap();
+        bytes[bytes.len() / 2..bytes.len() / 2 + 64].to_vec()
+    };
+    let next = keys::prepare_master(&w.r().meta, true).unwrap();
+    confirm(&w.r().meta, next);
+    encryption::change_master(&w.r().layer, true).unwrap();
+    assert!(w.status("s").old_content.is_some());
+    w.rewrite();
+    w.reclaim();
+    let leak = |w: &World| {
+        crate::snapshot::take(&w.r().layer, &mut |_, _| true).unwrap();
+        encryption::upkeep(&w.r().layer);
+        encryption::upkeep(&w.r().layer);
+        encryption::status(&w.r().meta).unwrap().leak
+    };
+    let has_old = |w: &World| {
+        let mut all = files(&w.location_dir("s").join("segment")).into_iter();
+        all.any(|f| {
+            let bytes = std::fs::read(f).unwrap();
+            bytes.windows(old.len()).any(|x| x == old)
+        })
+    };
+    assert!(leak(&w).is_some() && w.status("s").leaked && has_old(&w));
+    w.start();
+    assert!(leak(&w).is_some());
+    w.merge_due();
+    assert_eq!(w.status("s").old_content, None);
+    assert_eq!((leak(&w), has_old(&w)), (None, false));
+    w.assert_reads(&all[1..]);
+}
+
+/// 有段文件读不懂、留着没有动时，一直说还有旧内容和原因，重新启动之后也说。
+#[test]
+fn a_segment_that_cannot_be_merged_keeps_the_warning() {
+    let mut w = world(1);
+    w.master();
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..12).map(|i| w.write(i, 9000)).collect();
+    w.stop();
+    // 最后一个段文件的末尾接上一大段认不出的。
+    let last = files(&w.location_dir("s").join("segment"));
+    let last = last.iter().rfind(|f| f.extension().is_some()).unwrap();
+    let mut bytes = std::fs::read(last).unwrap();
+    bytes.extend(std::iter::repeat_n(7u8, 60 << 20));
+    std::fs::write(last, bytes).unwrap();
+    w.start();
+    w.assert_reads(&all);
+    encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+    w.rewrite();
+    w.reclaim();
+    let r = w.merge_due();
+    assert!(r.at.iter().any(|a| a.why.is_some()), "{r:?}");
+    let name = last.file_name().unwrap().to_str().unwrap();
+    let told = |w: &World| w.status("s").old_content.unwrap().problem.unwrap();
+    assert!(told(&w).contains(name), "{}", told(&w));
+    assert!(w.shows_plaintext("s"));
+    let state = |w: &World| {
+        let id = locations::by_name(&w.r().meta, "s").unwrap().id;
+        w.r().layer.merge_state(id).unwrap().problem
+    };
+    assert_eq!(state(&w), Some(told(&w)));
+    // 不会一直反复试。
+    w.look();
+    assert!(!w.r().layer.wants_merge());
+    w.start();
+    assert_eq!(state(&w), Some(told(&w)));
+    w.merge_due();
+    assert_eq!(state(&w), Some(told(&w)));
+    w.assert_reads(&all);
+}
+
+/// 元数据库换回启用加密、合并完之前的，或者合并完之前拷走的盘换了回来：重新说还有，直到再合并一遍。
+#[test]
+fn an_older_database_does_not_make_old_content_forgotten() {
+    let mut w = world(1);
+    w.master();
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..6).map(|i| w.write(i, 9000)).collect();
+    w.stop();
+    let old_db = std::fs::read(w.db()).unwrap();
+    w.start();
+    encryption::set_encrypted(&w.r().layer, "s", true).unwrap();
+    w.rewrite();
+    w.reclaim();
+    assert!(w.shows_plaintext("s"));
+    w.stop();
+    for f in files(w.dir.path()) {
+        let name = f.file_name().unwrap().to_str().unwrap().to_string();
+        if name.starts_with("fs.db") {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    std::fs::write(w.db(), old_db).unwrap();
+    w.start();
+    let s = w.status("s");
+    assert!(
+        s.encrypted && s.unchecked && s.old_content.is_some(),
+        "{s:?}"
+    );
+    // 没有查过之前不算合并干净了。
+    w.merge_due();
+    w.r()
+        .layer
+        .merge_with(MergeAsk::Now(None), &mut |_, _| true)
+        .unwrap();
+    assert!(w.status("s").old_content.is_some());
+    w.r().layer.check().unwrap();
+    w.rewrite();
+    w.reclaim();
+    w.start();
+    w.merge_due();
+    assert_eq!(w.status("s").old_content, None);
+    w.assert_reads(&all);
+}
+
+/// 在每一步取消、暂停：读到的都对，做到一半的扔掉了，之后照样做得完。
+#[test]
+fn a_merge_can_stop_at_every_step() {
+    let mut w = world(1);
+    w.add_with("s", SEGMENTS, false);
+    let all: Vec<_> = (0..40).map(|i| w.write(i, 4000)).collect();
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        all.iter().cloned().enumerate().partition(|x| x.0 % 4 == 0);
+    gone.iter().for_each(|(_, f)| w.remove(f.0));
+    w.reclaim();
+    let kept: Vec<_> = kept.into_iter().map(|(_, f)| f).collect();
+    for stop in 1.. {
+        let mut n = 0;
+        let ask = MergeAsk::Now(None);
+        let r = w.r().layer.merge_with(ask, &mut |_, _| {
+            n += 1;
+            // 停着的时候别处照样读写。
+            w.assert_reads(&kept[..2]);
+            n < stop
+        });
+        let r = r.unwrap();
+        assert_eq!(files(&w.location_dir("s").join("incoming")).len(), 0);
+        w.assert_reads(&kept);
+        if !r.cancelled {
+            assert!(stop > 3, "一步就做完了，没有测到");
+            break;
+        }
+    }
+    assert_eq!(w.held("s"), Some(0));
+    w.assert_check_is_clean();
+    w.start();
+    w.assert_reads(&kept);
+}
+
+/// 中途下线、排空、改成只读。
+#[test]
+fn a_merge_stops_when_its_location_is_taken_away() {
+    for (to, goes_on) in [
+        (DesiredState::Offline, false),
+        (DesiredState::Drained, false),
+        (DesiredState::ReadOnly, true),
+    ] {
+        let mut w = world(1);
+        w.add_with("s", SEGMENTS, false);
+        let all: Vec<_> = (0..40).map(|i| w.write(i, 4000)).collect();
+        all[..32].iter().for_each(|f| w.remove(f.0));
+        w.reclaim();
+        w.look();
+        assert!(w.r().layer.wants_merge());
+        let done = AtomicBool::new(false);
+        let mut calls = 0;
+        let r = w.r().layer.merge_with(MergeAsk::Due, &mut |_, _| {
+            calls += 1;
+            if !done.swap(true, Ordering::Relaxed) {
+                locations::set_desired(&w.r().meta, "s", to).unwrap();
+                w.r().live.invalidate();
+            }
+            true
+        });
+        let r = r.unwrap();
+        assert_eq!(
+            r.at.iter().all(|a| a.why.is_none()),
+            goes_on,
+            "{to:?} {r:?}"
+        );
+        assert!(goes_on || calls == 1, "{to:?} {calls}");
+        w.start();
+        if to != DesiredState::Offline {
+            w.assert_reads(&all[32..]);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Write(u8, u8),
+    Remove(u8),
+    Reconcile,
+    Reclaim,
+    Evict,
+    /// 到时候的，或者全部；这么多步之后取消。
+    Merge(bool, u8),
+    Read(u8),
+    Desired(u8, u8),
+    Encrypt(u8, bool),
+    Rewrite,
+    Leak,
+    Restart,
+    Later(u8),
+}
+
+fn arb_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        5 => (0u8..12, 1u8..6).prop_map(|(f, n)| Op::Write(f, n)),
+        3 => (0u8..12).prop_map(Op::Remove),
+        2 => Just(Op::Reconcile),
+        3 => Just(Op::Reclaim),
+        1 => Just(Op::Evict),
+        5 => (any::<bool>(), prop_oneof![1u8..12, Just(u8::MAX)]).prop_map(|(d, n)| Op::Merge(d, n)),
+        2 => (0u8..12).prop_map(Op::Read),
+        2 => (0u8..3, 0u8..4).prop_map(|(l, d)| Op::Desired(l, d)),
+        1 => (0u8..3, any::<bool>()).prop_map(|(l, on)| Op::Encrypt(l, on)),
+        2 => Just(Op::Rewrite),
+        1 => Just(Op::Leak),
+        1 => Just(Op::Restart),
+        1 => (0u8..100).prop_map(Op::Later),
+    ]
+}
+
+const NAMES: [&str; 3] = ["d", "s1", "s2"];
+
+/// 说“没有旧内容了”的加密的存储位置上，真的找不到没有加密的内容。
+fn check_claims(w: &World) {
+    let waiting = |name: &str| -> i64 {
+        let sql = "SELECT (SELECT COUNT(*) FROM reclaim_queue g WHERE g.location_id=l.location_id
+                             AND g.key_id<>l.key_id)
+                        + (SELECT COUNT(*) FROM replica r WHERE r.location_id=l.location_id
+                             AND r.key_id<>l.key_id)
+                   FROM location l WHERE name=?1";
+        w.r()
+            .meta
+            .with(|c| Ok(c.query_row(sql, [name], |r| r.get(0))?))
+            .unwrap()
+    };
+    for name in NAMES {
+        let s = w.status(name);
+        assert!(name != "d" || s.old_content.is_none());
+        if s.encrypted && s.left_count == 0 && s.old_content.is_none() && waiting(name) == 0 {
+            assert!(!w.shows_plaintext(name), "{name} 说没有了，其实还有");
+        }
+    }
+}
+
+fn run(ops: &[Op]) {
+    let mut w = world(1);
+    let mut policy = Policy::new(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
+    policy.min_copies = MinCopies::of(1);
+    policy.read_cache = Some(CacheRequirement {
+        clauses: vec![ReplicaRequirementClause::n_of(3, Selector::any())],
+        ttl: Duration::from_secs(1800),
+    });
+    w.policy = Some(policy);
+    w.master();
+    w.add("d", false);
+    w.add_with("s1", SEGMENTS, false);
+    w.add_with("s2", SEGMENTS, false);
+    let mut model: BTreeMap<u8, (BlobId, Vec<u8>)> = BTreeMap::new();
+    let mut leaks = 0;
+    for (i, op) in ops.iter().enumerate() {
+        match *op {
+            Op::Write(f, n) => {
+                let data = content(
+                    f.wrapping_mul(31).wrapping_add(i as u8),
+                    usize::from(n) * 3000,
+                );
+                let l = &w.r().layer;
+                let id = model.get(&f).map_or_else(|| l.create().unwrap(), |x| x.0);
+                l.write_at(id, 0, &data).unwrap();
+                // 可能没有能写的存储位置：没有提交的留在内存里，这里不再管它。
+                if l.flush(id).is_err() {
+                    if w.r().live.locations().iter().any(|l| l.writable()) {
+                        panic!("有能写的，却没有写成");
+                    }
+                    l.delete(id).unwrap();
+                    model.remove(&f);
+                    continue;
+                }
+                l.wait_background_writes();
+                let old = model.get(&f).map(|x| x.1.clone()).unwrap_or_default();
+                let mut all = data.clone();
+                all.extend(old.get(data.len()..).unwrap_or_default());
+                model.insert(f, (id, all));
+            }
+            Op::Remove(f) => {
+                if let Some((id, _)) = model.remove(&f) {
+                    w.remove(id);
+                }
+            }
+            Op::Reconcile => drop(w.r().layer.reconcile().unwrap()),
+            Op::Reclaim => drop(w.reclaim()),
+            Op::Evict => {
+                w.clock.advance(Duration::from_secs(1200));
+                w.r().layer.evict_with(&mut |_, _| true).unwrap();
+            }
+            Op::Merge(due, steps) => {
+                w.look();
+                w.r().layer.forget_merge_rests();
+                let ask = if due {
+                    MergeAsk::Due
+                } else {
+                    MergeAsk::Now(None)
+                };
+                let mut n = 0;
+                let r = w.r().layer.merge_with(ask, &mut |_, _| {
+                    n += 1;
+                    steps == u8::MAX || n < steps
+                });
+                for a in r.unwrap().at {
+                    assert_eq!(a.why, None);
+                }
+            }
+            Op::Read(f) => {
+                if let Some(x) = model.get(&f) {
+                    if w.r().live.locations().iter().all(|l| l.available()) {
+                        w.assert_reads(std::slice::from_ref(x));
+                    }
+                    w.r().layer.run_cache_jobs(16);
+                }
+            }
+            Op::Desired(l, d) => {
+                let to = [
+                    DesiredState::Enabled,
+                    DesiredState::ReadOnly,
+                    DesiredState::Drained,
+                    DesiredState::Enabled,
+                ][usize::from(d)];
+                locations::set_desired(&w.r().meta, NAMES[usize::from(l)], to).unwrap();
+                w.r().live.invalidate();
+            }
+            Op::Encrypt(l, on) => {
+                let name = NAMES[usize::from(l)];
+                encryption::set_encrypted(&w.r().layer, name, on).unwrap();
+                w.r().live.invalidate();
+            }
+            Op::Rewrite => {
+                encryption::upkeep(&w.r().layer);
+                assert_eq!(w.rewrite().damaged, 0);
+            }
+            Op::Leak => {
+                let used = encryption::current_master(&w.r().meta).unwrap().is_some();
+                if used && leaks < 2 {
+                    leaks += 1;
+                    let next = keys::prepare_master(&w.r().meta, true).unwrap();
+                    confirm(&w.r().meta, next);
+                    encryption::change_master(&w.r().layer, true).unwrap();
+                }
+            }
+            Op::Restart => w.start(),
+            Op::Later(m) => w.clock.advance(Duration::from_secs(u64::from(m) * 60)),
+        }
+        check_claims(&w);
+    }
+    let all: Vec<_> = model.values().cloned().collect();
+    w.assert_reads(&all);
+    w.assert_check_is_clean();
+    // 都收拾完：加密的都干净了，没有多出来的。
+    for name in NAMES {
+        locations::set_desired(&w.r().meta, name, DesiredState::Enabled).unwrap();
+        encryption::set_encrypted(&w.r().layer, name, true).unwrap();
+    }
+    w.start();
+    encryption::upkeep(&w.r().layer);
+    for _ in 0..3 {
+        w.rewrite();
+        w.r().layer.reconcile().unwrap();
+        w.clock.advance(Duration::from_secs(7200));
+        w.r().layer.evict_with(&mut |_, _| true).unwrap();
+        w.reclaim();
+        w.merge_due();
+    }
+    check_claims(&w);
+    for name in NAMES {
+        assert_eq!(w.status(name).old_content, None, "{name}");
+        assert_eq!(w.status(name).left_count, 0, "{name}");
+        assert!(!w.shows_plaintext(name), "{name}");
+    }
+    w.start();
+    w.assert_reads(&all);
+    w.assert_check_is_clean();
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn random_merging_never_loses_or_corrupts_and_never_claims_too_much(
+        ops in prop::collection::vec(arb_op(), 1..40)
+    ) {
+        run(&ops);
+    }
+}

@@ -10,6 +10,7 @@ mod fallback;
 mod kept_keys;
 mod last_look;
 mod location_preview;
+mod merging;
 pub mod multi_location;
 pub mod naming;
 pub mod object_store;

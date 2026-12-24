@@ -6,7 +6,7 @@
 
 use rusqlite::params;
 
-use crate::data::{DataError, DataLayer};
+use crate::data::{DataError, DataLayer, OldContent};
 use crate::keys::{
     self, COPY_OVERHEAD, KeyError, KeyId, LockedKey, MasterInfo, MasterStatus, Secret, file,
     fs_bytes, relock,
@@ -96,11 +96,23 @@ pub(crate) fn use_new_key(
         file::bring_up_to_date(meta, loc, store, Some(id))?;
         #[cfg(test)]
         step(meta, 2);
+        // 刚添加的什么也没有放过。
+        let was_used = store.merges() && {
+            let nothing_deleted = store.stat().is_ok_and(|s| s.reclaimable == Some(0));
+            !nothing_deleted || meta.with(|c| holds_files(c, loc))?
+        };
         let n = meta.with(|c| {
-            Ok(c.execute(
+            let tx = c.transaction()?;
+            let n = tx.execute(
                 "UPDATE location SET key_id=?2, settled_key=NULL WHERE location_id=?1",
                 params![loc.0.as_slice(), id.0.as_slice()],
-            )?)
+            )?;
+            // 换之前删掉了的，内容可能还在。
+            if n > 0 && was_used {
+                crate::data::merge::suspect_old_content(&tx, loc)?;
+            }
+            tx.commit()?;
+            Ok(n)
         })?;
         if n == 0 {
             return Err(KeyError::Other("这个存储位置刚被移除".into()));
@@ -117,6 +129,16 @@ pub(crate) fn use_new_key(
         meta.forget_data_key(id);
     }
     stored
+}
+
+/// 元数据库记着这里有文件，或者有文件等着删。
+fn holds_files(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM replica WHERE location_id=?1)
+             OR EXISTS (SELECT 1 FROM reclaim_queue WHERE location_id=?1)",
+        [loc.0.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 /// 启用加密（已经启用的什么也不做），返回写入用的密钥。之后新写的都加密；已有的由“重写副本”换。
@@ -224,6 +246,7 @@ pub(crate) fn leak(c: &rusqlite::Connection) -> Result<Option<u64>, DataError> {
 
 /// 记下从现在起要换掉泄露了的密钥。
 pub(crate) fn begin_leak(c: &rusqlite::Connection) -> Result<(), DataError> {
+    crate::data::merge::suspect_leaked_content(c)?;
     set_param(c, LEAK_KEY, Some(&now_ms().to_string()))
 }
 
@@ -232,14 +255,14 @@ pub(crate) fn leaked_at(meta: &Meta) -> Result<Option<u64>, DataError> {
     meta.with(|c| leak(c))
 }
 
-/// 这个存储位置还用着泄露了的数据密钥：写入用着，有副本（包括被隔离的）、待删除的文件用着，或者上面的密钥
-/// 文件还没有收拾好。
+/// 这个存储位置还用着泄露了的数据密钥：写入用着，有副本（包括被隔离的）、待删除的文件用着，删掉了的内容可能
+/// 还留在盘上，或者上面的密钥文件还没有收拾好。
 fn uses_leaked_key(c: &rusqlite::Connection, loc: LocationId) -> Result<bool, DataError> {
     Ok(c.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM data_key d WHERE d.location_id=?1 AND d.leaked=1 AND (
              EXISTS (SELECT 1 FROM location l WHERE l.location_id=?1
-                       AND (l.key_id=d.key_id OR l.key_file_stale=1))
+                       AND (l.key_id=d.key_id OR l.key_file_stale=1 OR l.old_content<>0))
              OR EXISTS (SELECT 1 FROM replica r WHERE r.location_id=?1 AND r.key_id=d.key_id)
              OR EXISTS (SELECT 1 FROM reclaim_queue g WHERE g.location_id=?1 AND g.key_id=d.key_id)))",
         [loc.0.as_slice()],
@@ -673,6 +696,8 @@ pub struct LocationEncryption {
     pub leaked_quarantined: u64,
     /// 上面打不开的密钥文件和原因：不动它们，要用户看一下。
     pub unopened: Vec<String>,
+    /// 删掉了、可能还留在盘上的旧内容（没有加密的，或者用可能泄露了的密钥加密的），等合并之后才没有。
+    pub old_content: Option<OldContent>,
 }
 
 /// 怀疑主密钥泄露之后的进度。
@@ -760,6 +785,7 @@ pub fn status(meta: &Meta) -> Result<Status, DataError> {
                 && plain_there,
             unchecked,
             unopened: file::unopened(meta, r.id)?,
+            old_content: meta.with(|c| crate::data::merge::old_content(c, r.id))?,
             plain_quarantined,
             leaked_quarantined,
             name: r.name,
