@@ -1,8 +1,7 @@
 //! 数据层：保存和维护 blob。
 //!
-//! 当前是最小版本：写缓冲、`Flush` 切分成 object 写入存储位置并在一个事务里切换元数据、
-//! 读时解析 slice 遮蔽、截断、删除，以及最小的回收。没有整理、副本调和、缓存，
-//! 写入固定选第一个可用的存储位置。
+//! 这个文件里是写缓冲、`flush`（切分成 object、按放置写进存储位置、在一个事务里切换元数据）、
+//! 读取、截断和删除；整理、调和、回收、检查、缓存等各在自己的模块里。
 
 mod backlog;
 mod cache;
@@ -1678,13 +1677,10 @@ impl DataLayer {
         let first_tile = start / self.tile_size;
         let last_tile = (end - 1) / self.tile_size;
         self.meta.with(|c| {
-            let mut stmt = c.prepare_cached(
-                "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
-                 FROM slice s JOIN object o ON o.object_id = s.object_id
-                 WHERE s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
-                   AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
-            )?;
-            let rows = stmt.query_map(
+            SliceRow::select_with_replicas(
+                c,
+                "s.blob_id=?1 AND s.tile_idx BETWEEN ?2 AND ?3
+                 AND s.blob_offset < ?5 AND s.blob_offset + s.length > ?4",
                 params![
                     id.0.as_slice(),
                     first_tile as i64,
@@ -1692,41 +1688,7 @@ impl DataLayer {
                     start as i64,
                     end as i64
                 ],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                        r.get::<_, Checksum>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, Codec>(8)?,
-                    ))
-                },
-            )?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
-                out.push(SliceRow {
-                    blob_offset: bo as u64,
-                    length: len as u64,
-                    object_offset: oo as u64,
-                    seq: seq as u64,
-                    object_id: ObjectId(to16(oid)?),
-                    checksum,
-                    stored_size: stored as u64,
-size: size as u64,
-codec,
-                    locations: Vec::new(),
-                    quarantined: BTreeSet::new(),
-                });
-            }
-            for row in &mut out {
-                row.set_replicas(replicas_of(c, row.object_id)?);
-            }
-            Ok(out)
+            )
         })
     }
 
@@ -2039,6 +2001,51 @@ pub(crate) struct SliceRow {
 }
 
 impl SliceRow {
+    /// 符合 `filter`（`s` 是 slice，`o` 是 object）的 slice，连同 object 的校验信息；不查副本。
+    fn select(
+        c: &rusqlite::Connection,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Self>, DataError> {
+        let mut stmt = c.prepare_cached(&format!(
+            "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id,
+                    o.checksum, o.stored_size, o.size, o.codec
+             FROM slice s JOIN object o ON o.object_id = s.object_id
+             WHERE {filter}"
+        ))?;
+        let mut rows = stmt.query(params)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(Self {
+                blob_offset: r.get::<_, i64>(0)? as u64,
+                length: r.get::<_, i64>(1)? as u64,
+                object_offset: r.get::<_, i64>(2)? as u64,
+                seq: r.get::<_, i64>(3)? as u64,
+                object_id: ObjectId(to16(r.get(4)?)?),
+                checksum: r.get(5)?,
+                stored_size: r.get::<_, i64>(6)? as u64,
+                size: r.get::<_, i64>(7)? as u64,
+                codec: r.get(8)?,
+                locations: Vec::new(),
+                quarantined: BTreeSet::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// 同 [`Self::select`]，连同各 object 的副本。
+    fn select_with_replicas(
+        c: &rusqlite::Connection,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Self>, DataError> {
+        let mut rows = Self::select(c, filter, params)?;
+        for row in &mut rows {
+            row.set_replicas(replicas_of(c, row.object_id)?);
+        }
+        Ok(rows)
+    }
+
     fn set_replicas(&mut self, r: ObjectReplicas) {
         self.locations = r.counted;
         self.quarantined = r.quarantined;
@@ -2172,45 +2179,11 @@ fn recompute_live_bytes(
 
 /// 一个 tile 里的全部 slice，连同所属 object 的校验信息。
 fn tile_rows(c: &rusqlite::Connection, id: BlobId, tile: u64) -> Result<Vec<SliceRow>, DataError> {
-    let mut stmt = c.prepare(
-        "SELECT s.blob_offset, s.length, s.object_offset, s.seq, s.object_id, o.checksum, o.stored_size, o.size, o.codec
-         FROM slice s JOIN object o ON o.object_id = s.object_id
-         WHERE s.blob_id=?1 AND s.tile_idx=?2",
-    )?;
-    let rows = stmt.query_map(params![id.0.as_slice(), tile as i64], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Vec<u8>>(4)?,
-            r.get::<_, Checksum>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, Codec>(8)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
-        out.push(SliceRow {
-            blob_offset: bo as u64,
-            length: len as u64,
-            object_offset: oo as u64,
-            seq: seq as u64,
-            object_id: ObjectId(to16(oid)?),
-            checksum,
-            stored_size: stored as u64,
-            size: size as u64,
-            codec,
-            locations: Vec::new(),
-            quarantined: BTreeSet::new(),
-        });
-    }
-    for row in &mut out {
-        row.set_replicas(replicas_of(c, row.object_id)?);
-    }
-    Ok(out)
+    SliceRow::select_with_replicas(
+        c,
+        "s.blob_id=?1 AND s.tile_idx=?2",
+        params![id.0.as_slice(), tile as i64],
+    )
 }
 
 impl DataLayer {

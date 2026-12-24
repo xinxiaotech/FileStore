@@ -373,42 +373,10 @@ impl DataLayer {
                     rusqlite::Error::QueryReturnedNoRows => DataError::BlobNotFound,
                     e => e.into(),
                 })?;
-            let mut stmt = c.prepare(
-                "SELECT s.tile_idx, s.blob_offset, s.length, s.object_offset, s.seq, s.object_id,
-                        o.checksum, o.stored_size, o.size, o.codec
-                 FROM slice s JOIN object o ON o.object_id = s.object_id
-                 WHERE s.blob_id=?1 ORDER BY s.tile_idx",
-            )?;
-            let rows = stmt.query_map(params![id.0.as_slice()], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, Checksum>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, Codec>(9)?,
-                ))
-            })?;
             let mut by_tile: BTreeMap<u64, Vec<SliceRow>> = BTreeMap::new();
-            for row in rows {
-                let (tile, bo, len, oo, seq, oid, checksum, stored, size, codec) = row?;
-                by_tile.entry(tile as u64).or_default().push(SliceRow {
-                    blob_offset: bo as u64,
-                    length: len as u64,
-                    object_offset: oo as u64,
-                    seq: seq as u64,
-                    object_id: ObjectId(to16(oid)?),
-                    checksum,
-                    stored_size: stored as u64,
-                    size: size as u64,
-                    codec,
-                    locations: Vec::new(),
-                    quarantined: BTreeSet::new(),
-                });
+            for row in SliceRow::select(c, "s.blob_id=?1", params![id.0.as_slice()])? {
+                let tile = row.blob_offset / self.tile_size;
+                by_tile.entry(tile).or_default().push(row);
             }
             Ok((length as u64, by_tile))
         })
