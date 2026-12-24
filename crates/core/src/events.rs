@@ -97,6 +97,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_same_crash_is_recorded_once_an_hour() {
+        let events = Events::open(Arc::new(Meta::open_memory().unwrap())).unwrap();
+        assert!(events.push_crash("调和".into()));
+        assert!(!events.push_crash("调和".into()));
+        assert!(events.push_crash("回收".into()));
+        events.list.lock().unwrap()[0].at_ms -= crate::util::HOUR_MS + 1;
+        assert!(events.push_crash("调和".into()));
+        assert_eq!(events.list().len(), 3);
+    }
+
+    #[test]
     fn events_survive_reopening_and_only_the_latest_are_kept() {
         let meta = Arc::new(Meta::open_memory().unwrap());
         let events = Events::open(meta.clone()).unwrap();
