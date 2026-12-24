@@ -157,6 +157,34 @@ fn segment_id(n: u64) -> SegmentId {
     }
 }
 
+const WHOLE: std::ops::Range<u64> = 0..1 << 20;
+
+/// 可能在读不出来的地方的，不能说没有、不用删。
+#[test]
+fn deleting_what_may_be_in_an_unreadable_file_is_not_done() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3, 5]);
+    e.close(true);
+    drop(e);
+    sim.make_unreadable(&sim.segments()[0], WHOLE);
+    let e = open(&sim);
+    fill(&e, [6]);
+    assert!(matches!(e.delete(oid(5)), Err(StorageError::Transient(_))));
+    // 别的照常。
+    e.delete(oid(6)).unwrap();
+    e.flush().unwrap();
+    e.close(true);
+    drop(e);
+    sim.heal();
+    let e = open(&sim);
+    e.delete(oid(5)).unwrap();
+    e.flush().unwrap();
+    merge_all(&e, MergeUrgency::All);
+    assert_gone(&e, [5, 6]);
+    assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+}
+
 /// 坏了的那一份，每次接入都要认得出来，不能过一次就当成好的。
 #[test]
 fn a_damaged_record_is_known_as_damaged_at_every_open() {
