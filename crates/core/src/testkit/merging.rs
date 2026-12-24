@@ -1,6 +1,6 @@
 //! 合并：真的目录、真的元数据库文件，段文件和本地目录混着用。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -8,6 +8,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use super::encryption::{PLAINTEXT, World, confirm, content, files};
+use super::merge_rounds::{Shim, shimmed};
 use crate::benchmark;
 use crate::data::{BlobId, MergeAsk, MergeReport};
 use crate::encryption;
@@ -31,6 +32,7 @@ pub fn small() -> Tuning {
         batch: 16 << 10,
         spare: 4096,
         margin: 4096,
+        records: 4000,
         ..Tuning::default()
     }
 }
@@ -710,6 +712,11 @@ enum Op {
     Evict,
     /// 到时候的，或者全部；这么多步之后取消。
     Merge(bool, u8),
+    /// 同上，做到这一步时有一个存储位置出了这样的事。
+    MergeWith(bool, u8, u8, Event),
+    Now(u8, Event),
+    /// 回收到这一条时。
+    ReclaimWith(u8, u8, Event),
     Read(u8),
     Desired(u8, u8),
     Encrypt(u8, bool),
@@ -717,6 +724,25 @@ enum Op {
     Leak,
     Restart,
     Later(u8),
+}
+
+/// 一个存储位置上发生的，什么时候都可能。
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    /// 拔下来又插上。
+    Replug,
+    /// 拔下来的时候，最后一个段文件的末尾多了一大段认不出的：里面的都读得到，但不能合并。
+    Damage,
+    /// 忽然快没有空间了，或者又有了。
+    Short(bool),
+}
+
+fn arb_event() -> impl Strategy<Value = Event> {
+    prop_oneof![
+        3 => Just(Event::Replug),
+        1 => Just(Event::Damage),
+        3 => any::<bool>().prop_map(Event::Short),
+    ]
 }
 
 fn arb_op() -> impl Strategy<Value = Op> {
@@ -727,6 +753,10 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => Just(Op::Reclaim),
         1 => Just(Op::Evict),
         5 => (any::<bool>(), prop_oneof![1u8..12, Just(u8::MAX)]).prop_map(|(d, n)| Op::Merge(d, n)),
+        4 => (any::<bool>(), 1u8..8, 1u8..3, arb_event())
+            .prop_map(|(d, n, l, e)| Op::MergeWith(d, n, l, e)),
+        2 => (1u8..3, arb_event()).prop_map(|(l, e)| Op::Now(l, e)),
+        2 => (0u8..20, 1u8..3, arb_event()).prop_map(|(n, l, e)| Op::ReclaimWith(n, l, e)),
         2 => (0u8..12).prop_map(Op::Read),
         2 => (0u8..3, 0u8..4).prop_map(|(l, d)| Op::Desired(l, d)),
         1 => (0u8..3, any::<bool>()).prop_map(|(l, on)| Op::Encrypt(l, on)),
@@ -761,8 +791,30 @@ fn check_claims(w: &World) {
     }
 }
 
+/// `damaged` 里记下不能合并的。
+fn happen(w: &World, shim: &Shim, name: &str, e: Event, damaged: &mut BTreeSet<String>) {
+    match e {
+        Event::Replug => w.replug(name),
+        Event::Damage => w.replug_after(name, |dir| {
+            let all = files(&dir.join("segment"));
+            let last = all.iter().filter(|f| f.extension().is_some()).max();
+            if let Some(last) = last {
+                let mut bytes = std::fs::read(last).unwrap();
+                bytes.extend(std::iter::repeat_n(7u8, 600 << 10));
+                std::fs::write(last, bytes).unwrap();
+                damaged.insert(name.into());
+            }
+        }),
+        Event::Short(on) => shim.capacity(name, on.then(|| w.bytes_on(name) + 3000)),
+    }
+    w.look();
+    w.r().live.invalidate();
+}
+
 fn run(ops: &[Op]) {
     let mut w = world(1);
+    let shim = shimmed(&mut w);
+    let mut damaged = BTreeSet::new();
     let mut policy = Policy::new(vec![ReplicaRequirementClause::n_of(2, Selector::any())]);
     policy.min_copies = MinCopies::of(1);
     policy.read_cache = Some(CacheRequirement {
@@ -774,6 +826,10 @@ fn run(ops: &[Op]) {
     w.add("d", false);
     w.add_with("s1", SEGMENTS, false);
     w.add_with("s2", SEGMENTS, false);
+    for name in ["s1", "s2"] {
+        w.reserve(name, 5000);
+        shim.step(name, 5000);
+    }
     let mut model: BTreeMap<u8, (BlobId, Vec<u8>)> = BTreeMap::new();
     let mut leaks = 0;
     for (i, op) in ops.iter().enumerate() {
@@ -826,8 +882,39 @@ fn run(ops: &[Op]) {
                     steps == u8::MAX || n < steps
                 });
                 for a in r.unwrap().at {
-                    assert_eq!(a.why, None);
+                    assert!(a.why.is_none() || damaged.contains(&a.name), "{a:?}");
                 }
+            }
+            Op::MergeWith(due, at, l, event) => {
+                w.look();
+                w.r().layer.forget_merge_rests();
+                let ask = match due {
+                    true => MergeAsk::Due,
+                    false => MergeAsk::Now(None),
+                };
+                let mut n = 0;
+                let step = |_: usize, _: usize| {
+                    n += 1;
+                    if n == at {
+                        happen(&w, &shim, NAMES[usize::from(l)], event, &mut damaged);
+                    }
+                    true
+                };
+                let mut step = step;
+                w.r().layer.merge_with(ask, &mut step).unwrap();
+            }
+            Op::ReclaimWith(at, l, event) => {
+                w.clock.advance(Duration::from_secs(3600));
+                let mut step = |done: usize, _: usize| {
+                    if done == usize::from(at) {
+                        happen(&w, &shim, NAMES[usize::from(l)], event, &mut damaged);
+                    }
+                    true
+                };
+                w.r().layer.reclaim_with(&mut step).unwrap();
+            }
+            Op::Now(l, event) => {
+                happen(&w, &shim, NAMES[usize::from(l)], event, &mut damaged);
             }
             Op::Read(f) => {
                 if let Some(x) = model.get(&f) {
@@ -873,6 +960,9 @@ fn run(ops: &[Op]) {
     let all: Vec<_> = model.values().cloned().collect();
     w.assert_reads(&all);
     w.assert_check_is_clean();
+    for name in ["s1", "s2"] {
+        shim.capacity(name, None);
+    }
     // 都收拾完：加密的都干净了，没有多出来的。
     for name in NAMES {
         locations::set_desired(&w.r().meta, name, DesiredState::Enabled).unwrap();
@@ -890,10 +980,19 @@ fn run(ops: &[Op]) {
     }
     check_claims(&w);
     for name in NAMES {
-        assert_eq!(w.status(name).old_content, None, "{name}");
         assert_eq!(w.status(name).left_count, 0, "{name}");
-        assert!(!w.shows_plaintext(name), "{name}");
+        let told = w.status(name).old_content.is_some();
+        assert!(told || !w.shows_plaintext(name), "{name}");
+        assert!(!told || damaged.contains(name), "{name} 一直说还有");
     }
+    // 之后没有人动，就一个字节也不写。
+    let copied = |name: &str| shim.copied(name);
+    let before = ["s1", "s2"].map(copied);
+    for _ in 0..30 {
+        w.r().layer.advance_merges(Duration::from_secs(7200));
+        w.merge_due();
+    }
+    assert_eq!(["s1", "s2"].map(copied), before);
     w.start();
     w.assert_reads(&all);
     w.assert_check_is_clean();
