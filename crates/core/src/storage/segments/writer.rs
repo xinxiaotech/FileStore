@@ -218,13 +218,24 @@ impl Engine {
     /// 等到这个号有结果。没有人在写时自己把攒着的写下去；有人在写时等着，这期间来的都归下一批。
     pub fn wait(&self, ticket: u64) -> Result<(), StorageError> {
         let mut s = self.lock();
-        while s.queue.done <= ticket {
+        loop {
+            // 先看这个：关掉时它们不等前面的那一批，就有了结果。
+            if let Some(e) = s.queue.failed.remove(&ticket) {
+                return Err(e);
+            }
+            if s.queue.done > ticket {
+                return Ok(());
+            }
             s = match s.writer.take() {
                 Some(w) => self.commit(s, w, false).0,
                 None => self.changed.wait(s).unwrap(),
             };
         }
-        s.queue.failed.remove(&ticket).map_or(Ok(()), Err)
+    }
+
+    #[cfg(test)]
+    pub fn has_waiting(&self) -> bool {
+        !self.lock().queue.waiting.is_empty()
     }
 
     /// 等到没有人在写，自己拿过来。
@@ -265,6 +276,11 @@ impl Engine {
             Err(f) if f.touched => self.remove_if_empty(&w),
             _ => false,
         };
+        // 问长度也可能卡在盘上：不拿着锁问。
+        let len = match &wrote {
+            Err(f) if f.touched => w.active.as_ref().and_then(|a| a.file.len().ok()),
+            _ => None,
+        };
         let mut s = self.lock();
         let last = batch.puts.last().map(|p| p.ticket);
         for p in &batch.puts {
@@ -284,7 +300,7 @@ impl Engine {
                 if f.touched
                     && let Some(a) = w.active.take()
                 {
-                    s.retire(a, &batch, removed);
+                    s.retire(a, &batch, removed, len);
                 }
                 s.index.deleted.extend(&batch.deletes);
                 Some(e)
@@ -432,10 +448,11 @@ impl Engine {
         if a.covered.to != a.end {
             let _ = self.add_directory(&mut a, false);
         }
+        let len = a.file.len().unwrap_or(a.end).max(a.end);
         let mut s = self.lock();
         let seg = (s.index.segments.get_mut(&a.slot)).expect("正在写的在索引里");
         seg.active = false;
-        seg.len = a.file.len().unwrap_or(a.end).max(a.end);
+        seg.len = len;
         // 目录写了一半的。
         seg.objects += seg.len - a.end;
         seg.listing = a.listing();
@@ -614,13 +631,22 @@ impl Engine {
         }
     }
 
-    /// 正常停下：不再接收，等写着的写完，把删除记录落盘，写上结尾：下次接入不用从头读，接着往后写。
+    /// 关掉。返回之后谁也不再动盘，等着写的都有了结果：上层接着就放开锁，别的程序可能马上接手。
     ///
-    /// `write` 为假时（那里现在是别的盘）什么也不写，和断电一样。
+    /// `write` 为假时（那里现在是别的盘）什么也不写，和断电一样；做到一半的那一步还是要等它结束。
     pub fn close(&self, write: bool) {
         self.stopping.store(true, Ordering::Relaxed);
+        if write && !self.read_only {
+            self.finish_writing();
+        }
+        self.cut_off();
+        self.gate.wait();
+    }
+
+    /// 正常停下：不再接收，等写着的写完，把删除记录落盘，写上结尾：下次接入不用从头读，接着往后写。
+    fn finish_writing(&self) {
         let mut s = self.lock();
-        if std::mem::replace(&mut s.closed, true) || self.read_only || !write {
+        if std::mem::replace(&mut s.closed, true) {
             return;
         }
         while !s.queue.waiting.is_empty() || s.writer.is_none() {
@@ -637,7 +663,23 @@ impl Engine {
         if let Some(a) = &mut w.active {
             let _ = self.stop(a);
         }
+        // 先关上，再放回写的权利：等着它的删除记录不能写在结尾后面。
+        self.gate.shut();
         self.return_writer(&mut self.lock(), Writer::default());
+    }
+
+    /// 从这时起不再动盘，等着写的都报“不可用”。不等做到一半的那一步：盘可能卡住了。那一批里的，等到那一步
+    /// 结束才有结果。
+    pub fn cut_off(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.gate.shut();
+        let mut s = self.lock();
+        s.closed = true;
+        for w in std::mem::take(&mut s.queue.waiting) {
+            s.queue.ids.remove(&w.id);
+            s.queue.failed.insert(w.ticket, StorageError::Unavailable);
+        }
+        self.changed.notify_all();
     }
 }
 
@@ -660,7 +702,7 @@ impl State {
     }
 
     /// 写坏了的段文件不再往里写。报了错的可能其实写成了：记着，删除时说到它们。
-    fn retire(&mut self, a: Active, batch: &Batch, removed: bool) {
+    fn retire(&mut self, a: Active, batch: &Batch, removed: bool, len: Option<u64>) {
         if removed {
             self.index.segments.remove(&a.slot);
             return;
@@ -668,7 +710,7 @@ impl State {
         let seg = (self.index.segments.get_mut(&a.slot)).expect("正在写的在索引里");
         seg.active = false;
         // 问不出来的按都写进去了算。
-        let len = a.file.len().unwrap_or(a.end + batch.size());
+        let len = len.unwrap_or(a.end + batch.size());
         seg.len = len.max(a.end);
         seg.objects += seg.len - a.end;
         seg.listing = Listing::Memory(a.entries);

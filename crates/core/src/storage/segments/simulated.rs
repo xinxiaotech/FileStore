@@ -108,6 +108,9 @@ struct World {
     short: bool,
     /// 再读这么多次时，这一次读不出来。
     fail_read: Option<u64>,
+    /// 落盘卡住，和有没有卡在那里的。
+    hang: bool,
+    hanging: bool,
     random: Random,
 }
 
@@ -184,6 +187,8 @@ impl Sim {
             skips: Vec::new(),
             short: false,
             fail_read: None,
+            hang: false,
+            hanging: false,
             random: Random(seed),
         })))
     }
@@ -220,6 +225,13 @@ impl Sim {
     /// 从现在起第 `n` 次读（从 1 数）读不出来，只这一次。
     pub fn fail_read(&self, n: u64) {
         self.world().fail_read = Some(n);
+    }
+    /// 从现在起落盘都卡住，或者不再卡住。
+    pub fn hang(&self, on: bool) {
+        self.world().hang = on;
+    }
+    pub fn is_hanging(&self) -> bool {
+        self.world().hanging
     }
     pub fn no_fault(&self) {
         self.world().fault = None;
@@ -552,6 +564,12 @@ impl SegmentFile for SimFile {
     fn sync(&self) -> io::Result<()> {
         let mut w = self.sim.world();
         let fault = w.step()?;
+        while w.hang {
+            w.hanging = true;
+            drop(w);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            w = self.sim.world();
+        }
         w.alive()?;
         w.syncs += 1;
         let mut random = w.random.clone();

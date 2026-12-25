@@ -30,7 +30,7 @@ pub use driver::{SegmentDriver, SegmentStore};
 
 use super::root::classify;
 use super::{LocationId, ObjectId, StorageError};
-use files::{Files, INCOMING, SEGMENT, SegmentFile, read_up_to, write_all};
+use files::{Files, Gate, Gated, INCOMING, SEGMENT, SegmentFile, read_up_to, write_all};
 use format::UNIT;
 use index::Index;
 use merge::Merging;
@@ -126,6 +126,8 @@ struct Dropped {
 
 struct Engine {
     files: Arc<dyn Files>,
+    /// [`Self::files`] 里要动盘的每一步都过它。
+    gate: Arc<Gate>,
     location: LocationId,
     tuning: Tuning,
     /// 只是看一眼：什么也不写。
@@ -157,6 +159,11 @@ impl Engine {
         tuning: Tuning,
         write: bool,
     ) -> Result<Self, StorageError> {
+        let gate = Arc::new(Gate::default());
+        let files: Arc<dyn Files> = Arc::new(Gated {
+            files,
+            gate: gate.clone(),
+        });
         let loaded = recover::load(&*files, location, &tuning, write)?;
         let has_spare = files.open(&spare(), false).and_then(|f| f.len());
         let engine = Self {
@@ -178,6 +185,7 @@ impl Engine {
             stopping: AtomicBool::new(false),
             spare_missing: AtomicBool::new(has_spare.ok() != Some(tuning.spare)),
             files,
+            gate,
             tuning,
         };
         if write {

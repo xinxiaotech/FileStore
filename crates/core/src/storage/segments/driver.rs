@@ -182,7 +182,7 @@ struct Signal {
     running: bool,
 }
 
-/// 关掉时最多等多久。盘卡住时等不到，锁由那个线程停下时放开。
+/// 关掉时最多等多久。盘卡住时等不到：不再等，也不再写，只剩卡住的那一步，锁由那个线程停下时放开。
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 impl SegmentStore {
@@ -448,7 +448,8 @@ impl ObjectStore for SegmentStore {
         self.start(id)
     }
 
-    /// 等着写的写完、删除记录和目录落盘，再放开锁。
+    /// 等着写的写完、删除记录和目录落盘，再放开锁。等了 [`CLOSE_WAIT`] 还没有好，就停在那里，等着写的都报
+    /// “不可用”。
     fn close(&self) -> Result<(), StorageError> {
         let _one = self.opening.lock().unwrap();
         self.shared.closing.store(true, Ordering::Relaxed);
@@ -457,13 +458,20 @@ impl ObjectStore for SegmentStore {
             drop(s);
             return self.shared.root.close();
         }
-        s.stop = true;
+        if std::mem::replace(&mut s.stop, true) {
+            // 上次等过了，不再等一遍（放开实例时还会来一次）。
+            return Ok(());
+        }
         self.shared.changed.notify_all();
         let wait = self
             .shared
             .changed
             .wait_timeout_while(s, CLOSE_WAIT, |s| s.running);
-        drop(wait.unwrap());
+        let running = wait.unwrap().0.running;
+        let engine = self.shared.engine.lock().unwrap().clone();
+        if let Some(e) = engine.filter(|_| running) {
+            e.cut_off();
+        }
         Ok(())
     }
 
@@ -496,7 +504,56 @@ impl Drop for SegmentStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::crash_tests::{LOCATION, content, oid, small};
+    use super::super::simulated::Sim;
     use super::*;
+    use std::time::Instant;
+
+    /// 盘卡住时，关掉只等那么久；之后等着写的马上有结果，锁留到卡住的那一步结束，那一步之后什么也不再写。
+    #[test]
+    fn closing_while_a_write_hangs_ends_what_waits_and_keeps_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = default_limits();
+        let store = SegmentStore::open(dir.path().into(), limits, small()).unwrap();
+        store.shared.root.init(LOCATION).unwrap();
+        let sim = Sim::new(1);
+        let engine = Engine::open(sim.files(), LOCATION, small(), true).unwrap();
+        let engine = Arc::new(engine);
+        engine.put(oid(1), &content(1)).unwrap();
+        *store.shared.engine.lock().unwrap() = Some(engine.clone());
+        store.shared.signal.lock().unwrap().running = true;
+        let shared = store.shared.clone();
+        let tending = std::thread::spawn(move || shared.tend());
+
+        sim.hang(true);
+        let put = |n| {
+            let e = engine.clone();
+            std::thread::spawn(move || e.put(oid(n), &content(n)))
+        };
+        let writing = put(3);
+        while !sim.is_hanging() {
+            std::thread::yield_now();
+        }
+        let waiting = put(4);
+        while !engine.has_waiting() {
+            std::thread::yield_now();
+        }
+        let begun = Instant::now();
+        store.close().unwrap();
+        assert_eq!(waiting.join().unwrap(), Err(StorageError::Unavailable));
+        assert!(begun.elapsed() < CLOSE_WAIT + Duration::from_secs(5));
+        assert!(!writing.is_finished() && store.in_use());
+        let begun = Instant::now();
+        store.close().unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(5), "又等了一遍");
+        let steps = sim.steps();
+        sim.hang(false);
+        // 卡住的那一步是这一批的最后一步，做成了。
+        assert_eq!(writing.join().unwrap(), Ok(()));
+        tending.join().unwrap();
+        assert_eq!(sim.steps(), steps);
+        assert!(!store.in_use());
+    }
 
     #[test]
     fn a_fuse_mount_is_refused_unless_forced() {

@@ -2245,6 +2245,73 @@ fn one_failed_read_and_a_power_cut_while_opening_spoil_nothing() {
     assert!(spoiled.is_empty(), "{spoiled:?}");
 }
 
+/// 那里现在是别的盘、什么也不写地关掉：等着写的马上得到“不可用”，返回之后谁也不再动盘。
+#[test]
+fn closing_without_writing_leaves_nobody_writing() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, 0..20);
+    (0..20)
+        .step_by(2)
+        .for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+    let waiting = e.enqueue(oid(30), &content(30)).unwrap();
+    e.close(false);
+    let before = sim.steps();
+    assert_eq!(e.wait(waiting), Err(StorageError::Unavailable));
+    assert!(e.flush().is_err());
+    assert!(e.merge_step(1 << 20, MergeUrgency::All).is_err());
+    e.make_spare();
+    e.stop_merging();
+    e.close(true);
+    assert_eq!(sim.steps(), before);
+}
+
+/// 几个线程一起写、合并、落盘删除记录的时候关掉，两种关法：返回之后谁也不再动盘，等着的都有结果，说写成了的
+/// 接入之后都在。
+#[test]
+fn nobody_writes_after_close_returns() {
+    in_parallel(0..400, |seed| {
+        let sim = Sim::new(seed);
+        let e = open(&sim);
+        fill(&e, 0..8);
+        let mut r = Random(seed);
+        let (write, rest) = (seed % 2 == 0, Duration::from_micros(r.below(2000)));
+        let (after, stored) = std::thread::scope(|s| {
+            let e = &e;
+            let writers: Vec<_> = (1..4)
+                .map(|t| {
+                    s.spawn(move || {
+                        let ids = t * 100..t * 100 + 60;
+                        ids.filter(|n| e.put(oid(*n), &content(*n)).is_ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            s.spawn(move || {
+                for n in 0..8 {
+                    let _ = e.delete(oid(n));
+                    let _ = e.flush();
+                    let _ = e.merge_step(500, MergeUrgency::All);
+                }
+            });
+            std::thread::sleep(rest);
+            e.close(write);
+            let after = sim.steps();
+            let stored: Vec<_> = writers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect();
+            (after, stored)
+        });
+        if sim.steps() != after {
+            return Err(format!("关掉之后又动了盘（写完再关：{write}）"));
+        }
+        drop(e);
+        assert_there(&open(&sim.power_cut(Unsynced::Lost, seed)), stored);
+        Ok(())
+    });
+}
+
 /// 目录里有什么，一层层的，不管内容。
 fn tree(dir: &Path) -> BTreeSet<std::path::PathBuf> {
     let mut out = BTreeSet::new();

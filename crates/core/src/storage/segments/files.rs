@@ -2,7 +2,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use super::super::StorageError;
 use super::super::root::Root;
@@ -74,6 +75,102 @@ pub fn write_all(f: &dyn SegmentFile, mut buf: &[u8], mut at: u64) -> io::Result
         }
     }
     Ok(())
+}
+
+/// 关掉之后谁也不能再动盘的那道闸。每一步（写一段、落盘、新建、改名、删除）之前都要过它，所以不管谁做到
+/// 哪里，都停在下一步，盘上和断电时一样。读不经过它。
+#[derive(Default)]
+pub struct Gate {
+    shut: AtomicBool,
+    /// 做着一步时拿着读锁。
+    steps: RwLock<()>,
+}
+
+impl Gate {
+    /// 从这时起不能再开始新的一步。不等做到一半的那一步，它可能卡在盘上。
+    pub fn shut(&self) {
+        self.shut.store(true, Ordering::SeqCst);
+    }
+
+    /// 关上之后，等做到一半的那一步结束。
+    pub fn wait(&self) {
+        drop(self.steps.write().unwrap());
+    }
+
+    fn step<T>(&self, step: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        // 归为“不可用”。
+        let refuse = || match self.shut.load(Ordering::SeqCst) {
+            true => Err(io::Error::from(io::ErrorKind::NotFound)),
+            false => Ok(()),
+        };
+        // 先看一次：有人在等着的时候，拿读锁也要等卡住的那一步。
+        refuse()?;
+        let _going = self.steps.read().unwrap();
+        refuse()?;
+        step()
+    }
+}
+
+/// 过这道闸的文件。
+pub struct Gated {
+    pub files: Arc<dyn Files>,
+    pub gate: Arc<Gate>,
+}
+
+struct GatedFile {
+    file: Arc<dyn SegmentFile>,
+    gate: Arc<Gate>,
+}
+
+impl Gated {
+    fn file(&self, file: Arc<dyn SegmentFile>) -> Arc<dyn SegmentFile> {
+        let gate = self.gate.clone();
+        Arc::new(GatedFile { file, gate })
+    }
+}
+
+impl Files for Gated {
+    fn create(&self, name: &str) -> io::Result<Arc<dyn SegmentFile>> {
+        let file = self.gate.step(|| self.files.create(name))?;
+        Ok(self.file(file))
+    }
+    fn open(&self, name: &str, write: bool) -> io::Result<Arc<dyn SegmentFile>> {
+        let file = self.files.open(name, write)?;
+        Ok(if write { self.file(file) } else { file })
+    }
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.files.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.gate.step(|| self.files.rename(from, to))
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.gate.step(|| self.files.remove(name))
+    }
+    fn sync_dir(&self) -> io::Result<()> {
+        self.gate.step(|| self.files.sync_dir())
+    }
+    fn free(&self) -> io::Result<u64> {
+        self.files.free()
+    }
+}
+
+impl SegmentFile for GatedFile {
+    fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
+        self.file.read_at(buf, at)
+    }
+    fn write_at(&self, buf: &[u8], at: u64) -> io::Result<usize> {
+        self.gate.step(|| self.file.write_at(buf, at))
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.gate.step(|| self.file.sync())
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.file.len()
+    }
+    fn skip_cache(&self, at: u64, len: u64) -> bool {
+        self.file.skip_cache(at, len)
+    }
 }
 
 /// 真的文件系统，在根目录 `0` 里。
