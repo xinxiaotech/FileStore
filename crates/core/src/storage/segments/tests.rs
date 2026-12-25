@@ -157,7 +157,84 @@ fn segment_id(n: u64) -> SegmentId {
     }
 }
 
+/// 不再往正在写的那个段文件里写。
+fn seal(e: &Engine) {
+    let (s, mut w) = e.take_writer(e.lock());
+    drop(s);
+    e.seal(&mut w);
+    e.return_writer(&mut e.lock(), w);
+}
+
+/// 5 在第一个段文件里，说它删掉了的记录在第二个里。返回第二个的名字。
+fn deleted_in_the_second_file() -> (Sim, String) {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3, 5]);
+    seal(&e);
+    fill(&e, [6]);
+    e.delete(oid(5)).unwrap();
+    e.flush().unwrap();
+    e.close(true);
+    let second = sim.segments()[1].clone();
+    (sim, second)
+}
+
 const WHOLE: std::ops::Range<u64> = 0..1 << 20;
+
+/// 删除记录这次读不出来，删掉了的又读得到：不能说已经有了。
+#[test]
+fn an_object_that_may_have_been_deleted_is_written_again() {
+    let (sim, second) = deleted_in_the_second_file();
+    sim.make_unreadable(&second, WHOLE);
+    let e = open(&sim);
+    assert_there(&e, [3, 5]);
+    assert_eq!(e.put(oid(5), &content(5)), Ok(()));
+    // 这次写成的在盘上，不用再写。
+    assert_eq!(e.put(oid(5), b"x"), Err(StorageError::AlreadyExists));
+    e.close(true);
+    drop(e);
+    sim.heal();
+    let e = open(&sim);
+    assert_there(&e, [3, 5, 6]);
+    // 两份都删得掉。
+    e.delete(oid(5)).unwrap();
+    e.close(true);
+    drop(e);
+    assert_gone(&open(&sim), [5]);
+}
+
+/// 删掉了的又读得到，说不准在不在盘上的那一份才是对的：弄清楚之前两份都留着。
+#[test]
+fn both_records_are_kept_while_one_of_them_may_be_deleted() {
+    let (sim, second) = deleted_in_the_second_file();
+    let e = open(&sim);
+    seal(&e);
+    assert_eq!(e.put(oid(5), &content(5)), Ok(()));
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.make_unreadable(&second, WHOLE);
+    sim.fault_after(1, Fault::Io);
+    let e = open(&sim);
+    sim.no_fault();
+    let mut last = MergeStep::default();
+    for _ in 0..50 {
+        last = e.merge_step(1 << 20, MergeUrgency::All).unwrap();
+    }
+    assert!(
+        matches!(&last.blocked, Some(MergeBlocked::Unreadable(why)) if why.contains(&second[8..])),
+        "{last:?}"
+    );
+    assert_eq!(e.residue(u64::MAX, || true), Residue::Possible);
+    e.close(true);
+    drop(e);
+    sim.heal();
+    let e = open(&sim);
+    assert_there(&e, [3, 5, 6]);
+    // 弄清楚了，照常合并。
+    merge_all(&e, MergeUrgency::All);
+    assert_there(&e, [3, 5, 6]);
+    assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+}
 
 /// 可能在读不出来的地方的，不能说没有、不用删。
 #[test]

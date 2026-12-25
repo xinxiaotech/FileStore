@@ -14,6 +14,8 @@ mod writer;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod outage_tests;
+#[cfg(test)]
 mod simulated;
 #[cfg(test)]
 mod tests;

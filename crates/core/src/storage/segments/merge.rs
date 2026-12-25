@@ -105,7 +105,7 @@ fn qualifies(
     how: MergeUrgency,
     needs: &Needs,
 ) -> bool {
-    if s.kept.is_some() || !within(how, s.id.number) {
+    if s.kept.is_some() || needs.holds_back(s) || !within(how, s.id.number) {
         return false;
     }
     let dead = index.dead(s, needs);
@@ -198,10 +198,19 @@ impl Engine {
             .filter(|s| s.objects > s.live || thorough(how))
             .filter_map(|s| Some((&s.name, s.kept.as_ref()?)));
         let whole = index.unreadable.iter().filter(|_| thorough(how));
-        let (name, why) = part
+        let kept = part
             .next()
-            .or_else(|| whole.map(|u| (&u.name, &u.why)).next())?;
-        Some(format!("段文件 {name} {why}"))
+            .or_else(|| whole.map(|u| (&u.name, &u.why)).next());
+        if let Some((name, why)) = kept {
+            return Some(format!("段文件 {name} {why}"));
+        }
+        let needs = index.needs();
+        let mut twice = index.segments.values().filter(|s| needs.holds_back(s));
+        let s = twice.find(|s| within(how, s.id.number) && s.objects > s.live)?;
+        let (name, why) = (&s.name, index.cause()?);
+        Some(format!(
+            "段文件 {name} 里有写过两次的 object，暂时分不清哪一份算数：{why}"
+        ))
     }
 
     /// 编号小于 `before` 的段文件里还有没有删掉了的内容。`clean` 清掉合并留下的临时文件，返回是不是都没有了。
@@ -212,7 +221,7 @@ impl Engine {
         }
         let index = &self.lock().index;
         // 读不懂的里面有什么、删不掉的有没有真的没了，都不知道。
-        if !index.unreadable.is_empty() || !index.gone.is_empty() {
+        if index.uncertain() || !index.gone.is_empty() {
             return Residue::Possible;
         }
         let mut found = Residue::Empty;
@@ -270,7 +279,11 @@ impl Engine {
             if qualifies(&self.tuning, index, s, how, &needs) {
                 let share = index.dead(s, &needs).saturating_mul(1000) / s.len.max(1);
                 found.push((share, *slot));
-            } else if s.len < self.tuning.segment / 8 && !s.active && s.kept.is_none() {
+            } else if s.len < self.tuning.segment / 8
+                && !s.active
+                && s.kept.is_none()
+                && !needs.holds_back(s)
+            {
                 small.push(*slot);
             }
         }
