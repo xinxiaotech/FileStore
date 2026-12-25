@@ -14,6 +14,8 @@ mod writer;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod outage_tests;
+#[cfg(test)]
 mod simulated;
 #[cfg(test)]
 mod tests;
@@ -103,6 +105,18 @@ struct State {
     stuck: Option<StorageError>,
 }
 
+impl State {
+    /// 索引里没有的一个 object，怎样回答。
+    fn missing(&self) -> StorageError {
+        match self.index.doubt() {
+            Some(why) => {
+                StorageError::Transient(format!("没有找到这个 object，可能在读不出来的地方：{why}"))
+            }
+            None => StorageError::NotFound,
+        }
+    }
+}
+
 struct Dropped {
     slot: u32,
     from: u64,
@@ -187,12 +201,7 @@ impl Engine {
             let (place, name, synced) = {
                 let s = self.lock();
                 let Some(p) = s.index.objects.get(&id) else {
-                    return Err(match s.index.doubt() {
-                        Some(why) => StorageError::Transient(format!(
-                            "没有找到这个 object，可能在读不出来的地方：{why}"
-                        )),
-                        None => StorageError::NotFound,
-                    });
+                    return Err(s.missing());
                 };
                 let segment = &s.index.segments[&p.slot];
                 (*p, segment.path(), segment.len)
@@ -279,6 +288,9 @@ impl Engine {
     }
 
     /// 从索引里去掉，马上返回；删除记录随下一批落盘。返回要不要马上收拾：那个段文件整个用不着了。
+    ///
+    /// 没有它、又有设备读不出来的地方时报临时错误，和 [`Self::get`] 一样：说“不存在”的话，上层不再管它，
+    /// 过后又读得出来时它就一直占着。
     fn delete(&self, id: ObjectId) -> Result<bool, StorageError> {
         let mut s = self.lock();
         if s.closed {
@@ -287,7 +299,9 @@ impl Engine {
         if let (Some(why), true) = (&s.stuck, s.index.knows(&id)) {
             return Err(why.clone());
         }
-        let slot = s.index.delete(id).ok_or(StorageError::NotFound)?;
+        let Some(slot) = s.index.delete(id) else {
+            return Err(s.missing());
+        };
         let segment = &s.index.segments[&slot];
         let unused = segment.live == 0 && !segment.active && !segment.merging;
         Ok(unused || self.idle_active(segment))

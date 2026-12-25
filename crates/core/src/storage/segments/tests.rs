@@ -157,6 +157,233 @@ fn segment_id(n: u64) -> SegmentId {
     }
 }
 
+/// 不再往正在写的那个段文件里写。
+fn seal(e: &Engine) {
+    let (s, mut w) = e.take_writer(e.lock());
+    drop(s);
+    e.seal(&mut w);
+    e.return_writer(&mut e.lock(), w);
+}
+
+/// 5 在第一个段文件里，说它删掉了的记录在第二个里。返回第二个的名字。
+fn deleted_in_the_second_file() -> (Sim, String) {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3, 5]);
+    seal(&e);
+    fill(&e, [6]);
+    e.delete(oid(5)).unwrap();
+    e.flush().unwrap();
+    e.close(true);
+    let second = sim.segments()[1].clone();
+    (sim, second)
+}
+
+const WHOLE: std::ops::Range<u64> = 0..1 << 20;
+
+/// 删除记录这次读不出来，删掉了的又读得到：不能说已经有了。
+#[test]
+fn an_object_that_may_have_been_deleted_is_written_again() {
+    let (sim, second) = deleted_in_the_second_file();
+    sim.make_unreadable(&second, WHOLE);
+    let e = open(&sim);
+    assert_there(&e, [3, 5]);
+    assert_eq!(e.put(oid(5), &content(5)), Ok(()));
+    // 这次写成的在盘上，不用再写。
+    assert_eq!(e.put(oid(5), b"x"), Err(StorageError::AlreadyExists));
+    e.close(true);
+    drop(e);
+    sim.heal();
+    let e = open(&sim);
+    assert_there(&e, [3, 5, 6]);
+    // 两份都删得掉。
+    e.delete(oid(5)).unwrap();
+    e.close(true);
+    drop(e);
+    assert_gone(&open(&sim), [5]);
+}
+
+/// 删掉了的又读得到，说不准在不在盘上的那一份才是对的：弄清楚之前两份都留着。
+#[test]
+fn both_records_are_kept_while_one_of_them_may_be_deleted() {
+    let (sim, second) = deleted_in_the_second_file();
+    let e = open(&sim);
+    seal(&e);
+    assert_eq!(e.put(oid(5), &content(5)), Ok(()));
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.make_unreadable(&second, WHOLE);
+    sim.fault_after(1, Fault::Io);
+    let e = open(&sim);
+    sim.no_fault();
+    let mut last = MergeStep::default();
+    for _ in 0..50 {
+        last = e.merge_step(1 << 20, MergeUrgency::All).unwrap();
+    }
+    assert!(
+        matches!(&last.blocked, Some(MergeBlocked::Unreadable(why)) if why.contains(&second[8..])),
+        "{last:?}"
+    );
+    assert_eq!(e.residue(u64::MAX, || true), Residue::Possible);
+    e.close(true);
+    drop(e);
+    sim.heal();
+    let e = open(&sim);
+    assert_there(&e, [3, 5, 6]);
+    // 弄清楚了，照常合并。
+    merge_all(&e, MergeUrgency::All);
+    assert_there(&e, [3, 5, 6]);
+    assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+}
+
+/// 可能在读不出来的地方的，不能说没有、不用删。
+#[test]
+fn deleting_what_may_be_in_an_unreadable_file_is_not_done() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3, 5]);
+    e.close(true);
+    drop(e);
+    sim.make_unreadable(&sim.segments()[0], WHOLE);
+    let e = open(&sim);
+    fill(&e, [6]);
+    assert!(matches!(e.delete(oid(5)), Err(StorageError::Transient(_))));
+    // 别的照常。
+    e.delete(oid(6)).unwrap();
+    e.flush().unwrap();
+    e.close(true);
+    drop(e);
+    sim.heal();
+    let e = open(&sim);
+    e.delete(oid(5)).unwrap();
+    e.flush().unwrap();
+    merge_all(&e, MergeUrgency::All);
+    assert_gone(&e, [5, 6]);
+    assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+}
+
+/// 坏了的那一份，每次接入都要认得出来，不能过一次就当成好的。
+#[test]
+fn a_damaged_record_is_known_as_damaged_at_every_open() {
+    let mut met = 0;
+    for seed in 0..200 {
+        let sim = Sim::new(seed);
+        let e = open(&sim);
+        fill(&e, [3, 4]);
+        // 报了错，其实写下去了一些，有时整个都在。
+        sim.fault_after(2, Fault::Io);
+        assert!(e.put(oid(5), &content(5)).is_err());
+        sim.no_fault();
+        fill(&e, [5, 6, 8]);
+        let (name, at) = place(&e, 5);
+        drop(e);
+        let sim = sim.power_cut(Unsynced::Lost, seed);
+        sim.damage(&name, at.start + UNIT..at.start + UNIT + 1);
+        let e = open(&sim);
+        if e.get(oid(5), false) != Ok(content(5)) {
+            continue;
+        }
+        met += 1;
+        for _ in 0..2 {
+            e.close(true);
+            let again = open(&sim);
+            assert_there(&again, [3, 4, 5, 6, 8]);
+            merge_all(&again, MergeUrgency::All);
+            assert_there(&again, [3, 4, 5, 6, 8]);
+            again.close(true);
+            assert_there(&open(&sim), [3, 4, 5, 6, 8]);
+        }
+    }
+    assert!(met > 20, "{met}");
+}
+
+/// 正常停下时没有写目录的那一段里有坏了的：不接着往这个段文件里写，不然以后补的目录里看不出它坏了。
+#[test]
+fn a_segment_with_a_damaged_record_is_not_continued() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [6]);
+    // 报了错，其实写成了。
+    sim.fault_after(2, Fault::Done);
+    assert!(e.put(oid(8), &content(8)).is_err());
+    sim.no_fault();
+    fill(&e, [8]);
+    let (name, at) = place(&e, 8);
+    e.close(true);
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.damage(&name, at.start + UNIT..at.start + UNIT + 1);
+    for n in [3, 4, 5] {
+        let e = open(&sim);
+        assert_there(&e, [8]);
+        fill(&e, [n]);
+        assert_ne!(place(&e, n).0, name);
+        e.close(true);
+    }
+    assert_there(&open(&sim), [3, 4, 5, 6, 8]);
+}
+
+/// 开头坏了、靠以前的目录认出来的那条，内容也坏了：有好的一份时用好的。
+#[test]
+fn a_record_known_from_an_old_directory_is_checked_too() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [6]);
+    // 报了错，其实写成了。
+    sim.fault_after(2, Fault::Done);
+    assert!(e.put(oid(5), &content(5)).is_err());
+    sim.no_fault();
+    fill(&e, [5, 3, 4]);
+    let (name, at) = place(&e, 5);
+    e.close(true);
+    drop(e);
+    // 接着写了一些，没有正常停下：末尾没有结尾，中间有以前的目录。
+    let e = open(&sim);
+    fill(&e, [8]);
+    assert_eq!(place(&e, 8).0, name);
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.damage(&name, at.start + UNIT - 1..at.start + UNIT + 1);
+    for _ in 0..2 {
+        let e = open(&sim);
+        assert_there(&e, [3, 4, 5, 6, 8]);
+        e.close(true);
+    }
+}
+
+/// 改名其实做成了，却报告出错：新的也在盘上，要算上它。
+#[test]
+fn a_merged_file_whose_rename_only_seemed_to_fail_is_not_forgotten() {
+    let mut met = 0;
+    for at in 1..25 {
+        let sim = Sim::new(1);
+        let e = open(&sim);
+        fill(&e, [3, 4, 5]);
+        e.delete(oid(3)).unwrap();
+        e.flush().unwrap();
+        let before = sim.segments().len();
+        sim.fault_after(at, Fault::Done);
+        let failed = (0..10).any(|_| e.merge_step(1 << 20, MergeUrgency::All).is_err());
+        sim.no_fault();
+        met += u32::from(failed && sim.segments().len() > before);
+        // 抄过去的那些删掉了，它里面的也要一起没有。
+        e.delete(oid(5)).unwrap();
+        e.flush().unwrap();
+        merge_all(&e, MergeUrgency::All);
+        assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+        for name in sim.segments() {
+            let bytes = sim.read(&name);
+            let there = bytes.windows(content(5).len()).any(|w| w == content(5));
+            assert!(!there, "第 {at} 步：{name}");
+        }
+        drop(e);
+        let e = open(&sim.power_cut(Unsynced::Mixed, at));
+        assert_gone(&e, [3, 5]);
+        assert_there(&e, [4]);
+    }
+    assert!(met > 0);
+}
+
 #[test]
 fn what_waits_together_is_synced_once() {
     let sim = Sim::new(1);

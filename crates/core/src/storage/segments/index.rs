@@ -173,6 +173,8 @@ pub struct Index {
     pub next_slot: u32,
     pub next_number: u64,
     pub next_seq: u64,
+    /// 这次接入从这个记录号开始写。
+    first_seq: u64,
 }
 
 /// 哪些删除记录还要留着：还可能在盘上的段文件里，有它说的那条 object 记录的。
@@ -182,9 +184,16 @@ pub struct Needs {
     holders: HashMap<SegmentId, u32>,
     /// 有的段文件不知道里面是什么：全部留着。
     all: bool,
+    /// 这几族里有不能丢的另一条，见 [`Index::uncertain`]。
+    held_back: HashSet<u32>,
 }
 
 impl Needs {
+    /// 里面有同一个 object 的另一条，而在用的那条可能是删掉了的：弄清楚之前不合并，也不删。
+    pub fn holds_back(&self, s: &Segment) -> bool {
+        self.held_back.contains(&s.held.family)
+    }
+
     /// 还在盘上，或者说不准去掉了没有。
     pub fn present(&self, id: &SegmentId) -> bool {
         self.present.contains(id)
@@ -218,6 +227,7 @@ impl From<&Entry> for Deleted {
 impl Default for Index {
     fn default() -> Self {
         let random = crate::util::random16();
+        let first_seq = u64::from_le_bytes(random[..8].try_into().unwrap());
         Self {
             objects: HashMap::new(),
             segments: BTreeMap::new(),
@@ -228,15 +238,27 @@ impl Default for Index {
             unsure: HashSet::new(),
             next_slot: 0,
             next_number: 0,
-            next_seq: u64::from_le_bytes(random[..8].try_into().unwrap()),
+            next_seq: first_seq,
+            first_seq,
         }
     }
 }
 
 impl Index {
-    /// 有它，而且在盘上。
+    /// 有的地方读不出来、认不出来：那里可能有删除记录，所以**接入时看到的 object 记录都可能是删掉了的**，什么
+    /// 也不能指望它们还在。这次接入之后写下的不会：说到它们的删除记录都在索引里。
+    pub fn uncertain(&self) -> bool {
+        !self.unreadable.is_empty() || self.segments.values().any(|s| s.unknown)
+    }
+
+    /// 有它，在盘上，而且以后接入时也一定还在。
     pub fn stored(&self, id: &ObjectId) -> bool {
-        self.objects.contains_key(id) && !self.unsure.contains(id)
+        let Some(p) = self.objects.get(id) else {
+            return false;
+        };
+        let written = self.next_seq.wrapping_sub(self.first_seq);
+        let ours = p.seq().wrapping_sub(self.first_seq) < written;
+        !self.unsure.contains(id) && (ours || !self.uncertain())
     }
 
     pub fn add_segment(&mut self, mut s: Segment) -> u32 {
@@ -412,8 +434,18 @@ impl Index {
         let mut out = Needs {
             present: self.gone.iter().map(|g| g.id).collect(),
             holders: HashMap::new(),
-            all: !self.unreadable.is_empty() || self.segments.values().any(|s| s.unknown),
+            all: self.uncertain(),
+            held_back: HashSet::new(),
         };
+        if out.all && !self.others.is_empty() {
+            let segments = self.segments.values().map(|s| (s.id, s.held.family));
+            let families: HashMap<_, _> = segments
+                .chain(self.gone.iter().map(|g| (g.id, g.held.family)))
+                .collect();
+            let others = self.others.values().flatten();
+            let families = others.filter_map(|o| families.get(&o.target));
+            out.held_back = families.copied().collect();
+        }
         out.present.extend(self.segments.values().map(|s| s.id));
         let segments = self.segments.values().map(|s| &s.held);
         for held in segments.chain(self.gone.iter().map(|g| &g.held)) {
@@ -434,9 +466,18 @@ impl Index {
         Some(format!("段文件 {name} {why}"))
     }
 
+    /// [`Self::uncertain`] 时，一处的说明。
+    pub fn cause(&self) -> Option<String> {
+        let unknown = self.segments.values().filter(|s| s.unknown);
+        let mut unknown = unknown.filter_map(|s| Some((&s.name, s.kept.as_ref()?)));
+        let whole = self.unreadable.first().map(|u| (&u.name, &u.why));
+        let (name, why) = whole.or_else(|| unknown.next())?;
+        Some(format!("段文件 {name} {why}"))
+    }
+
     /// 合并一个段文件能腾出多少：删掉了的 object、没写完的尾巴、不用再留的删除记录、以前的目录。
     pub fn dead(&self, s: &Segment, needs: &Needs) -> u64 {
-        if s.kept.is_some() {
+        if s.kept.is_some() || needs.holds_back(s) {
             return 0;
         }
         if self.unused(s, needs) {
@@ -454,12 +495,18 @@ impl Index {
 
     /// 里面一个在用的、要留的都没有：整个删掉就行，不用抄。
     pub fn unused(&self, s: &Segment, needs: &Needs) -> bool {
-        !s.active && s.live == 0 && s.kept.is_none() && !s.deletes.keys().any(|t| needs.keeps(s, t))
+        !s.active
+            && s.live == 0
+            && s.kept.is_none()
+            && !needs.holds_back(s)
+            && !s.deletes.keys().any(|t| needs.keeps(s, t))
     }
 
     /// 有没有删掉了、还占着的 object，不算不能合并的段文件里的。
     pub fn holds_deleted(&self) -> bool {
-        let content = |s: &Segment| s.kept.is_none() && self.dead_content(s) > 0;
+        let needs = self.needs();
+        let content =
+            |s: &Segment| s.kept.is_none() && !needs.holds_back(s) && self.dead_content(s) > 0;
         !self.gone.is_empty() || self.segments.values().any(content)
     }
 
