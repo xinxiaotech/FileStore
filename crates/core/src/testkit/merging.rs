@@ -37,7 +37,7 @@ pub fn small() -> Tuning {
     }
 }
 
-fn world(copies: usize) -> World {
+pub fn world(copies: usize) -> World {
     let mut w = World::new(copies);
     let mut drivers = builtin_drivers();
     drivers.retain(|d| d.info().name != SEGMENTS);
@@ -82,7 +82,7 @@ impl World {
     }
 
     /// 这个存储位置上的文件里（不算元数据库快照）找得到没有加密的内容。
-    fn shows_plaintext(&self, name: &str) -> bool {
+    pub fn shows_plaintext(&self, name: &str) -> bool {
         let dir = self.location_dir(name);
         ["segment", "incoming", "object"]
             .iter()
