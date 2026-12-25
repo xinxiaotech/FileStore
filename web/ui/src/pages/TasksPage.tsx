@@ -44,7 +44,7 @@ const TASKS: Record<MaintainTask, { name: string; desc: string; action?: Maintai
   'delete-waiting': { name: '不等了，直接删', desc: '不等一个离线的存储位置上线，把等它确认的副本删掉；在线的副本照样先读出来核对', unit: (d, t) => `已处理 ${d} / ${t} 个 object` },
   'benchmark': { name: '测速', desc: '在一个存储位置上写、读一些临时数据，看它大约有多快；测完删掉', unit: (d, t) => `已做 ${d} / ${t} 步` },
   rewrite: { name: '重写副本', desc: '启用、停用加密或换了密钥之后，把以前写的副本一份份换过来；新的读回核对过，旧的才删', unit: (d, t) => `已处理 ${d} / ${t} 份副本` },
-  merge: { name: '合并', desc: '把大文件里还在用的抄进新的、删掉旧的，腾出删掉了、还占着的空间；抄完一个旧的才腾出它的空间', unit: (d, t) => `已腾出 ${d}，一共 ${t}`, kib: true },
+  merge: { name: '合并', desc: '把段文件里还在用的 object 抄进新的、删掉旧的，腾出删掉了、还占着的空间；抄完一个旧的才腾出它的空间', unit: (d, t) => `已腾出 ${d}，一共 ${t}`, kib: true },
   'resume-repair': { name: '继续修复', desc: '重新读一遍暂停了自动修复的存储位置上没有隔离的副本，仍有问题、别处有好副本的隔离', unit: (d, t) => `已处理 ${d} / ${t} 份暂缓修复的副本` },
 }
 

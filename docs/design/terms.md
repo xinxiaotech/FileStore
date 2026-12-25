@@ -77,8 +77,8 @@
 | 启用（驱动） | enable，状态 `enabled` | `driver enable`、`driver disable` | 用户同意在这台机器上运行这个外部驱动，记在本机配置里；和存储位置的期望状态“启用”是两回事 |
 | 指纹（驱动） | fingerprint | | 驱动目录里全部文件一起算出的 SHA-256，启用时记下，每次启动前核对 |
 | 租约文件（rclone 驱动） | lease，文件 `.lease` | | 存储位置里的一个小文件，记着哪个程序正在用它、到什么时候；和待删除表的租约是两回事 |
-| 段文件驱动 | segment file driver，驱动名 `local-segments` | 界面上写“本地目录（合成大文件，试验性）” | 把 object 全部接着写进少数几个大文件的本地驱动；和一个 object 一个文件的本地目录驱动并存 |
-| 段文件 | segment，目录 `segment/`，扩展名 `.seg` | 界面上写“大文件” | 段文件驱动放 object 的文件 |
+| 段文件驱动 | segment file driver，驱动名 `local-segments` | 界面上写“本地目录（段文件，试验性）”，另一种写“本地目录（每个 object 一个文件）” | 把 object 全部接着写进少数几个大文件的本地驱动；和一个 object 一个文件的本地目录驱动并存 |
+| 段文件 | segment，目录 `segment/`，扩展名 `.seg` | 界面上也叫段文件，第一次出现时解释一次 | 段文件驱动放 object 的文件 |
 | 合并（段文件） | merge，任务种类 `merge`，模块 `data/merge`，接口 `/api/location/merge` | `maintain merge`，按钮“现在就合并” | 把几个段文件里还在用的 object 抄进新的，删掉旧的，腾出空间；和“整理”（重写零碎的 slice）是两回事 |
 | 删除记录 | delete record，`Kind::Delete` | | 段文件里没有内容的一条，说明哪个段文件里的哪一条 object 记录删掉了 |
 | 目录记录 | directory record，`Kind::Directory`，类型 `Directory` | | 段文件末尾的一条，列出里面全部的 object 和删除记录 |

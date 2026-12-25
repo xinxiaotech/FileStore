@@ -291,13 +291,14 @@ function SettingField({ s, value, onChange, onBrowse }: { s: DriverSetting; valu
 const SEGMENTS = 'local-segments'
 const LOCAL_DRIVERS = ['local-dir', SEGMENTS]
 
-/** 本机的目录用哪种存法：添加之后不能换，所以在这里帮着选。segments：现在选的是合成大文件的。 */
+/** 本机的目录用哪种存法：添加之后不能换，所以在这里帮着选。segments：现在选的是段文件的。 */
 function LocalChoice({ segments }: { segments: boolean }) {
   return (
     <>
-      {segments && <Note kind="warn"><b>试验性，坏一个文件也丢得更多：</b>还没有在真的机械硬盘、exFAT 盘上长期用过；一个大文件里最多有约 1 GiB 的 object。重要的数据另放一份在别的存储位置上。</Note>}
+      {segments && <Note kind="warn"><b>试验性，坏一个文件也丢得更多：</b>还没有在真的机械硬盘、exFAT 盘上长期用过；一个段文件里最多有约 1 GiB 的 object。重要的数据另放一份在别的存储位置上。</Note>}
       <details>
         <summary>本地目录有两种存法，用哪一种？</summary>
+        <p className="muted" style={{ margin: '8px 0 0' }}>一种是每个 object 一个文件；另一种把很多 object 依次写进一个约 1 GiB 的大文件，写满再换下一个，这种文件叫<b>段文件</b>（segment）。变的只是 object 在盘上怎么放，你的文件看起来都一样。</p>
         <table className="narrow" style={{ minWidth: 0, marginTop: 8 }}>
           <thead><tr><th>情况</th><th>用</th><th>原因</th></tr></thead>
           <tbody>

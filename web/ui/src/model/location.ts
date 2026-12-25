@@ -168,7 +168,7 @@ export interface LocationInfo {
   fallbackReplicaCount?: number
   fallbackReplicaBytes?: number
   /**
-   * 删掉了、还占着的字节数：把 object 合成大文件的驱动，删掉之后要合并才腾出空间。
+   * 删掉了、还占着的字节数：段文件驱动，删掉之后要合并才腾出空间。
    * 删掉就腾出空间的驱动、离线的，没有这一项（不给或为 null）。
    */
   reclaimable?: number | null
@@ -214,7 +214,7 @@ export type LocationAction =
   | 'toggle-auto-online'
   /** 启用或停用加密（现在加密就停用）。 */
   | 'toggle-encryption'
-  /** 合并大文件，把删掉了、还占着的腾出来。 */
+  /** 合并段文件，把删掉了、还占着的腾出来。 */
   | 'merge'
   | 'benchmark'
   | 'cancel-benchmark'
@@ -289,15 +289,15 @@ export function spaceUse(l: LocationInfo): { here: number; deleted: number; othe
   return { here: l.bytes, deleted, other: l.total != null && l.free != null && l.observed !== 'offline' ? Math.max(0, l.total - l.free - l.bytes - deleted) : null, total: l.total }
 }
 
-/** 超过这么多个 object 时，说明合成大文件的驱动记着它们各在哪里要多少内存。 */
+/** 超过这么多个 object 时，说明段文件驱动记着它们各在哪里要多少内存。 */
 const INDEX_WORTH_SAYING = 5_000_000
 /** 每个 object 大约要的内存（量出来的是 60 到 75 字节）。 */
 const INDEX_BYTES = 70
 
-/** 合成大文件的驱动把每个 object 在哪里都记在内存里：多到值得说时的一句话，别的返回 null。 */
+/** 段文件驱动把每个 object 在哪里都记在内存里：多到值得说时的一句话，别的返回 null。 */
 export function indexMemoryText(l: LocationInfo): string | null {
   if (l.reclaimable == null || l.objectCount <= INDEX_WORTH_SAYING) return null
-  return `每个 object 在大文件里的什么地方都记在内存里：${l.objectCount.toLocaleString()} 个大约占 ${size(l.objectCount * INDEX_BYTES)} 内存（按每个约 ${INDEX_BYTES} 字节算）。`
+  return `每个 object 在段文件里的什么地方都记在内存里：${l.objectCount.toLocaleString()} 个大约占 ${size(l.objectCount * INDEX_BYTES)} 内存（按每个约 ${INDEX_BYTES} 字节算）。`
 }
 
 /** 不知道还剩多少时的说明。 */

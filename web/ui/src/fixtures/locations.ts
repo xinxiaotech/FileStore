@@ -313,7 +313,7 @@ export const readOnly: LocationInfo[] = [
   },
 ]
 
-/** 合成大文件的盘：删掉了 212 GiB，还没有合并。 */
+/** 用段文件的盘：删掉了 212 GiB，还没有合并。 */
 export const segments: LocationInfo = {
   ...seagate,
   id: 'd93b…7a10',

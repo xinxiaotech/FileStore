@@ -90,14 +90,14 @@ export const exampleKey: ExportedKey = {
   fileText: '',
 }
 
-/** 副本都换过来了，删掉的旧内容还在大文件里，等着合并。 */
+/** 副本都换过来了，删掉的旧内容还在段文件里，等着合并。 */
 export const encryptionOldContent: EncryptionInfo = { ...encryptionOn, locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), oldContent: { bytes: 61 * GiB, problem: null, merge: '该合并了，后台很快会做', canMerge: true } }, sealed('3', '网盘')] }
 /** 用户取消了合并：没有还占着的了，旧内容还没有确定去掉，歇着。 */
 export const encryptionOldContentCancelled: EncryptionInfo = {
   ...encryptionOn,
   locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), oldContent: { bytes: 0, problem: null, merge: '合并取消了，约 42 分钟后自己再做；也可以要求现在就合并', canMerge: true } }, sealed('3', '网盘')],
 }
-/** 有一个大文件读不出来，里面的旧内容去不掉。 */
+/** 有一个段文件读不出来，里面的旧内容去不掉。 */
 export const encryptionOldContentStuck: EncryptionInfo = {
   ...encryptionOn,
   locations: [plain('1', '内置 SSD'), { ...sealed('2', '移动盘'), oldContent: { bytes: 0, problem: '段文件 00000012-9f3a61c07be2d458.seg 内容读不出来：输入输出错误，留着没有动', merge: null, canMerge: true } }, sealed('3', '网盘')],

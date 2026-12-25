@@ -90,7 +90,7 @@ export function LocationsView(p: LocationsViewProps) {
                     <th>名称 · 驱动 · 标签</th>
                     <th>期望状态 <InfoTip label="期望状态">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
                     <th>观察状态 <InfoTip label="观察状态">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
-                    <th>空间 <InfoTip label="空间">“这里存了”是 FileStore 在这里的数据，压缩之后的大小。“其他占用”是这块盘上别的东西。“删掉了、还占着”只有合成大文件的存储位置有，合并之后腾出来。</InfoTip></th>
+                    <th>空间 <InfoTip label="空间">“这里存了”是 FileStore 在这里的数据，压缩之后的大小。“其他占用”是这块盘上别的东西。“删掉了、还占着”只有用段文件的存储位置有，合并之后腾出来。</InfoTip></th>
                     <th className="num">唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>

@@ -71,7 +71,7 @@ export interface LocationEncryption {
   leaked: boolean
   /** 其中被隔离的副本数：不会重写，删掉它们才换得完。 */
   leakedQuarantined: number
-  /** 删掉了、可能还留在大文件里的旧内容（启用加密之前的，或者用可能泄露了的密钥加密的），合并掉才没有；没有是 null。 */
+  /** 删掉了、可能还留在段文件里的旧内容（启用加密之前的，或者用可能泄露了的密钥加密的），合并掉才没有；没有是 null。 */
   oldContent: OldContent | null
 }
 
