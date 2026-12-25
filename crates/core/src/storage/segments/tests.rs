@@ -16,6 +16,7 @@ use super::super::{
 };
 use super::crash_tests::{LOCATION, content, in_parallel, oid, small};
 use super::driver::{SegmentDriver, SegmentStore};
+use super::files::Files;
 use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
     units,
@@ -2419,6 +2420,7 @@ fn nothing_is_created_where_another_disk_is_mounted_now() {
             (0..20).step_by(2).for_each(|n| s.delete(oid(n)).unwrap());
         }
         s.settle_deletes().unwrap();
+        let files = self::disk(&root);
         std::fs::rename(&root, &disk).unwrap();
         std::fs::create_dir(&root).unwrap();
         if other {
@@ -2427,6 +2429,9 @@ fn nothing_is_created_where_another_disk_is_mounted_now() {
             o.close().unwrap();
         }
         let before = tree(&root);
+        for name in ["segment/spare2", "incoming/x"] {
+            assert!(files.create(name).is_err(), "别的盘 {other}：{name}");
+        }
         let done = match merging {
             true => s.merge_step(u64::MAX, MergeUrgency::All).map(drop),
             false => s.put(oid(50), &content(50)),
