@@ -2391,6 +2391,136 @@ fn deleting_covers_a_record_that_looked_unfinished() {
     assert_gone(&e, [5]);
 }
 
+/// Windows 上那样删文件：几处同时写、读、删、合并、收拾，谁也不因为别处正在删一个文件而出错。
+#[test]
+fn removing_and_reading_at_once_is_never_refused_for_good() {
+    in_parallel(0..60, |seed| {
+        let sim = Sim::new(seed);
+        sim.linger();
+        let e = open(&sim);
+        fill(&e, 0..30);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let (e, done) = (&e, &done);
+            let tend = s.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    e.flush().map_err(|e| format!("收拾：{e}"))?;
+                    e.make_spare();
+                }
+                Ok::<_, String>(())
+            });
+            let merge = s.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    e.merge_step(1500, MergeUrgency::All)
+                        .map_err(|e| format!("合并：{e}"))?;
+                }
+                Ok::<_, String>(())
+            });
+            let read = s.spawn(move || {
+                let mut r = Random(seed);
+                while !done.load(Ordering::Relaxed) {
+                    let n = r.below(30) / 3 * 3;
+                    if e.get(oid(n), false).as_ref() != Ok(&content(n)) {
+                        return Err(format!("读 {n}：{:?}", e.get(oid(n), false)));
+                    }
+                }
+                Ok(())
+            });
+            let mut wrote = Ok(());
+            for round in 0..6 {
+                for n in (0..30).filter(|n| n % 3 != 0) {
+                    let r = match round % 2 {
+                        0 => e.delete(oid(n)).map(drop),
+                        _ => e.put(oid(n), &content(n)),
+                    };
+                    wrote = wrote.and(r.map_err(|e| format!("第 {round} 轮 {n}：{e}")));
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            let all = [tend.join(), merge.join(), read.join(), Ok(wrote)];
+            all.into_iter().try_for_each(|r| r.expect("没有崩溃"))
+        })
+    });
+}
+
+/// 删了、别处还打开着的，名字还在：不说删除落了盘，也不说没有旧内容了；这时断电它又回来，里面删掉的也不会冒出来。
+#[test]
+fn a_file_somebody_still_reads_is_not_removed_yet() {
+    for merge in [false, true] {
+        let sim = Sim::new(1);
+        sim.linger();
+        let e = open(&sim);
+        fill(&e, 0..8);
+        let first = place(&e, 0).0;
+        let reader = sim.files().open(&first, false).unwrap();
+        (0..8).for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+        fill(&e, 20..30);
+        for _ in 0..3 {
+            e.flush().unwrap();
+            if merge {
+                e.merge_step(1 << 20, MergeUrgency::All).unwrap();
+            }
+        }
+        assert!(sim.segments().contains(&first));
+        assert_eq!(e.residue(u64::MAX, || true), Residue::Possible);
+        // 一直这样就要说出来。
+        for g in &mut e.lock().index.gone {
+            g.busy = Instant::now().checked_sub(Duration::from_secs(61));
+        }
+        let told = e.flush().unwrap_err().to_string();
+        assert!(
+            told.contains(first.trim_start_matches("segment/")),
+            "{told}"
+        );
+        for how in [Unsynced::Lost, Unsynced::Kept] {
+            let e = open(&sim.power_cut(how, 1));
+            assert_gone(&e, 0..8);
+            assert_there(&e, 20..30);
+        }
+        // 关掉了：下一次收拾就没有了。
+        drop(reader);
+        merge_all(&e, MergeUrgency::All);
+        assert!(!sim.segments().contains(&first));
+        assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+    }
+}
+
+/// 别的程序打开着段文件、又不许别人删（杀毒、备份软件会这样）：读、写、合并照常，它放开之后旧的就删掉。
+#[cfg(windows)]
+#[test]
+fn a_file_another_program_holds_is_removed_once_it_lets_go() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // FILE_SHARE_READ | FILE_SHARE_WRITE，没有 FILE_SHARE_DELETE。
+    const NO_DELETE: u32 = 1 | 2;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), small());
+    s.init(LOCATION).unwrap();
+    (0..20).for_each(|n| s.put(oid(n), &content(n)).unwrap());
+    let segments = || -> Vec<_> {
+        let all = std::fs::read_dir(dir.path().join("segment")).unwrap();
+        let all = all.map(|e| e.unwrap().path());
+        all.filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .collect()
+    };
+    let old = segments();
+    let mut open = std::fs::OpenOptions::new();
+    let open = open.read(true).share_mode(NO_DELETE);
+    let held: Vec<_> = old.iter().map(|p| open.open(p).unwrap()).collect();
+    (0..20).step_by(2).for_each(|n| s.delete(oid(n)).unwrap());
+    let merge = || while !s.merge_step(u64::MAX, MergeUrgency::All).unwrap().done {};
+    merge();
+    s.settle_deletes().unwrap();
+    assert!(old.iter().all(|p| p.exists()));
+    assert_eq!(s.residue(u64::MAX), Residue::Possible);
+    let odd = || (1..20).step_by(2);
+    odd().for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
+    drop(held);
+    merge();
+    assert!(!old.iter().any(|p| p.exists()));
+    assert_eq!(s.residue(u64::MAX), Residue::None);
+    odd().for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
+}
+
 /// 目录里有什么，一层层的，不管内容。
 fn tree(dir: &Path) -> BTreeSet<std::path::PathBuf> {
     let mut out = BTreeSet::new();

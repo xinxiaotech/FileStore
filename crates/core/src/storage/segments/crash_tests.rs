@@ -1014,12 +1014,15 @@ fn ordeals(seeds: std::ops::Range<u64>) {
     in_parallel(seeds, ordeal);
 }
 
-/// 去不掉系统缓存的机器上。
+/// Windows、macOS 上去不掉系统缓存；Windows 上删掉的文件，名字还可能留一会儿。
 #[test]
-fn ordeals_where_the_cache_cannot_be_skipped() {
+fn ordeals_with_the_ways_of_windows_and_macos() {
     in_parallel(0..3000, |seed| {
         let sim = Sim::new(seed);
         sim.keep_cache();
+        if seed.is_multiple_of(2) {
+            sim.linger();
+        }
         ordeal_on(sim, seed)
     });
 }
@@ -1157,6 +1160,10 @@ fn a_long_random_run() {
         // 四分之一在去不掉系统缓存的机器上。
         if seed.is_multiple_of(4) {
             sim.keep_cache();
+        }
+        // 另有四分之一像 Windows 上那样删文件，和上面的有一半重合。
+        if seed % 8 < 2 {
+            sim.linger();
         }
         ordeal_on(sim, seed)
     });

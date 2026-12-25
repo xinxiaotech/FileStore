@@ -2,6 +2,7 @@
 //! 只在内存里，不碰文件。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use super::super::ObjectId;
 use super::format::{Directory, Entry, SegmentId, UNIT, aligned};
@@ -115,6 +116,8 @@ pub struct Gone {
     pub name: String,
     pub len: u64,
     pub held: Held,
+    /// 从什么时候起一直被占着、去不掉。
+    pub busy: Option<Instant>,
 }
 
 impl From<Segment> for Gone {
@@ -124,6 +127,7 @@ impl From<Segment> for Gone {
             name: s.name,
             len: s.len,
             held: s.held,
+            busy: None,
         }
     }
 }

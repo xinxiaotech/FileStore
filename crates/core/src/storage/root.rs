@@ -288,7 +288,7 @@ impl Root {
         match placed {
             Ok(()) => sync_dir(parent).map_err(|e| classify(&e)),
             Err(e) => {
-                let _ = fs::remove_file(&tmp);
+                let _ = sys::patiently(|| fs::remove_file(&tmp));
                 Err(match e.kind() {
                     io::ErrorKind::AlreadyExists => StorageError::AlreadyExists,
                     _ => classify(&e),
@@ -346,7 +346,14 @@ impl Root {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 if ours(&entry.file_name()) {
-                    fs::remove_file(entry.path())?;
+                    let path = entry.path();
+                    sys::patiently(|| fs::remove_file(&path))?;
+                    // Windows 上做成了，名字也可能还在：别处还打开着。
+                    if cfg!(windows)
+                        && !matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                    {
+                        return Err(io::ErrorKind::ResourceBusy.into());
+                    }
                 }
             }
             Ok(())
@@ -369,7 +376,7 @@ impl Root {
 
     fn read_marker(&self, from_device: bool) -> Result<Option<String>, StorageError> {
         let read = || {
-            let mut f = File::open(self.marker())?;
+            let mut f = sys::patiently(|| File::open(self.marker()))?;
             if from_device {
                 sys::skip_cache(&f);
             }
@@ -563,7 +570,8 @@ impl Root {
 
     pub fn get_snapshot(&self, name: &str, dst: &mut dyn Write) -> Result<u64, StorageError> {
         self.guard()?;
-        let mut f = match File::open(self.snapshot_path(name)?) {
+        let path = self.snapshot_path(name)?;
+        let mut f = match sys::patiently(|| File::open(&path)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.guard_root_present()?;
@@ -601,7 +609,8 @@ impl Root {
 
     pub fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
         self.guard_write()?;
-        match fs::remove_file(self.snapshot_path(name)?) {
+        let path = self.snapshot_path(name)?;
+        match sys::patiently(|| fs::remove_file(&path)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.guard_root_present()?;
@@ -624,8 +633,8 @@ impl Root {
     fn place_new(&self, tmp: &Path, target: &Path) -> io::Result<()> {
         match self.link {
             LinkMode::HardLink => {
-                fs::hard_link(tmp, target)?;
-                let _ = fs::remove_file(tmp);
+                sys::patiently(|| fs::hard_link(tmp, target))?;
+                let _ = sys::patiently(|| fs::remove_file(tmp));
                 Ok(())
             }
             LinkMode::Rename => {
@@ -633,7 +642,7 @@ impl Root {
                 if target.exists() {
                     Err(io::Error::from(io::ErrorKind::AlreadyExists))
                 } else {
-                    fs::rename(tmp, target)
+                    sys::patiently(|| fs::rename(tmp, target))
                 }
             }
         }
