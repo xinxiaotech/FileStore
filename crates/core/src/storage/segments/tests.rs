@@ -3117,3 +3117,26 @@ proptest! {
 std::thread_local! {
     static LAST: std::cell::RefCell<Option<std::sync::Weak<Both>>> = const { std::cell::RefCell::new(None) };
 }
+
+/// 不大的一个段文件从头到尾都坏了：留着，说它读不懂，不当作没有写完的删掉。
+#[test]
+fn a_small_file_that_is_all_garbage_is_kept_and_named() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [1, 5]);
+    e.close(true);
+    drop(e);
+    let name = sim.segments()[0].clone();
+    let garbage = vec![7; sim.read(&name).len()];
+    sim.write(&name, garbage.clone());
+    for _ in 0..2 {
+        let e = open(&sim);
+        let unreadable = e.lock().index.unreadable.clone();
+        assert!(name.ends_with(&unreadable[0].name) && !unreadable[0].doubt);
+        // 内容坏了，不是设备读不出来：再读也一样，由上层从别处补。
+        assert_gone(&e, [1, 5]);
+        fill(&e, [6]);
+        e.close(true);
+    }
+    assert_eq!(sim.read(&name), garbage);
+}
