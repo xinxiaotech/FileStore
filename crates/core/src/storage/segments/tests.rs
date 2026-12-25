@@ -2204,6 +2204,47 @@ fn a_location_copied_without_its_empty_directories_can_merge() {
         .for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
 }
 
+/// 接入时有一次读不出来，过几步又断电（或者盘满了）：盘上什么也没有坏，再接入时每个段文件都读得懂。
+#[test]
+fn one_failed_read_and_a_power_cut_while_opening_spoil_nothing() {
+    let mut spoiled = Vec::new();
+    for read in 1..40 {
+        for cut in 0..8 {
+            for how in [Unsynced::Lost, Unsynced::Kept, Unsynced::Mixed] {
+                let sim = Sim::new(1);
+                let e = open(&sim);
+                fill(&e, 0..12);
+                (0..6).for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+                e.flush().unwrap();
+                merge_all(&e, MergeUrgency::All);
+                e.close(true);
+                drop(e);
+                let sim = sim.power_cut(Unsynced::Lost, 1);
+                sim.fail_read(read);
+                match cut {
+                    0 => {
+                        let used = sim
+                            .segments()
+                            .into_iter()
+                            .map(|n| sim.read(&n).len() as u64);
+                        sim.capacity(Some(used.sum::<u64>() + 100));
+                    }
+                    n => sim.cut_after(n),
+                }
+                drop(Engine::open(sim.files(), LOCATION, small(), true));
+                let sim = sim.power_cut(how, read * 31 + cut);
+                sim.capacity(None);
+                let e = open(&sim);
+                assert_there(&e, 6..12);
+                if let Some(why) = e.lock().index.cause() {
+                    spoiled.push((read, cut, how, why));
+                }
+            }
+        }
+    }
+    assert!(spoiled.is_empty(), "{spoiled:?}");
+}
+
 /// 目录里有什么，一层层的，不管内容。
 fn tree(dir: &Path) -> BTreeSet<std::path::PathBuf> {
     let mut out = BTreeSet::new();

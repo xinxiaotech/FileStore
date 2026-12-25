@@ -106,6 +106,8 @@ struct World {
     skips: Vec<(u64, u64)>,
     /// 每次只写下、读出一部分。
     short: bool,
+    /// 再读这么多次时，这一次读不出来。
+    fail_read: Option<u64>,
     random: Random,
 }
 
@@ -181,6 +183,7 @@ impl Sim {
             stays: BTreeSet::new(),
             skips: Vec::new(),
             short: false,
+            fail_read: None,
             random: Random(seed),
         })))
     }
@@ -213,6 +216,10 @@ impl Sim {
     pub fn fault_after(&self, n: u64, f: Fault) {
         let mut w = self.world();
         w.fault = Some((w.steps + n, f));
+    }
+    /// 从现在起第 `n` 次读（从 1 数）读不出来，只这一次。
+    pub fn fail_read(&self, n: u64) {
+        self.world().fail_read = Some(n);
     }
     pub fn no_fault(&self) {
         self.world().fault = None;
@@ -497,6 +504,11 @@ impl SegmentFile for SimFile {
     fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
         let mut w = self.sim.world();
         w.alive()?;
+        w.fail_read = w.fail_read.map(|n| n.saturating_sub(1));
+        if w.fail_read == Some(0) {
+            w.fail_read = None;
+            return Err(io::Error::other("模拟的读不出来"));
+        }
         let short = w.short;
         let some = w.random.below(buf.len() as u64) as usize + 1;
         let d = &w.files[&self.file];

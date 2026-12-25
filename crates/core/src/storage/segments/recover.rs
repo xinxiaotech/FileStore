@@ -659,8 +659,11 @@ fn read_through(
         return Ok(None);
     }
     // 有坏了的就不补：目录里看不出哪条是坏的，下次接入会当成好的，不用别处的那一份好的了。
+    //
+    // 合并出来的也不补：它放进 `segment/` 时整个落过盘，里面有不完好的就是坏了；补到一半断了电的话，这条
+    // 目录自己就成了坏了的一处。它本来就有目录，没有读到多半只是这一次读不出来。
     let mut directory = None;
-    if synced && seen.error.is_none() && scanned.bad.is_empty() {
+    if synced && !seen.merged && seen.error.is_none() && scanned.bad.is_empty() {
         let at = aligned(seen.len);
         let new = NewDirectory {
             location,
