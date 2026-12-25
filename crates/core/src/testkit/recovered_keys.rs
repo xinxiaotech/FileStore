@@ -201,13 +201,13 @@ fn from_every_stage(absent: bool, fresh: bool) {
                 // 元数据库知道、盘上也有的文件。
                 let known: Files = all[..counts[older.min(now)]].to_vec();
                 if absent {
-                    std::fs::rename(w.location_dir("a"), &away).unwrap();
+                    super::plug::rename(w.location_dir("a"), &away).unwrap();
                     w.start();
                     w.r().layer.check().unwrap();
                     crate::recovery::release(&w.r().meta).unwrap();
                     encryption::upkeep(&w.r().layer);
                     w.stop();
-                    std::fs::rename(&away, w.location_dir("a")).unwrap();
+                    super::plug::rename(&away, w.location_dir("a")).unwrap();
                 }
                 w.start();
                 // 停用了的不用主密钥也接得上，里面还有加密的副本：主密钥没有的话说得出来。
@@ -582,7 +582,7 @@ fn preparing_a_fresh_master_key_never_drops_one_whose_backup_was_confirmed() {
     settle(&w);
     restore_db(&mut w, &old);
     let away = w.dir.path().join("away");
-    std::fs::rename(w.location_dir("a"), &away).unwrap();
+    super::plug::rename(w.location_dir("a"), &away).unwrap();
     w.start();
     keys::import_master(&w.r().meta, &keys::text(&first)).unwrap();
     keys::prepare_master(&w.r().meta, true).unwrap();
@@ -595,7 +595,7 @@ fn preparing_a_fresh_master_key_never_drops_one_whose_backup_was_confirmed() {
             .any(|m| m.id == id)
     );
     w.stop();
-    std::fs::rename(&away, w.location_dir("a")).unwrap();
+    super::plug::rename(&away, w.location_dir("a")).unwrap();
     w.start();
     assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
     w.assert_reads(&all);
@@ -628,7 +628,7 @@ fn the_old_master_key_is_needed_until_snapshots_and_manual_backups_are_replaced(
     // b 拔走了。
     let away = w.dir.path().join("away");
     w.stop();
-    std::fs::rename(w.location_dir("b"), &away).unwrap();
+    super::plug::rename(w.location_dir("b"), &away).unwrap();
     w.start();
     change(&w, false);
     settle(&w);
@@ -644,7 +644,7 @@ fn the_old_master_key_is_needed_until_snapshots_and_manual_backups_are_replaced(
     };
     snapshot::check_backup(&x, &w.db(), &here).unwrap();
     w.stop();
-    std::fs::rename(&away, w.location_dir("b")).unwrap();
+    super::plug::rename(&away, w.location_dir("b")).unwrap();
     w.start();
     // 不等间隔，接上就该换。
     assert_eq!(snapshot::due_at(&w.r().layer).unwrap(), Some(0));
@@ -725,7 +725,7 @@ fn old_plain_snapshots_are_listed_and_replaced_once_the_location_is_back() {
     take(&w);
     let away = w.dir.path().join("away");
     w.stop();
-    std::fs::rename(w.location_dir("b"), &away).unwrap();
+    super::plug::rename(w.location_dir("b"), &away).unwrap();
     w.start();
     snapshot::set_every(&w.r().meta, Some(snapshot::Every::parse("off").unwrap())).unwrap();
     w.master();
@@ -734,7 +734,7 @@ fn old_plain_snapshots_are_listed_and_replaced_once_the_location_is_back() {
     assert!(w.status("b").plain_snapshots && !w.status("a").plain_snapshots);
     assert_eq!(snapshot::due_at(&w.r().layer).unwrap(), None);
     w.stop();
-    std::fs::rename(&away, w.location_dir("b")).unwrap();
+    super::plug::rename(&away, w.location_dir("b")).unwrap();
     w.start();
     assert_eq!(snapshot::due_at(&w.r().layer).unwrap(), Some(0));
     take(&w);
@@ -826,11 +826,11 @@ fn a_leaked_master_key_that_is_imported_again_does_not_become_current() {
     // 恢复的机器上只有新的，存储位置还没有接上；用户照旧的提示导入了泄露的那把。
     restore_db(&mut w, &backup);
     let away = w.dir.path().join("away");
-    std::fs::rename(w.location_dir("a"), &away).unwrap();
+    super::plug::rename(w.location_dir("a"), &away).unwrap();
     w.start();
     keys::import_master(&w.r().meta, &keys::text(&old)).unwrap();
     w.stop();
-    std::fs::rename(&away, w.location_dir("a")).unwrap();
+    super::plug::rename(&away, w.location_dir("a")).unwrap();
     w.start();
     w.assert_reads(&all);
     w.assert_check_is_clean();

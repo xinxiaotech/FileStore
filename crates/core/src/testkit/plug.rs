@@ -4,6 +4,21 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 改名。Windows 上别的程序（杀毒软件、索引）刚好开着里面的文件时会拒绝，过一会儿再试；一直不行的（我们
+/// 自己没有放开）几秒后照样报错。
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    for _ in 0..50 {
+        match fs::rename(from, to) {
+            Err(e) if crate::storage::sys::is_passing(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+    fs::rename(from, to)
+}
+
 #[derive(Clone)]
 pub struct Plug {
     /// 存储位置的路径。

@@ -534,9 +534,9 @@ fn swapped_changed_and_foreign_files_are_damaged_copies_and_get_repaired() {
     assert!(a.len() >= 4);
     // 两份换个位置；一份改掉一个字节；一份截短。
     let tmp = w.dir.path().join("swap");
-    std::fs::rename(&a[0], &tmp).unwrap();
-    std::fs::rename(&a[1], &a[0]).unwrap();
-    std::fs::rename(&tmp, &a[1]).unwrap();
+    super::plug::rename(&a[0], &tmp).unwrap();
+    super::plug::rename(&a[1], &a[0]).unwrap();
+    super::plug::rename(&tmp, &a[1]).unwrap();
     let mut bytes = std::fs::read(&a[2]).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 1;
@@ -606,7 +606,7 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     // b 拔走了。
     w.stop();
     let (b, away) = (w.location_dir("b"), w.dir.path().join("away"));
-    std::fs::rename(&b, &away).unwrap();
+    super::plug::rename(&b, &away).unwrap();
     w.start();
     let next = keys::prepare_master(&w.r().meta, false).unwrap();
     let e = encryption::change_master(&w.r().layer, false).unwrap_err();
@@ -626,7 +626,7 @@ fn a_new_master_key_reaches_every_location_and_an_absent_one_later() {
     w.start();
     w.assert_reads(&all);
     w.stop();
-    std::fs::rename(&away, &b).unwrap();
+    super::plug::rename(&away, &b).unwrap();
     w.start();
     assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
     assert!(encryption::upkeep(&w.r().layer).is_empty());
@@ -756,7 +756,7 @@ fn once_one_location_is_encrypted_no_location_keeps_a_readable_snapshot() {
     // 没有主密钥时一份也不放，更不会放没有加密的。
     w.stop();
     let away = w.dir.path().join("config-away");
-    std::fs::rename(&w.config, &away).unwrap();
+    super::plug::rename(&w.config, &away).unwrap();
     w.start();
     w.r().meta.put_param("test", Some("changed")).unwrap();
     let e = snapshot::take(&w.r().layer, &mut |_, _| true).unwrap_err();
@@ -815,7 +815,7 @@ fn backups_are_encrypted_like_snapshots_unless_asked_otherwise() {
     for s in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{s}", w.db().display()));
     }
-    std::fs::rename(w.dir.path().join("fs2.db"), w.db()).unwrap();
+    super::plug::rename(w.dir.path().join("fs2.db"), w.db()).unwrap();
     w.config = w.dir.path().join("other-config");
     w.start();
     w.assert_reads(&all);
@@ -834,7 +834,7 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     take(&w);
     w.stop();
     let (b, away) = (w.location_dir("b"), w.dir.path().join("away"));
-    std::fs::rename(&b, &away).unwrap();
+    super::plug::rename(&b, &away).unwrap();
     w.start();
     let next = keys::prepare_master(&w.r().meta, true).unwrap();
     let fresh = confirm(&w.r().meta, next);
@@ -853,7 +853,7 @@ fn after_a_leak_the_old_master_key_opens_nothing_that_is_left() {
     all.push(w.write(9, 5000));
     w.assert_reads(&all);
     w.stop();
-    std::fs::rename(&away, &b).unwrap();
+    super::plug::rename(&away, &b).unwrap();
     w.start();
     assert!(w.r().problems.is_empty(), "{:?}", w.r().problems);
     finish(&w);
