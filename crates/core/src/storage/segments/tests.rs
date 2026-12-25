@@ -12,7 +12,7 @@ use super::super::contract::{self, Subject};
 use super::super::root::{Layout, LinkMode, Root};
 use super::super::{
     Capabilities, Config, Driver, Limits, LocationId, MergeBlocked, MergeStep, MergeUrgency,
-    ObjectId, ObjectStore, Residue, Stat, StorageError, builtin_drivers,
+    ObjectId, ObjectStore, Residue, SegmentState, Stat, StorageError, builtin_drivers,
 };
 use super::crash_tests::{LOCATION, content, in_parallel, oid, small};
 use super::driver::{SegmentDriver, SegmentStore};
@@ -3116,4 +3116,91 @@ proptest! {
 
 std::thread_local! {
     static LAST: std::cell::RefCell<Option<std::sync::Weak<Both>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 不大的一个段文件从头到尾都坏了：留着，说它读不懂，不当作没有写完的删掉。
+#[test]
+fn a_small_file_that_is_all_garbage_is_kept_and_named() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [1, 5]);
+    e.close(true);
+    drop(e);
+    let name = sim.segments()[0].clone();
+    let garbage = vec![7; sim.read(&name).len()];
+    sim.write(&name, garbage.clone());
+    for _ in 0..2 {
+        let e = open(&sim);
+        let unreadable = e.lock().index.unreadable.clone();
+        assert!(name.ends_with(&unreadable[0].name) && !unreadable[0].doubt);
+        // 内容坏了，不是设备读不出来：再读也一样，由上层从别处补。
+        assert_gone(&e, [1, 5]);
+        fill(&e, [6]);
+        e.close(true);
+    }
+    assert_eq!(sim.read(&name), garbage);
+}
+
+/// 给人看的列表：每种情形说得对，加起来和别处说的一样；坏了的、整个读不懂的都在里面。
+#[test]
+fn the_list_of_segments_says_how_each_one_is() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, 0..4);
+    seal(&e);
+    fill(&e, 4..8);
+    let states = |e: &Engine| {
+        e.segments()
+            .into_iter()
+            .map(|s| s.state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(&e), [SegmentState::Done, SegmentState::Writing]);
+    let agree = |e: &Engine| {
+        let all = e.segments();
+        let s = e.lock();
+        let mergeable = all.iter().filter(|s| s.state.why().is_none());
+        assert_eq!(
+            mergeable.map(|s| s.unused).sum::<u64>(),
+            s.index.reclaimable()
+        );
+        assert_eq!(
+            all.iter().map(|s| s.objects).sum::<u64>(),
+            s.index.objects.len() as u64
+        );
+        for s in &all {
+            assert!(s.live + s.unused <= s.len.unwrap_or(0), "{s:?}");
+        }
+    };
+    agree(&e);
+
+    for n in [0, 2, 3] {
+        e.delete(oid(n)).unwrap();
+    }
+    assert_eq!(states(&e), [SegmentState::Due, SegmentState::Writing]);
+    assert_eq!(e.segments()[0].objects, 1);
+    agree(&e);
+    e.merge_step(1, MergeUrgency::All).unwrap();
+    if e.merging.lock().unwrap().is_some() {
+        assert_eq!(states(&e)[0], SegmentState::Merging);
+    }
+    merge_all(&e, MergeUrgency::All);
+    agree(&e);
+    assert_eq!(e.merge_space().damaged, 0);
+    seal(&e);
+    e.close(true);
+    drop(e);
+
+    let names = sim.segments();
+    sim.make_unreadable(&names[0], WHOLE);
+    let e = open(&sim);
+    let all = e.segments();
+    let bad = all.last().unwrap();
+    assert!(
+        names[0].ends_with(&bad.name) && bad.len.is_none(),
+        "{bad:?}"
+    );
+    assert!(matches!(&bad.state, SegmentState::Unreadable(why) if !why.is_empty()));
+    assert_eq!(e.merge_space().damaged, 1);
+    agree(&e);
 }

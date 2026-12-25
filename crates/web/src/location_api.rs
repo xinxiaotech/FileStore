@@ -4,7 +4,7 @@
 
 use filestore_core::locations::{self, LossDigest};
 use filestore_core::placement::{DesiredState, LocationNames, Tags};
-use filestore_core::storage::Config;
+use filestore_core::storage::{Config, SegmentInfo, StorageError};
 
 use crate::fs_api::reserve_json;
 use crate::http::{Request, Response};
@@ -260,6 +260,8 @@ pub(crate) fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
                         ("problem", json::opt_string(m.problem.as_deref())),
                         // 可能还有该去掉的旧内容：没有还占着的，也还要合并一遍。
                         ("old_content", m.old.to_string()),
+                        // 有几个段文件有读不出来、认不出来的地方。
+                        ("damaged", merge.damaged.to_string()),
                     ])
                 }),
             ),
@@ -360,6 +362,35 @@ pub(crate) fn merge(svc: &Services, req: &Request) -> R {
         .start_merge(&svc.layer, &svc.events, param(req, "name")?)
         .map_err(fs_err)?;
     Ok(crate::tasks_api::submitted_json(s))
+}
+
+/// `GET /api/location/segments`：`name` 的全部段文件，照写下的先后。离线的、不用段文件的报错。
+pub(crate) fn segments(svc: &Services, req: &Request) -> R {
+    let l = locations::by_name(&svc.meta, param(req, "name")?).map_err(fs_err)?;
+    // 离线的也说得出用不用。
+    if l.driver != "local-segments" {
+        return Err(bad("这个存储位置不用段文件"));
+    }
+    let all = svc.layer.segments_of(l.id).map_err(|e| match e {
+        StorageError::Unavailable => (503, "它现在离线，看不到段文件".to_string()),
+        e => (503, e.to_string()),
+    })?;
+    let one = |s: &SegmentInfo| {
+        json::object(&[
+            ("name", json::string(&s.name)),
+            // 整个读不懂的不知道多大，是 null。
+            ("bytes", json::opt_u64(s.len)),
+            ("objects", s.objects.to_string()),
+            ("live_bytes", s.live.to_string()),
+            ("unused_bytes", s.unused.to_string()),
+            ("state", json::string(s.state.name())),
+            ("why", json::opt_string(s.state.why())),
+        ])
+    };
+    Ok(Response::json(
+        200,
+        json::array(all.iter().map(one).collect()),
+    ))
 }
 
 /// `POST /api/location/cancel-drain`：取消排空，回答回到了哪个期望状态。

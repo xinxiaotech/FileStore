@@ -4,7 +4,7 @@ import { PAGE_LABEL, type PageId } from './model/shell'
 /**
  * 页面地址放在 # 后面，刷新和前进后退都留在原处：
  * `#/overview`、`#/files/照片/2024`（目录）、`#/file/照片/2024/a.jpg`（文件的完整详情）、`#/locations/<存储位置 ID>`、
- * `#/policy/apply/录播`（对 /录播 已有的文件应用新文件规则）。
+ * `#/locations/<存储位置 ID>/segments`（它的段文件）、`#/policy/apply/录播`（对 /录播 已有的文件应用新文件规则）。
  */
 export interface Route {
   page: PageId

@@ -22,7 +22,7 @@ import { clauseText } from './clause'
 import type { WaitingAt } from '../model/waiting'
 import { DesiredChip, ObservedChips } from './LocationChips'
 import { PendingHere } from './PendingDelete'
-import { MergeHere, SpaceUse, spaceNote } from './SpaceUse'
+import { MergeHere, SegmentsHere, SpaceUse, spaceNote } from './SpaceUse'
 import { BenchmarkSection } from './Benchmark'
 import { Bar, Card, Chip, HoverTip, InfoTip, Note, Pending, TagChip } from './parts'
 import { WaitingHere } from './WaitingView'
@@ -51,6 +51,8 @@ export interface LocationsViewProps {
   onOpenRequirement: (name: string) => void
   /** 到放置策略页，改掉点名它的设置。 */
   onOpenPolicy: () => void
+  /** 到这个存储位置的段文件页。 */
+  onOpenSegments: (l: LocationInfo) => void
   /** 宽限期（毫秒），和是不是在恢复后保护期间（不删除任何文件）。 */
   graceMs: number
   held?: boolean
@@ -90,7 +92,7 @@ export function LocationsView(p: LocationsViewProps) {
                     <th>名称 · 驱动 · 标签</th>
                     <th>期望状态 <InfoTip label="期望状态">你想让它怎样：启用、只读、下线、排空。由你设定。</InfoTip></th>
                     <th>观察状态 <InfoTip label="观察状态">系统看到它实际怎样：在线、离线、需要处理、降级、设备只读。由系统判断。</InfoTip></th>
-                    <th>空间 <InfoTip label="空间">“这里存了”是 FileStore 在这里的数据，压缩之后的大小。“其他占用”是这块盘上别的东西。“删掉了、还占着”只有合成大文件的存储位置有，合并之后腾出来。</InfoTip></th>
+                    <th>空间 <InfoTip label="空间">“这里存了”是 FileStore 在这里的数据，压缩之后的大小。“其他占用”是这块盘上别的东西。“删掉了、还占着”只有用段文件的存储位置有，合并之后腾出来。</InfoTip></th>
                     <th className="num">唯一副本 <InfoTip label="唯一副本" align="right">只在这里有、别处没有副本的数据。这里坏了或被移除，这些数据就没了。</InfoTip></th>
                   </tr>
                 </thead>
@@ -110,6 +112,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td data-label="空间">
                         <div>
                           <SpaceUse l={l} />
+                          {l.merge != null && l.merge.damaged > 0 && l.observed !== 'offline' && <div style={{ marginTop: 4 }}><Chip kind="bad">{`${l.merge.damaged.toLocaleString()} 个段文件有坏的地方`}</Chip></div>}
                           {l.pendingDelete && <div className="muted" style={{ marginTop: 4 }}>{`另有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等待删除${l.pendingDelete.problem ? '，有的删不掉' : ''}`}</div>}
                         </div>
                       </td>
@@ -121,14 +124,14 @@ export function LocationsView(p: LocationsViewProps) {
             </div>
             {ago && <p className="muted" style={{ margin: '10px 0 0' }}>{`副本很多，份数和大小隔一会儿才重新数一次：现在显示的是 ${ago}的。`}</p>}
           </Card>
-          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDeleteWaiting={p.onDeleteWaiting} graceMs={p.graceMs} held={p.held} onDeleteNow={p.onDeleteNow} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
+          {selected ? <LocationDetail l={selected} waiting={p.waiting?.find((w) => w.locationId === selected.id)} onDeleteWaiting={p.onDeleteWaiting} graceMs={p.graceMs} held={p.held} onDeleteNow={p.onDeleteNow} onOpenSegments={p.onOpenSegments} now={p.now} onAction={p.onAction} onOpenRequirement={p.onOpenRequirement} onOpenPolicy={p.onOpenPolicy} /> : <p className="muted" style={{ margin: 0 }}>点一个存储位置，查看它的详情和可以做的操作。</p>}
         </div>
       )}
     </div>
   )
 }
 
-function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDeleteWaiting, graceMs, held, onDeleteNow }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDeleteWaiting' | 'graceMs' | 'held' | 'onDeleteNow'>) {
+function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPolicy, onDeleteWaiting, graceMs, held, onDeleteNow, onOpenSegments }: { l: LocationInfo; now: number; waiting?: WaitingAt } & Pick<LocationsViewProps, 'onAction' | 'onOpenRequirement' | 'onOpenPolicy' | 'onDeleteWaiting' | 'graceMs' | 'held' | 'onDeleteNow' | 'onOpenSegments'>) {
   const why = writeBlock(l)
   const unique = l.onlyCopyBytes > 0
   const ago = countedAgo(l.countedAt, now)
@@ -237,6 +240,7 @@ function LocationDetail({ l, now, waiting, onAction, onOpenRequirement, onOpenPo
             {indexMemoryText(l) && <div className="muted" style={{ marginTop: 6 }}>{indexMemoryText(l)}</div>}
           </div>
           <MergeHere l={l} onMerge={() => onAction('merge', l)} />
+          <SegmentsHere l={l} onOpen={() => onOpenSegments(l)} />
           {l.pendingDelete && <PendingHere pending={l.pendingDelete} offline={l.observed === 'offline'} graceMs={graceMs} held={held ?? false} now={now} onDeleteNow={() => onDeleteNow(l)} />}
           <div>
             <div className="label">唯一副本（这里不可用时读不到{ago && `；${ago}数的`}）</div>

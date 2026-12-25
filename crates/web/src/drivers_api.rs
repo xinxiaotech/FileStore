@@ -58,8 +58,8 @@ fn setting_json(s: &Setting) -> String {
 /// 内置驱动给人看的名字。
 fn title(driver: &str) -> &'static str {
     match driver {
-        "local-segments" => "本地目录（合成大文件，试验性）",
-        _ => "本地目录",
+        "local-segments" => "本地目录（段文件，试验性）",
+        _ => "本地目录（每个 object 一个文件）",
     }
 }
 
@@ -92,7 +92,7 @@ fn settings(driver: &str) -> Vec<Setting> {
                 "allow_fuse",
                 "目录经 FUSE 挂载也用",
                 Kind::Choice,
-                "经 FUSE 挂载的目录可能是网盘，每次接着写都可能把整个大文件重新上传，所以一般拒绝。\
+                "经 FUSE 挂载的目录可能是网盘，每次接着写都可能把整个段文件重新上传，所以一般拒绝。\
                  确定它是这台机器上的盘（例如 ntfs-3g 挂载的 NTFS）时才选 yes",
             )
         });

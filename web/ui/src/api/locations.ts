@@ -1,6 +1,7 @@
 import { ApiError, get, post } from '../api'
 import type { CheckEvery, DesiredState, LocationInfo, MergeInfo, ReserveLayer } from '../model/location'
 import type { PendingDelete } from '../model/pendingDelete'
+import type { SegmentInfo } from '../model/segments'
 import type { BenchmarkInfo } from '../model/benchmark'
 import type { Submitted } from './tasks'
 import { tagsProblem as problemOf, type Tag } from '../model/tag'
@@ -204,6 +205,9 @@ export const getLocations = async () => (await getApiLocations()).map(toLocation
 
 /** 现在就合并，把删掉了、还占着的全部腾出来；在后台进行，立刻返回。 */
 export const mergeLocation = (name: string) => post<Submitted>('/api/location/merge', { name })
+
+/** 用段文件的存储位置的全部段文件，照写下的先后。离线时、不用段文件的报错。 */
+export const getSegments = (name: string) => get<SegmentInfo[]>('/api/location/segments', { name })
 
 /** 开始测一个存储位置的速度，在后台做，立刻返回。acceptTraffic：在网络上的，用户已经知道会占用多少流量。 */
 export const startBenchmark = (name: string, acceptTraffic: boolean) => post<Submitted>('/api/location/benchmark', { name, accept_traffic: acceptTraffic || undefined })

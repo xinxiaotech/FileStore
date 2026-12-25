@@ -416,6 +416,7 @@ impl Engine {
             len: UNIT,
             objects: 0,
             live: 0,
+            live_objects: 0,
             deletes: Default::default(),
             sources: Some(Vec::new()),
             active: true,

@@ -97,10 +97,10 @@ export const tasksIdle: FullTasks = {
   quarantined: [],
 }
 
-/** 自己开始的合并：一块合成大文件的盘上删掉的太多了。 */
+/** 自己开始的合并：一块用段文件的盘上删掉的太多了。 */
 export const tasksMerging: FullTasks = {
   ...tasksIdle,
-  running: [{ id: '31', name: '合并', desc: '把大文件里还在用的抄进新的、删掉旧的，腾出删掉了、还占着的空间；抄完一个旧的才腾出它的空间', percent: 37, state: '已腾出 78 GiB，一共 212 GiB · 已读写 41 GiB', paused: false, cancellable: true, limitable: true }],
+  running: [{ id: '31', name: '合并', desc: '把段文件里还在用的 object 抄进新的、删掉旧的，腾出删掉了、还占着的空间；抄完一个旧的才腾出它的空间', percent: 37, state: '已腾出 78 GiB，一共 212 GiB · 已读写 41 GiB', paused: false, cancellable: true, limitable: true }],
 }
 
 /** 手动开始的检查做到一半：有进度，可以取消。 */

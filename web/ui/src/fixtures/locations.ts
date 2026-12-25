@@ -313,7 +313,7 @@ export const readOnly: LocationInfo[] = [
   },
 ]
 
-/** 合成大文件的盘：删掉了 212 GiB，还没有合并。 */
+/** 用段文件的盘：删掉了 212 GiB，还没有合并。 */
 export const segments: LocationInfo = {
   ...seagate,
   id: 'd93b…7a10',
@@ -326,10 +326,12 @@ export const segments: LocationInfo = {
   onlyCopyBytes: 0,
   onlyCopyFileCount: 0,
   reclaimable: 212 * GiB,
-  merge: { case: 'until_half', text: '段文件里用不着的占到一半、或者快没有空间时才自己合并；想早点腾出来可以要求现在就合并', retryMs: null, freed: 0, remaining: 0, problem: null, oldContent: false },
+  merge: { case: 'until_half', text: '段文件里用不着的占到一半、或者快没有空间时才自己合并；想早点腾出来可以要求现在就合并', retryMs: null, freed: 0, remaining: 0, problem: null, oldContent: false, damaged: 0 },
 }
 /** 正在合并。 */
-export const segmentsMerging: LocationInfo = { ...segments, reclaimable: 134 * GiB, free: 2.28 * TiB, merge: { case: 'running', text: '正在合并，已腾出 78.0 GiB', retryMs: null, freed: 78 * GiB, remaining: 134 * GiB, problem: null, oldContent: false } }
+export const segmentsMerging: LocationInfo = { ...segments, reclaimable: 134 * GiB, free: 2.28 * TiB, merge: { case: 'running', text: '正在合并，已腾出 78.0 GiB', retryMs: null, freed: 78 * GiB, remaining: 134 * GiB, problem: null, oldContent: false, damaged: 0 } }
+/** 有两个段文件坏了。 */
+export const segmentsDamaged: LocationInfo = { ...segments, merge: { ...segments.merge!, damaged: 2 } }
 /** 盘太满，抄都没地方抄。 */
 export const segmentsNoSpace: LocationInfo = {
   ...segments,
@@ -337,16 +339,16 @@ export const segmentsNoSpace: LocationInfo = {
   free: 0.4 * GiB,
   reserve: 1.1 * GiB,
   reserveFrom: 'merge',
-  merge: { case: 'no_room', text: '合并要先有地方抄，还要先腾出 640.0 MiB，腾出来了自己接着做', retryMs: null, freed: 0, remaining: 212 * GiB, problem: null, oldContent: false },
+  merge: { case: 'no_room', text: '合并要先有地方抄，还要先腾出 640.0 MiB，腾出来了自己接着做', retryMs: null, freed: 0, remaining: 212 * GiB, problem: null, oldContent: false, damaged: 0 },
 }
 /** 小文件很多：记着它们各在哪里要不少内存。 */
-export const segmentsMany: LocationInfo = { ...segments, objectCount: 9_640_000, bytes: 1.1 * TiB, reclaimable: 0, merge: { case: 'nothing', text: null, retryMs: null, freed: 0, remaining: 0, problem: null, oldContent: false } }
+export const segmentsMany: LocationInfo = { ...segments, objectCount: 9_640_000, bytes: 1.1 * TiB, reclaimable: 0, merge: { case: 'nothing', text: null, retryMs: null, freed: 0, remaining: 0, problem: null, oldContent: false, damaged: 0 } }
 
 const mergeCase = (id: string, name: string, merge: Partial<MergeInfo> & Pick<MergeInfo, 'case' | 'text'>): LocationInfo => ({
   ...segments,
   id,
   name,
-  merge: { retryMs: null, freed: 0, remaining: 0, problem: null, oldContent: false, ...merge },
+  merge: { retryMs: null, freed: 0, remaining: 0, problem: null, oldContent: false, damaged: 0, ...merge },
 })
 /** 删掉了、还占着的其余各种情形：故事的 id，和一个存储位置。 */
 export const segmentsCases: [string, LocationInfo][] = [

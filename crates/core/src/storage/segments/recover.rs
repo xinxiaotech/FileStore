@@ -347,6 +347,8 @@ struct Seen {
     id: SegmentId,
     name: String,
     len: u64,
+    /// 开头坏了。
+    headless: bool,
     merged: bool,
     sources: Option<Vec<SegmentId>>,
     ending: Option<Ending>,
@@ -470,6 +472,7 @@ fn look(
         id,
         name: name.into(),
         len,
+        headless: head.is_none(),
         merged,
         sources,
         ending: ending.map(|e| e.1),
@@ -671,6 +674,9 @@ fn read_through(
         } else if tail.saturating_sub(named) > most {
             let tail = size(tail);
             seen.error = Some(format!("末尾有 {tail} 读不懂，不像是没有写完的"));
+        } else if seen.headless && scanned.entries.is_empty() {
+            // 开头落盘之后才写记录：后面有东西，开头却不对，是坏了，不是没有写完。
+            seen.error = Some("从开头起都读不懂".into());
         }
     }
     if scanned.entries.is_empty()
@@ -806,6 +812,7 @@ fn fill(
             len: s.len,
             objects: tail,
             live: 0,
+            live_objects: 0,
             deletes: Default::default(),
             sources: s.sources.clone(),
             active: continues,

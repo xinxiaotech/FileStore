@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { daemonNoWebdav } from '../../fixtures/shell'
-import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDeleting, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskStuck, oldDiskUnplaced, oldDiskWaiting, readOnly, sameDisk, seagate, segments, segmentsCases, segmentsMany, segmentsMerging, segmentsNoSpace, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
+import { cloud, healthy, mixed, none, NOW, oldDisk, oldDiskDeleting, oldDiskDrained, oldDiskHeld, oldDiskNamed, oldDiskStuck, oldDiskUnplaced, oldDiskWaiting, readOnly, sameDisk, seagate, segments, segmentsCases, segmentsDamaged, segmentsMany, segmentsMerging, segmentsNoSpace, ssdFallback, wd8t, withFallback } from '../../fixtures/locations'
 import { ACTION_LABEL, type LocationInfo } from '../../model/location'
 import { waitingUsb } from '../../fixtures/waiting'
 import type { WaitingAt } from '../../model/waiting'
@@ -23,6 +23,7 @@ function LocationsStory({ locations, waiting, first, badges = { locations: 3, ta
         onAdd={() => setLast('添加存储位置')}
         onOpenRequirement={(name) => setLast(`到放置策略页，选中副本要求“${name}”`)}
         onOpenPolicy={() => setLast('到放置策略页')}
+        onOpenSegments={(l) => setLast(`到“${l.name}”的段文件页`)}
         waiting={waiting}
         graceMs={5 * 60_000}
         onDeleteNow={(l) => setLast(`现在就删：${l.name}`)}
@@ -69,11 +70,12 @@ export default {
     { id: 'loc-same-disk', title: '几个存储位置在同一块盘上', desc: '各写自己存了多少；“其他占用”和“还剩”说的是整块盘，写明和谁在同一块盘上。驱动给不出剩余空间的照实说。', el: <LocationsStory locations={sameDisk} first={sameDisk[0].id} badges={{}} /> },
     { id: 'loc-offline-old-numbers', title: '离线，带着离线之前的数', desc: '拔掉之前查到过还剩多少：离线之后不当成现在的，只写这里存了多少（记录里的，仍然准）和总共多大，不画“其他占用”。', el: <LocationsStory locations={mixed.map((l) => (l.id === wd8t.id ? { ...l, free: 5.1 * 1024 ** 4 } : l))} first={wd8t.id} /> },
     { id: 'loc-other-use', title: '“其他占用”里有被隔离的副本', desc: '被隔离的副本不算这里存的，文件还占着地方：说明里写出有几份。', el: <LocationsStory locations={healthy.map((l) => (l.id === healthy[1].id ? { ...l, quarantinedCount: 12 } : l))} first={healthy[1].id} badges={{}} /> },
-    { id: 'loc-merge', title: '合成大文件：删掉了、还占着', desc: '删掉的单独一段，不算“其他占用”；说明要占到一半才自己合并，可以现在就合并。别的驱动没有这一段。', el: <LocationsStory locations={[segments, ...healthy]} first={segments.id} badges={{}} /> },
-    { id: 'loc-merging', title: '合成大文件：正在合并', desc: '写进度，暂停、限速、取消在任务页。', el: <LocationsStory locations={[segmentsMerging, ...healthy]} first={segmentsMerging.id} badges={{ tasks: 1 }} /> },
-    { id: 'loc-merge-no-space', title: '合成大文件：没有空间合并', desc: '写原因和要先腾出多少；保留空间写明是合并要用的。', el: <LocationsStory locations={[segmentsNoSpace, ...healthy]} first={segmentsNoSpace.id} badges={{}} /> },
-    ...segmentsCases.map(([id, l]) => ({ id: `loc-merge-${id}`, title: `合成大文件：${l.name}`, desc: '写明现在是哪种情形、什么时候腾出来，和命令行说的是同一句。', el: <LocationsStory locations={[l, ...healthy]} first={l.id} badges={{}} /> })),
-    { id: 'loc-many-objects', title: '合成大文件：几百万个 object', desc: '超过五百万个时说明大约占多少内存；没有要合并的就不说合并。', el: <LocationsStory locations={[segmentsMany, ...healthy]} first={segmentsMany.id} badges={{}} /> },
+    { id: 'loc-merge', title: '段文件：删掉了、还占着', desc: '删掉的单独一段，不算“其他占用”；说明要占到一半才自己合并，可以现在就合并。别的驱动没有这一段。', el: <LocationsStory locations={[segments, ...healthy]} first={segments.id} badges={{}} /> },
+    { id: 'loc-merging', title: '段文件：正在合并', desc: '写进度，暂停、限速、取消在任务页。', el: <LocationsStory locations={[segmentsMerging, ...healthy]} first={segmentsMerging.id} badges={{ tasks: 1 }} /> },
+    { id: 'loc-merge-no-space', title: '段文件：没有空间合并', desc: '写原因和要先腾出多少；保留空间写明是合并要用的。', el: <LocationsStory locations={[segmentsNoSpace, ...healthy]} first={segmentsNoSpace.id} badges={{}} /> },
+    ...segmentsCases.map(([id, l]) => ({ id: `loc-merge-${id}`, title: `段文件：${l.name}`, desc: '写明现在是哪种情形、什么时候腾出来，和命令行说的是同一句。', el: <LocationsStory locations={[l, ...healthy]} first={l.id} badges={{}} /> })),
+    { id: 'loc-segments-damaged', title: '段文件：有坏的', desc: '列表里和详情里都说有几个段文件有坏的地方，去段文件页看是哪几个。', el: <LocationsStory locations={[segmentsDamaged, ...healthy]} first={segmentsDamaged.id} badges={{}} /> },
+    { id: 'loc-many-objects', title: '段文件：几百万个 object', desc: '超过五百万个时说明大约占多少内存；没有要合并的就不说合并。', el: <LocationsStory locations={[segmentsMany, ...healthy]} first={segmentsMany.id} badges={{}} /> },
     { id: 'loc-readonly', title: '只读与降级', desc: '期望只读、设备本身只读、访问变慢。', el: <LocationsStory locations={readOnly} first={readOnly[2].id} /> },
     { id: 'loc-empty', title: '还没有任何存储位置', desc: '刚创建的文件系统。', el: <LocationsStory locations={none} badges={{}} daemon={daemonNoWebdav} /> },
   ],

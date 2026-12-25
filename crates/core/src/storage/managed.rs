@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     Capabilities, Limits, LocationId, MergeSpace, MergeStep, MergeUrgency, ObjectId, ObjectStore,
-    Residue, Stat, StorageError,
+    Residue, SegmentInfo, Stat, StorageError,
 };
 
 #[derive(Clone, Debug)]
@@ -744,6 +744,10 @@ impl ObjectStore for ManagedStore {
 
     fn settle_deletes(&self) -> Result<(), StorageError> {
         self.count(false, |s| s.settle_deletes())
+    }
+
+    fn segments(&self) -> Result<Vec<SegmentInfo>, StorageError> {
+        self.0.call(Use::Space, |s| s.segments())
     }
 
     fn activity(&self) -> (u64, usize) {

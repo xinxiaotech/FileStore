@@ -382,7 +382,13 @@ impl<'a> Facts<'a> {
             }
         });
         let kept = st.problem.map(|why| format!("有合并不了的：{why}"));
-        let all: Vec<String> = held.into_iter().chain(kept).collect();
+        // 上面那句说的就是一个坏了的，不重复。
+        let health = self.live.health_of(l.id);
+        let damaged = health.and_then(|h| h.stat().merge).map_or(0, |m| m.damaged);
+        let damaged = (damaged > 0 && kept.is_none()).then(|| {
+            format!("有 {damaged} 个段文件有读不出来、认不出来的地方：留着没有动，里面的 object 可能丢了这一份，用 check 检查")
+        });
+        let all: Vec<String> = held.into_iter().chain(kept).chain(damaged).collect();
         (!all.is_empty()).then(|| all.join("；"))
     }
 }

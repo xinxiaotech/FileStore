@@ -8,7 +8,7 @@ const setting = (s: Partial<DriverSetting> & Pick<DriverSetting, 'key' | 'label'
 export const localDir: DriverInfo = {
   name: 'local-dir',
   builtin: true,
-  title: '本地目录',
+  title: '本地目录（每个 object 一个文件）',
   version: null,
   description: '把 object 存成本地目录下的文件',
   state: 'enabled',
@@ -26,12 +26,12 @@ export const localDir: DriverInfo = {
 export const localSegments: DriverInfo = {
   ...localDir,
   name: 'local-segments',
-  title: '本地目录（合成大文件，试验性）',
+  title: '本地目录（段文件，试验性）',
   description: '把 object 都接着写进本地目录下的少数几个大文件（段文件）：适合机械硬盘上的大量小文件和 exFAT 盘。坏一个文件丢得更多；删掉的内容要等后台合并之后才腾出空间。试验性：还没有在真的机械硬盘、exFAT 盘上长期用过，重要的数据另放一份在别的存储位置上',
   settings: [
     ...localDir.settings,
     setting({ key: 'max_object_size', label: 'object 大小的上限（字节）', kind: 'number', help: '一个 object 最大能有多少。不填是 1 GiB，一般不用改' }),
-    setting({ key: 'allow_fuse', label: '目录经 FUSE 挂载也用', kind: 'choice', choices: ['yes'], help: '经 FUSE 挂载的目录可能是网盘，每次接着写都可能把整个大文件重新上传，所以一般拒绝。确定它是这台机器上的盘（例如 ntfs-3g 挂载的 NTFS）时才选 yes' }),
+    setting({ key: 'allow_fuse', label: '目录经 FUSE 挂载也用', kind: 'choice', choices: ['yes'], help: '经 FUSE 挂载的目录可能是网盘，每次接着写都可能把整个段文件重新上传，所以一般拒绝。确定它是这台机器上的盘（例如 ntfs-3g 挂载的 NTFS）时才选 yes' }),
   ],
   usedBy: [],
 }

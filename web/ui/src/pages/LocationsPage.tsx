@@ -420,6 +420,7 @@ export function LocationsPage({ selectedId }: { selectedId?: string }) {
         onAdd={() => show({ kind: 'add' })}
         onOpenRequirement={() => navigate('policy')}
         onOpenPolicy={() => navigate('policy')}
+        onOpenSegments={(l) => navigate('locations', [l.id, 'segments'])}
         graceMs={status.reclaimGrace}
         held={status.recoveryHold != null}
         onDeleteNow={setDeletingNow}

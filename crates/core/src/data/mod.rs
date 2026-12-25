@@ -55,7 +55,7 @@ use crate::placement::{
     DesiredState, FallbackProvider, FixedFallback, FixedPolicy, LocationInfo, Locations,
     ObservedState, Policy, PolicyProvider, Selector,
 };
-use crate::storage::{LocationId, ObjectId, ObjectStore};
+use crate::storage::{LocationId, ObjectId, ObjectStore, SegmentInfo, StorageError};
 use crate::util::{caught, even_if_poisoned, random16};
 
 pub use cache::EvictReport;
@@ -994,6 +994,11 @@ impl DataLayer {
     }
 
     // ---- 内部 ----
+
+    /// 一个存储位置的全部段文件；不是段文件驱动的、没有接入的报错。
+    pub fn segments_of(&self, loc: LocationId) -> Result<Vec<SegmentInfo>, StorageError> {
+        self.store(loc).ok_or(StorageError::Unavailable)?.segments()
+    }
 
     /// 一个已接入的存储位置的实例（元数据库快照要用）。
     pub(crate) fn store_of(&self, loc: LocationId) -> Option<Arc<dyn ObjectStore>> {

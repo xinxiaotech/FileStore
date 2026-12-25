@@ -223,7 +223,7 @@ function ProgressCard({ data: d, onOpenTasks, onMerge }: EncryptionViewProps) {
           <Note key={l.id} kind="warn">
             <b>{`${l.name} 上可能还有删掉了的旧内容（${oldContentSize(l.oldContent!)}）。`}</b>
             {l.leaked ? '它们没有加密，或者用可能泄露了的密钥加密。' : '它们没有加密。'}
-            还留在大文件里，拿到那块盘的人直接看文件就找得到。
+            还留在段文件（装很多 object 的大文件）里，拿到那块盘的人直接看文件就找得到。
             {l.oldContent!.problem ? `现在去不掉：${l.oldContent!.problem.replace(/。$/, '')}。` : `旧的都换过来、删掉、完整地合并一遍之后才没有${l.oldContent!.merge ? `：${l.oldContent!.merge}。` : '，在线时在后台自动做。'}`}
             {l.oldContent!.canMerge && <div className="row" style={{ marginTop: 6 }}><button type="button" className="btn small" aria-label={`现在就合并“${l.name}”`} onClick={() => onMerge(l)}>现在就合并</button></div>}
           </Note>
