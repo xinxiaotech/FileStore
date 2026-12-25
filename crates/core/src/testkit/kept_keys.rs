@@ -401,7 +401,7 @@ fn a_location_that_was_not_checked_is_only_removed_by_force() {
     restore_db(&mut w, &old);
     w.stop();
     let away = w.dir.path().join("away");
-    std::fs::rename(w.location_dir("a"), &away).unwrap();
+    super::plug::rename(w.location_dir("a"), &away).unwrap();
     w.start();
     w.r().layer.check().unwrap();
     crate::recovery::release(&w.r().meta).unwrap();
@@ -621,12 +621,12 @@ fn an_imported_master_key_is_never_the_next_one() {
     new_machine(&mut w, &[&new, &old]);
     restore_db(&mut w, &before);
     let away = w.dir.path().join("away");
-    std::fs::rename(w.location_dir("a"), &away).unwrap();
+    super::plug::rename(w.location_dir("a"), &away).unwrap();
     w.start();
     let s = keys::master_status(&w.r().meta).unwrap();
     assert_ne!(s.pending.map(|p| p.id), Some(old.master_id()));
     w.stop();
-    std::fs::rename(&away, w.location_dir("a")).unwrap();
+    super::plug::rename(&away, w.location_dir("a")).unwrap();
     w.start();
     assert_attached(&w);
     let s = keys::master_status(&w.r().meta).unwrap();
@@ -713,7 +713,7 @@ fn a_key_file_that_does_not_open_is_told_until_it_is_taken_away() {
 /// 把盘拿走，或者放回来。
 pub(super) fn move_away(w: &mut World, name: &str) {
     w.stop();
-    std::fs::rename(
+    super::plug::rename(
         w.location_dir(name),
         w.location_dir(&format!("{name}.away")),
     )
@@ -722,7 +722,7 @@ pub(super) fn move_away(w: &mut World, name: &str) {
 
 pub(super) fn put_back(w: &mut World, name: &str) {
     w.stop();
-    std::fs::rename(
+    super::plug::rename(
         w.location_dir(&format!("{name}.away")),
         w.location_dir(name),
     )
