@@ -12,7 +12,7 @@ const running = { id: 7, queued: false, done: 5, total: 12, paused: false, cance
 function Detail({ speed }: { speed: Partial<BenchmarkInfo> }) {
   return (
     <Framed active="locations" last="">
-      <LocationsView locations={healthy.map((l) => (l.id === seagate.id ? withSpeed(l, speed) : l))} selectedId={seagate.id} now={NOW} onSelect={noop} onAction={noop} onAdd={noop} onOpenRequirement={noop} graceMs={5 * 60_000} onDeleteNow={noop} onDeleteWaiting={noop} onOpenPolicy={noop} />
+      <LocationsView locations={healthy.map((l) => (l.id === seagate.id ? withSpeed(l, speed) : l))} selectedId={seagate.id} now={NOW} onSelect={noop} onAction={noop} onAdd={noop} onOpenRequirement={noop} graceMs={5 * 60_000} onDeleteNow={noop} onDeleteWaiting={noop} onOpenPolicy={noop} onOpenSegments={noop} />
     </Framed>
   )
 }

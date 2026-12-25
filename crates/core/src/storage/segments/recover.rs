@@ -812,6 +812,7 @@ fn fill(
             len: s.len,
             objects: tail,
             live: 0,
+            live_objects: 0,
             deletes: Default::default(),
             sources: s.sources.clone(),
             active: continues,

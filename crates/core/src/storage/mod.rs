@@ -82,7 +82,7 @@ pub fn read_only(
 pub(crate) use segments::{TunedDriver, Tuning};
 pub use types::{
     Capabilities, Config, DriverInfo, Limits, LocationId, MergeBlocked, MergeSpace, MergeStep,
-    MergeUrgency, ObjectId, Residue, Stat,
+    MergeUrgency, ObjectId, Residue, SegmentInfo, SegmentState, Stat,
 };
 
 /// 驱动（类型）：一种存储实现，无状态。
@@ -170,6 +170,11 @@ pub trait ObjectStore: Send + Sync {
     /// 再来。删掉时就记下了的驱动什么也不用做。
     fn settle_deletes(&self) -> Result<(), StorageError> {
         Ok(())
+    }
+
+    /// 全部段文件，照写下的先后，给人看的；不碰盘。不是段文件驱动的返回“不支持”。
+    fn segments(&self) -> Result<Vec<SegmentInfo>, StorageError> {
+        Err(StorageError::Unsupported)
     }
 
     /// 做完了多少次读写删，和正在做的有几个：合并靠它看出别处在用这个存储位置，让着它。

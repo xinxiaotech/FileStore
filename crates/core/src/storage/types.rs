@@ -80,6 +80,68 @@ pub struct MergeSpace {
     pub copied: u64,
     /// 可用空间要留这么多给合并用，不然删掉多少都腾不出来：到这里就不再接收新数据。
     pub keep_free: u64,
+    /// 有几个段文件有读不出来、认不出来的地方（[`SegmentState::Damaged`]、[`SegmentState::Unreadable`]）。
+    pub damaged: usize,
+}
+
+/// 一个段文件，给人看的（[`super::ObjectStore::segments`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentInfo {
+    /// `segment/` 里的文件名。
+    pub name: String,
+    /// 多大；整个读不懂的不知道。
+    pub len: Option<u64>,
+    /// 在用的 object 几个，连同各自的记录开头一共多少字节。
+    pub objects: u64,
+    pub live: u64,
+    /// 用不着的：删掉了的 object、没写完的尾巴、不用再留的删除记录和以前的目录。合并不了的只算前两样。
+    pub unused: u64,
+    pub state: SegmentState,
+}
+
+/// 一个段文件现在怎样。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegmentState {
+    /// 正往里写。
+    Writing,
+    /// 不再往里写了，也还不用合并。
+    Done,
+    /// 用不着的够多了，后台会合并它。
+    Due,
+    /// 正在合并它。
+    Merging,
+    /// 里面的都不用了，等着删掉。
+    Deleting,
+    /// 里面有写过两次的 object，别的段文件读得出来之前分不清哪一份算数，不合并。
+    HeldBack,
+    /// 有读不出来、认不出来的地方，和原因：不合并也不删，其余的 object 照样读得到。
+    Damaged(String),
+    /// 整个读不懂，和原因：不知道里面有什么，留着没有动。
+    Unreadable(String),
+}
+
+impl SegmentState {
+    /// 接口里的名字。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Writing => "writing",
+            Self::Done => "done",
+            Self::Due => "due",
+            Self::Merging => "merging",
+            Self::Deleting => "deleting",
+            Self::HeldBack => "held_back",
+            Self::Damaged(_) => "damaged",
+            Self::Unreadable(_) => "unreadable",
+        }
+    }
+
+    /// 坏在哪里。
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Damaged(why) | Self::Unreadable(why) => Some(why),
+            _ => None,
+        }
+    }
 }
 
 /// 盘上还有没有删掉了的内容（[`super::ObjectStore::residue`]）。查过、都清楚才说没有。

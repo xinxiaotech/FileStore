@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::super::root::{Layout, LinkMode, Root, SEGMENT_TEMP, probe_writable};
 use super::super::{
     Capabilities, Config, Driver, DriverInfo, Limits, LocationId, MergeStep, MergeUrgency,
-    ObjectId, ObjectStore, Residue, Stat, StorageError, sys,
+    ObjectId, ObjectStore, Residue, SegmentInfo, Stat, StorageError, sys,
 };
 use super::files::{Disk, Files, SEGMENT};
 use super::format::SegmentId;
@@ -367,6 +367,11 @@ impl ObjectStore for SegmentStore {
 
     fn merges(&self) -> bool {
         true
+    }
+
+    fn segments(&self) -> Result<Vec<SegmentInfo>, StorageError> {
+        self.shared.open()?;
+        Ok(self.engine()?.segments())
     }
 
     fn merge_point(&self) -> Result<u64, StorageError> {

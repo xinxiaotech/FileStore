@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::root::{SEGMENT_TEMP, classify, temp_name};
-use super::super::{MergeBlocked, MergeSpace, MergeStep, MergeUrgency, Residue, StorageError};
+use super::super::{
+    MergeBlocked, MergeSpace, MergeStep, MergeUrgency, Residue, SegmentInfo, SegmentState,
+    StorageError,
+};
 use super::files::{SegmentFile, read_exact, write_all};
 use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
@@ -38,6 +41,7 @@ impl Merging {
             len: self.end,
             objects: objects.map(|(e, _)| e.size()).sum(),
             live: 0,
+            live_objects: 0,
             deletes,
             sources: Some(self.sources.clone()),
             active: false,
@@ -247,7 +251,61 @@ impl Engine {
             gain: self.remaining(MergeUrgency::LowSpace),
             copied: self.copied.load(Ordering::Relaxed),
             keep_free: self.tuning.keep_free,
+            damaged: self.lock().index.damaged(),
         }
+    }
+
+    /// 全部段文件，照写下的先后；整个读不懂的在最后。
+    pub fn segments(&self) -> Vec<SegmentInfo> {
+        let index = &self.lock().index;
+        let needs = index.needs();
+        let due = self.candidates(index, MergeUrgency::Routine);
+        let gone = index.gone.iter().map(|g| {
+            let info = SegmentInfo {
+                name: g.name.clone(),
+                len: Some(g.len),
+                objects: 0,
+                live: 0,
+                unused: g.len,
+                state: SegmentState::Deleting,
+            };
+            (g.id.number, info)
+        });
+        let known = index.segments.iter().map(|(slot, s)| {
+            let held_back = needs.holds_back(s);
+            let state = match &s.kept {
+                Some(why) => SegmentState::Damaged(why.clone()),
+                None if s.merging => SegmentState::Merging,
+                None if s.active => SegmentState::Writing,
+                None if held_back => SegmentState::HeldBack,
+                None if index.unused(s, &needs) => SegmentState::Deleting,
+                None if due.contains(slot) => SegmentState::Due,
+                None => SegmentState::Done,
+            };
+            let info = SegmentInfo {
+                name: s.name.clone(),
+                len: Some(s.len),
+                objects: s.live_objects,
+                live: s.live,
+                unused: match s.kept.is_some() || held_back {
+                    true => index.dead_content(s),
+                    false => index.dead(s, &needs),
+                },
+                state,
+            };
+            (s.id.number, info)
+        });
+        let mut all: Vec<_> = known.chain(gone).collect();
+        all.sort_by_key(|(number, _)| *number);
+        let unreadable = index.unreadable.iter().map(|u| SegmentInfo {
+            name: u.name.clone(),
+            len: None,
+            objects: 0,
+            live: 0,
+            unused: 0,
+            state: SegmentState::Unreadable(u.why.clone()),
+        });
+        all.into_iter().map(|(_, s)| s).chain(unreadable).collect()
     }
 
     /// 关掉之前、或者不想做了：扔掉做到一半的。

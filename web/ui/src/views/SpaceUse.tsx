@@ -74,6 +74,21 @@ export function MergeHere({ l, onMerge }: { l: LocationInfo; onMerge: () => void
   )
 }
 
+/** 用段文件的：有几个坏了，和去看全部段文件。别的驱动、离线的什么都不显示。 */
+export function SegmentsHere({ l, onOpen }: { l: LocationInfo; onOpen: () => void }) {
+  if (!l.merge || l.observed === 'offline') return null
+  const n = l.merge.damaged
+  return (
+    <div>
+      <div className="label">段文件</div>
+      <div className="stack" style={{ gap: 8 }}>
+        {n > 0 && <Note kind="bad">{`有 ${n.toLocaleString()} 个段文件有读不出来、认不出来的地方，里面的 object 可能丢了这一份。`}</Note>}
+        <div className="row"><button type="button" className="btn small" aria-label={`查看“${l.name}”的段文件`} onClick={onOpen}>查看段文件</button></div>
+      </div>
+    </div>
+  )
+}
+
 /** 详情里对这几个数的说明。 */
 export function spaceNote(l: LocationInfo): string {
   if (spaceUse(l).other == null) return ''

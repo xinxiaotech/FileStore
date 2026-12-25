@@ -81,6 +81,8 @@ export interface MergeInfo {
   problem: string | null
   /** 可能还有该去掉的旧内容（启用加密之前的，或者用可能泄露了的密钥加密的）：没有还占着的，也还要完整地合并一遍。 */
   oldContent: boolean
+  /** 有几个段文件有读不出来、认不出来的地方。 */
+  damaged: number
 }
 
 /** 已经在做、排着或者暂停着：不用再要求合并。 */

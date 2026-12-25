@@ -189,6 +189,57 @@ fn the_web_form_offers_every_setting() {
     assert!(shown.contains("max_object_size=16777216"), "{shown}");
 }
 
+/// 网页上看段文件：列得出来；一个整个读不懂时，它和存储位置的详情、命令行都说。
+#[test]
+fn segments_are_listed_and_a_broken_one_is_pointed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&plain).unwrap();
+    create_fs(&db, &[]);
+    ok(
+        &db,
+        &add("s", "local-segments", &format!("path={}", disk.display())),
+    );
+    let get = |addr: &str, target: &str| {
+        let (code, said) = http(addr, "GET", target, &[], b"");
+        (code, String::from_utf8(said).unwrap())
+    };
+    {
+        let (_server, addr) = serve(&db, &[]);
+        put(&db, "/a", &noise(1, 50_000));
+        // 后加的：文件都在段文件里。
+        ok(
+            &db,
+            &add("p", "local-dir", &format!("path={}", plain.display())),
+        );
+        let (code, list) = get(&addr, "/api/location/segments?name=s");
+        assert_eq!(code, 200, "{list}");
+        assert!(list.contains("\"state\":\"writing\""), "{list}");
+        assert!(list.contains("\"why\":null"), "{list}");
+        assert_eq!(get(&addr, "/api/location/segments?name=p").0, 400);
+        assert_eq!(get(&addr, "/api/location/segments?name=none").0, 404);
+        let (_, all) = get(&addr, "/api/locations");
+        assert!(all.contains("\"damaged\":0"), "{all}");
+    }
+    let broken = &segments(&disk)[0];
+    std::fs::write(broken, vec![7; 60_000]).unwrap();
+    let (_server, addr) = serve(&db, &[]);
+    let (code, list) = get(&addr, "/api/location/segments?name=s");
+    assert_eq!(code, 200, "{list}");
+    let name = broken.file_name().unwrap().to_str().unwrap();
+    assert!(list.contains(name), "{list}");
+    assert!(
+        list.contains("\"bytes\":null") && list.contains("\"state\":\"unreadable\""),
+        "{list}"
+    );
+    let (_, all) = get(&addr, "/api/locations");
+    assert!(all.contains("\"damaged\":1"), "{all}");
+    let shown = ok(&db, &["location", "show", "s"]);
+    assert!(shown.contains("1 个段文件"), "{shown}");
+}
+
 #[test]
 fn a_location_of_one_driver_is_not_taken_over_by_the_other() {
     let dir = tempfile::tempdir().unwrap();

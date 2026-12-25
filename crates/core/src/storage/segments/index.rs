@@ -58,6 +58,8 @@ pub struct Segment {
     pub objects: u64,
     /// 其中在用的。
     pub live: u64,
+    /// 在用的几个。
+    pub live_objects: u64,
     /// 里面的删除记录，说的是哪个段文件里的，各几条。
     pub deletes: BTreeMap<SegmentId, u32>,
     /// 由哪几个合并来。不知道（写着它的地方坏了）时没有。
@@ -290,6 +292,7 @@ impl Index {
         }
         if let Some(s) = self.segments.get_mut(&slot) {
             s.live += place.size();
+            s.live_objects += 1;
         }
         old
     }
@@ -412,6 +415,7 @@ impl Index {
     fn unlive(&mut self, p: Place) {
         if let Some(s) = self.segments.get_mut(&p.slot) {
             s.live -= p.size();
+            s.live_objects -= 1;
         }
     }
 
@@ -477,6 +481,12 @@ impl Index {
         let whole = self.unreadable.first().map(|u| (&u.name, &u.why));
         let (name, why) = whole.or_else(|| unknown.next())?;
         Some(format!("段文件 {name} {why}"))
+    }
+
+    /// 有读不出来、认不出来的地方的几个。
+    pub fn damaged(&self) -> usize {
+        let part = self.segments.values().filter(|s| s.kept.is_some());
+        self.unreadable.len() + part.count()
     }
 
     /// 合并一个段文件能腾出多少：删掉了的 object、没写完的尾巴、不用再留的删除记录、以前的目录。

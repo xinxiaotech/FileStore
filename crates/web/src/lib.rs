@@ -170,6 +170,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/location/usage" => location_api::usage(svc, req),
         "/api/location/benchmark" => benchmark_api::start(svc, req),
         "/api/location/merge" => location_api::merge(svc, req),
+        "/api/location/segments" => location_api::segments(svc, req),
         "/api/location/preview" => location_preview_api::get(svc, req),
         "/api/location/preview/progress" => location_preview_api::progress(svc, req),
         "/api/location/preview/cancel" => location_preview_api::cancel(svc, req),
