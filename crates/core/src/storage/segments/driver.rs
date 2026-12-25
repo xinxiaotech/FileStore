@@ -163,7 +163,7 @@ pub struct SegmentStore {
 }
 
 struct Shared {
-    root: Root,
+    root: Arc<Root>,
     tuning: Tuning,
     /// 接入之后才有。
     engine: Mutex<Option<Arc<Engine>>>,
@@ -212,7 +212,7 @@ impl SegmentStore {
     fn new(root: Root, limits: Limits, tuning: Tuning) -> Self {
         Self {
             shared: Arc::new(Shared {
-                root,
+                root: Arc::new(root),
                 tuning,
                 engine: Mutex::new(None),
                 closing: AtomicBool::new(false),
@@ -225,7 +225,7 @@ impl SegmentStore {
     }
 
     fn files(&self) -> Arc<dyn Files> {
-        Arc::new(Disk(self.shared.root.path().to_path_buf()))
+        Arc::new(Disk(self.shared.root.clone()))
     }
 
     /// 刚拿到独占锁：建索引，开始收拾。不成时放开锁。
@@ -444,7 +444,7 @@ impl ObjectStore for SegmentStore {
                 self.shared.root.path().join(SEGMENT).display()
             )));
         }
-        self.shared.root.init(id, SEGMENT)?;
+        self.shared.root.init(id)?;
         self.start(id)
     }
 

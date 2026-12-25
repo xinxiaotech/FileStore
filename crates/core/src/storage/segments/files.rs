@@ -2,10 +2,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::super::root::make_dir;
+use super::super::StorageError;
+use super::super::root::Root;
 use super::super::sys::{self, Private};
 
 /// 存储位置里放段文件的目录，和放没写完的文件的目录。名字都从根目录算起，用 `/` 分开。
@@ -77,26 +77,28 @@ pub fn write_all(f: &dyn SegmentFile, mut buf: &[u8], mut at: u64) -> io::Result
 }
 
 /// 真的文件系统，在根目录 `0` 里。
-pub struct Disk(pub PathBuf);
+///
+/// 路径上可能已经不是这个存储位置了（盘没了，只剩空的挂载点）：新建之前核对，`segment/` 不在时不建；落盘
+/// 之后再核对，在别处落的盘不算。
+pub struct Disk(pub Arc<Root>);
+
+impl Disk {
+    fn guard(&self) -> io::Result<()> {
+        self.0.guard_marker().map_err(|e| match e {
+            StorageError::Unavailable | StorageError::IdentityMismatch => {
+                io::ErrorKind::NotFound.into()
+            }
+            e => io::Error::other(e.to_string()),
+        })
+    }
+}
 
 impl Files for Disk {
     fn create(&self, name: &str) -> io::Result<Arc<dyn SegmentFile>> {
-        let path = self.0.join(name);
-        let open = || {
-            let mut o = OpenOptions::new();
-            o.read(true).write(true).create_new(true);
-            o.private().open(&path)
-        };
-        let f = open().or_else(|e| {
-            // 目录是空的时，有的拷贝工具不拷它。根目录不在时不建（见 [`make_dir`]）。
-            let (dir, _) = name.split_once('/').unwrap_or_default();
-            if e.kind() != io::ErrorKind::NotFound || dir.is_empty() {
-                return Err(e);
-            }
-            make_dir(&self.0, Path::new(dir))?;
-            open()
-        })?;
-        Ok(Arc::new(f))
+        self.guard()?;
+        let mut o = OpenOptions::new();
+        o.read(true).write(true).create_new(true);
+        Ok(Arc::new(o.private().open(self.0.path().join(name))?))
     }
 
     /// Windows 上标准库打开时就允许别人删除：合并可以删掉正在读的。
@@ -104,13 +106,13 @@ impl Files for Disk {
         let f = OpenOptions::new()
             .read(true)
             .write(write)
-            .open(self.0.join(name))?;
+            .open(self.0.path().join(name))?;
         Ok(Arc::new(f))
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
-        let entries = match std::fs::read_dir(self.0.join(SEGMENT)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && self.0.is_dir() => {
+        let entries = match std::fs::read_dir(self.0.path().join(SEGMENT)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.0.path().is_dir() => {
                 return Ok(Vec::new());
             }
             r => r?,
@@ -124,19 +126,20 @@ impl Files for Disk {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        std::fs::rename(self.0.join(from), self.0.join(to))
+        std::fs::rename(self.0.path().join(from), self.0.path().join(to))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        std::fs::remove_file(self.0.join(name))
+        std::fs::remove_file(self.0.path().join(name))
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        sys::sync_dir(&self.0.join(SEGMENT))
+        sys::sync_dir(&self.0.path().join(SEGMENT))?;
+        self.guard()
     }
 
     fn free(&self) -> io::Result<u64> {
-        sys::disk_free(&self.0)
+        sys::disk_free(self.0.path())
     }
 }
 

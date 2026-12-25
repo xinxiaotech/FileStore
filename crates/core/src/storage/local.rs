@@ -216,7 +216,7 @@ impl ObjectStore for LocalStore {
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
-        self.root.init(id, "object")
+        self.root.init(id)
     }
 
     fn close(&self) -> Result<(), StorageError> {
@@ -288,6 +288,39 @@ mod tests {
         let store = open(dir.path(), &[]).unwrap();
         store.init(lid(1)).unwrap();
         (dir, store)
+    }
+
+    /// 盘没了、路径上只剩空的挂载点，写入在那之前就通过了检查时也一样：什么也不建，不说写成了。这里设备号没有
+    /// 变，所以写入之前的检查看不出来。
+    #[test]
+    fn a_bare_mount_point_is_never_written_to() {
+        for link in ["hardlink", "rename"] {
+            let t = tempfile::tempdir().unwrap();
+            let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
+            fs::create_dir(&root).unwrap();
+            let s = open(&root, &[("link", link)]).unwrap();
+            s.init(lid(1)).unwrap();
+            fs::rename(&root, &disk).unwrap();
+            fs::create_dir(&root).unwrap();
+            assert_eq!(s.put(oid(1), b"x"), Err(StorageError::Unavailable));
+            assert_eq!(
+                s.put_snapshot("fs-a.db", &mut &b"x"[..], 1),
+                Err(StorageError::IdentityMismatch)
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_location_copied_without_its_empty_directories_can_be_written_to() {
+        let (dir, s) = fresh();
+        s.close().unwrap();
+        fs::remove_dir(dir.path().join("incoming")).unwrap();
+        fs::remove_dir(dir.path().join("object")).unwrap();
+        let s = open(dir.path(), &[]).unwrap();
+        s.claim(lid(1)).unwrap();
+        s.put(oid(1), b"x").unwrap();
+        assert_eq!(s.get(oid(1)).unwrap(), b"x");
     }
 
     #[test]

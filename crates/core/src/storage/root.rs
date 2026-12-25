@@ -132,6 +132,14 @@ impl Layout {
         }
     }
 
+    /// 放数据的目录。
+    fn data(self) -> &'static str {
+        match self {
+            Self::Files => "object",
+            Self::Segments => "segment",
+        }
+    }
+
     fn marker(self, id: LocationId) -> String {
         match self {
             Self::Files => id.to_string(),
@@ -262,7 +270,7 @@ impl Root {
         target: &Path,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> Result<(), StorageError> {
-        make_dir(&self.path, Path::new("incoming")).map_err(|e| classify(&e))?;
+        // `incoming/` 不在时不建：接入时就有了，现在没有，多半是盘没了、只剩空的挂载点。
         let tmp = self.path.join("incoming").join(temp_name(what));
         let parent = target.parent().expect("里面的文件总有父目录");
         let placed = (|| {
@@ -274,7 +282,7 @@ impl Root {
             fill(&mut f)?;
             f.sync_all()?;
             drop(f);
-            self.make_parent(parent)?;
+            self.make_parent(target)?;
             self.place_new(&tmp, target)
         })();
         match placed {
@@ -426,10 +434,38 @@ impl Root {
         Ok(())
     }
 
-    /// 建好根目录里面的目录 `dir`；根目录不在时失败（见 [`make_dir`]）。
-    fn make_parent(&self, dir: &Path) -> io::Result<()> {
-        let sub = dir.strip_prefix(&self.path).expect("在根目录里面");
-        make_dir(&self.path, sub)
+    /// 路径上现在就是接入的那个存储位置：读一次身份标记，不只看设备号（同一个设备号可能换给了另一块盘，
+    /// Windows 上拿不到）。
+    ///
+    /// 写入之前的检查（[`Root::guard_write`]）之后，写入可能还要排队，这期间盘可能没了：在根目录里新建文件
+    /// 之前、说新建的已经落盘之前，用它再核对。
+    pub fn guard_marker(&self) -> Result<(), StorageError> {
+        self.guard_present()?;
+        let expected = self.inner.lock().unwrap().expected;
+        if expected.is_none() || self.read_identity(false)? != expected {
+            return Err(StorageError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    /// 建好 `target` 所在的目录，在放数据的目录里面的话。放数据的目录自己不在时失败，理由和 `incoming/` 一样。
+    fn make_parent(&self, target: &Path) -> io::Result<()> {
+        let dir = target.parent().expect("里面的文件总有父目录");
+        let data = self.path.join(self.layout.data());
+        match dir.strip_prefix(&data) {
+            Ok(sub) => make_dir(&data, sub),
+            // 快照区：第一次放快照时才建。
+            Err(_) => make_dir(
+                &self.path,
+                dir.strip_prefix(&self.path).expect("在根目录里面"),
+            ),
+        }
+    }
+
+    /// 建好 `incoming/` 和放数据的目录。只在新建、接入时：运行中它们不在了，路径上的就不是这个存储位置了。
+    fn make_dirs(&self) -> io::Result<()> {
+        make_dir(&self.path, Path::new("incoming"))?;
+        make_dir(&self.path, Path::new(self.layout.data()))
     }
 
     /// 接入：核对身份和是哪一种驱动的，上锁，清理临时文件。已经接入过的返回假。
@@ -455,6 +491,8 @@ impl Root {
             return Err(StorageError::IdentityMismatch);
         }
         self.clean_incoming();
+        // 空的目录，有的拷贝工具不拷。建不了（只读的）也能读。
+        let _ = self.make_dirs();
         Ok(true)
     }
 
@@ -466,8 +504,8 @@ impl Root {
         }
     }
 
-    /// 写入身份标记，把目录变成存储位置；`sub` 是放数据的目录，一起建好。
-    pub fn init(&self, id: LocationId, sub: &str) -> Result<(), StorageError> {
+    /// 写入身份标记，把目录变成存储位置，放数据的目录一起建好。
+    pub fn init(&self, id: LocationId) -> Result<(), StorageError> {
         self.guard_present()?;
         let fresh = {
             let mut inner = self.inner.lock().unwrap();
@@ -502,8 +540,7 @@ impl Root {
         f.write_all(self.layout.marker(id).as_bytes())
             .map_err(|e| classify(&e))?;
         f.sync_all().map_err(|e| classify(&e))?;
-        make_dir(&self.path, Path::new("incoming")).map_err(|e| classify(&e))?;
-        make_dir(&self.path, Path::new(sub)).map_err(|e| classify(&e))?;
+        self.make_dirs().map_err(|e| classify(&e))?;
         sync_dir(&self.path).map_err(|e| classify(&e))?;
         self.inner.lock().unwrap().expected = Some(id);
         Ok(())
@@ -519,6 +556,7 @@ impl Root {
 
     pub fn put_snapshot(&self, name: &str, src: &mut dyn Read) -> Result<(), StorageError> {
         self.guard_write()?;
+        self.guard_marker()?;
         let target = self.snapshot_path(name)?;
         self.write_new(SNAPSHOT, &target, |f| io::copy(src, f).map(|_| ()))
     }

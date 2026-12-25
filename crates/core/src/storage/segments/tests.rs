@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 
 use super::super::contract::{self, Subject};
+use super::super::root::{Layout, LinkMode, Root};
 use super::super::{
     Capabilities, Config, Driver, Limits, LocationId, MergeBlocked, MergeStep, MergeUrgency,
     ObjectId, ObjectStore, Residue, Stat, StorageError, builtin_drivers,
@@ -2191,13 +2192,75 @@ fn a_location_copied_without_its_empty_directories_can_merge() {
     let s = store(dir.path(), small());
     s.init(LOCATION).unwrap();
     (0..20).for_each(|n| s.put(oid(n), &content(n)).unwrap());
+    s.close().unwrap();
     std::fs::remove_dir(dir.path().join("incoming")).unwrap();
+    let s = store(dir.path(), small());
+    s.claim(LOCATION).unwrap();
     (0..20).step_by(2).for_each(|n| s.delete(oid(n)).unwrap());
     let step = s.merge_step(u64::MAX, MergeUrgency::All).unwrap();
     assert!(step.copied > 0, "{step:?}");
     (1..20)
         .step_by(2)
         .for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
+}
+
+/// 目录里有什么，一层层的，不管内容。
+fn tree(dir: &Path) -> BTreeSet<std::path::PathBuf> {
+    let mut out = BTreeSet::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_dir() {
+            out.extend(tree(&path));
+        }
+        out.insert(path);
+    }
+    out
+}
+
+/// 盘没了，路径上只剩空的挂载点，或者换成了别的存储位置。写入在那之前就通过了检查（在别的一批后面等着）时
+/// 也一样：什么也不建，不说写成了。这里设备号没有变，所以每次写入之前的检查看不出来。
+#[test]
+fn nothing_is_created_where_another_disk_is_mounted_now() {
+    for (other, merging) in [(false, false), (false, true), (true, false), (true, true)] {
+        let t = tempfile::tempdir().unwrap();
+        let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
+        std::fs::create_dir(&root).unwrap();
+        let s = store(&root, small());
+        s.init(LOCATION).unwrap();
+        if merging {
+            (0..20).for_each(|n| s.put(oid(n), &content(n)).unwrap());
+            (0..20).step_by(2).for_each(|n| s.delete(oid(n)).unwrap());
+        }
+        s.settle_deletes().unwrap();
+        std::fs::rename(&root, &disk).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        if other {
+            let o = store(&root, small());
+            o.init(LocationId([9; 16])).unwrap();
+            o.close().unwrap();
+        }
+        let before = tree(&root);
+        let done = match merging {
+            true => s.merge_step(u64::MAX, MergeUrgency::All).map(drop),
+            false => s.put(oid(50), &content(50)),
+        };
+        assert!(done.is_err(), "别的盘 {other}，合并 {merging}：{done:?}");
+        let kept = s.put_snapshot("fs-a.db", &mut &b"x"[..], 1);
+        assert!(kept.is_err(), "别的盘 {other}：{kept:?}");
+        assert_eq!(tree(&root), before, "别的盘 {other}，合并 {merging}");
+        // 盘回来了：以前的都在，照常能写。
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::rename(&disk, &root).unwrap();
+        s.put(oid(51), &content(51)).unwrap();
+        s.close().unwrap();
+        let s = store(&root, small());
+        s.claim(LOCATION).unwrap();
+        assert_eq!(s.get(oid(51)).unwrap(), content(51));
+        if merging {
+            let odd = (0..20).skip(1).step_by(2);
+            odd.for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
+        }
+    }
 }
 
 /// 整块盘换回以前的拷贝，看到的就是那时候的；只拷回一个旧的段文件，在的都还在。
@@ -2293,6 +2356,13 @@ fn a_newer_format_is_refused_and_another_location_is_left_alone() {
 }
 
 // ---- 整个驱动，在真的目录上 ----
+
+/// 不经过驱动接口，直接用这个存储位置里的文件。
+fn disk(dir: &Path) -> Arc<super::files::Disk> {
+    let root = Root::open(dir.into(), LinkMode::Rename, Layout::Segments).unwrap();
+    root.check_identity(false).unwrap();
+    Arc::new(super::files::Disk(Arc::new(root)))
+}
 
 fn store(dir: &Path, tuning: Tuning) -> SegmentStore {
     let limits = Limits {
@@ -2449,7 +2519,7 @@ fn a_delete_reaches_the_disk_without_further_writes() {
     s.delete(oid(3)).unwrap();
     let begun = Instant::now();
     loop {
-        let files = Arc::new(super::files::Disk(dir.path().into()));
+        let files = disk(dir.path());
         let seen = Engine::open(files, LOCATION, tuning.clone(), false);
         if let Ok(e) = seen
             && e.get(oid(3), false) == Err(StorageError::NotFound)
@@ -2587,7 +2657,7 @@ fn opening_a_million_objects() {
     let s = SegmentDriver.open(&config(dir.path())).unwrap();
     s.init(LOCATION).unwrap();
     s.close().unwrap();
-    let files = Arc::new(super::files::Disk(dir.path().into()));
+    let files = disk(dir.path());
     let e = Engine::open(files.clone(), LOCATION, Tuning::default(), true).unwrap();
     let id = |n: u64| ObjectId(sum16(&n.to_le_bytes()));
     const COUNT: u64 = 1_000_000;
