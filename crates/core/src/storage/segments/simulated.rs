@@ -108,6 +108,8 @@ struct World {
     short: bool,
     /// 再读这么多次时，这一次读不出来。
     fail_read: Option<u64>,
+    /// 去不掉缓存（Windows、macOS 上就是这样）：落盘失败过的，读到的一直是缓存里的。
+    keeps_cache: bool,
     /// 落盘卡住，和有没有卡在那里的。
     hang: bool,
     hanging: bool,
@@ -187,6 +189,7 @@ impl Sim {
             skips: Vec::new(),
             short: false,
             fail_read: None,
+            keeps_cache: false,
             hang: false,
             hanging: false,
             random: Random(seed),
@@ -225,6 +228,10 @@ impl Sim {
     /// 从现在起第 `n` 次读（从 1 数）读不出来，只这一次。
     pub fn fail_read(&self, n: u64) {
         self.world().fail_read = Some(n);
+    }
+    /// 从现在起 `skip_cache` 什么也不做，断电、重新接入之后也是。
+    pub fn keep_cache(&self) {
+        self.world().keeps_cache = true;
     }
     /// 从现在起落盘都卡住，或者不再卡住。
     pub fn hang(&self, on: bool) {
@@ -306,6 +313,7 @@ impl Sim {
             o.next = w.next;
             o.capacity = w.capacity;
             o.stays = w.stays.clone();
+            o.keeps_cache = w.keeps_cache;
         }
         out
     }
@@ -341,6 +349,7 @@ impl Sim {
             o.durable_names = w.names.clone();
             o.next = w.next;
             o.stays = w.stays.clone();
+            o.keeps_cache = w.keeps_cache;
         }
         out
     }
@@ -601,6 +610,9 @@ impl SegmentFile for SimFile {
     /// 落盘失败过的，缓存丢掉之后读到的是盘上的。按整页丢，还没有落盘的不丢，和 Linux 上一样。
     fn skip_cache(&self, at: u64, len: u64) -> bool {
         let mut w = self.sim.world();
+        if w.keeps_cache {
+            return false;
+        }
         w.skips.push((at, at + len));
         let d = w.files.get_mut(&self.file).unwrap();
         let from = at as usize / PAGE * PAGE;

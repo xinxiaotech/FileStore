@@ -897,8 +897,11 @@ fn an_error_at_every_step_loses_nothing_confirmed() {
 /// 另外还有：几个段文件删不掉，混进一份拷贝里接着用过的段文件，盘上坏了一处，接入时一连断几次，有的地方这次读
 /// 不出来、以后又读得出来，段文件拿走了又放回来。
 fn ordeal(seed: u64) -> Result<(), String> {
+    ordeal_on(Sim::new(seed), seed)
+}
+
+fn ordeal_on(sim: Sim, seed: u64) -> Result<(), String> {
     let mut r = Random(seed ^ 0x5eed);
-    let sim = Sim::new(seed);
     if r.chance(20) {
         sim.short();
     }
@@ -1010,6 +1013,16 @@ fn ordeals(seeds: std::ops::Range<u64>) {
     in_parallel(seeds, ordeal);
 }
 
+/// 去不掉系统缓存的机器上。
+#[test]
+fn ordeals_where_the_cache_cannot_be_skipped() {
+    in_parallel(0..3000, |seed| {
+        let sim = Sim::new(seed);
+        sim.keep_cache();
+        ordeal_on(sim, seed)
+    });
+}
+
 /// 围着一个 object 做的一件事。
 #[derive(Clone, Copy, Debug)]
 enum Act {
@@ -1043,8 +1056,8 @@ const ACTS: [Act; 10] = [
 ];
 
 /// 第 `code` 种先后（按十进制的各位取），做完之后都核对。
-fn short_history(mut code: u64, len: u32) -> Result<(), String> {
-    let mut p = Play::new(Sim::new(1), 1);
+fn short_history(sim: Sim, mut code: u64, len: u32) -> Result<(), String> {
+    let mut p = Play::new(sim, 1);
     let opened = |p: &mut Play| {
         p.open().map_err(|e| format!("接入：{e}"))?;
         p.sim.no_fault();
@@ -1103,16 +1116,26 @@ fn short_history(mut code: u64, len: u32) -> Result<(), String> {
     p.finish()
 }
 
-/// 围着一个 object 的每一种这么长的历史，一种也不漏。`cargo test` 做四步的（一万种）；环境变量 `HISTORY` 可以
+/// 围着一个 object 的每一种这么长的历史，一种也不漏，去得掉、去不掉系统缓存的各做一遍。`cargo test` 做四步的（一万种）；环境变量 `HISTORY` 可以
 /// 定得更长。
 #[test]
 fn every_short_history_of_one_object_ends_right() {
     let len = std::env::var("HISTORY").map_or(4, |v| v.parse().unwrap());
     in_parallel(0..(ACTS.len() as u64).pow(len), |code| {
-        short_history(code, len).map_err(|e| {
-            let acts = (0..len).map(|i| ACTS[(code / 10_u64.pow(i) % 10) as usize]);
-            format!("{:?}：{e}", acts.collect::<Vec<_>>())
-        })
+        for keeps_cache in [false, true] {
+            let sim = Sim::new(1);
+            if keeps_cache {
+                sim.keep_cache();
+            }
+            short_history(sim, code, len).map_err(|e| {
+                let acts = (0..len).map(|i| ACTS[(code / 10_u64.pow(i) % 10) as usize]);
+                format!(
+                    "{:?}，去不掉缓存 {keeps_cache}：{e}",
+                    acts.collect::<Vec<_>>()
+                )
+            })?;
+        }
+        Ok(())
     });
 }
 
@@ -1128,7 +1151,14 @@ fn errors_kills_and_power_cuts_in_any_order_lose_nothing_confirmed() {
 fn a_long_random_run() {
     let number = |name: &str, or| std::env::var(name).map_or(or, |v| v.parse().unwrap());
     let from = number("ORDEALS_FROM", 1 << 32);
-    ordeals(from..from + number("ORDEALS", 200_000));
+    in_parallel(from..from + number("ORDEALS", 200_000), |seed| {
+        let sim = Sim::new(seed);
+        // 四分之一在去不掉系统缓存的机器上。
+        if seed.is_multiple_of(4) {
+            sim.keep_cache();
+        }
+        ordeal_on(sim, seed)
+    });
 }
 
 /// 盘只有这么大，每次读写都可能只做一部分：写不下的说写不下，别的都在；删掉一些、合并之后又写得下。

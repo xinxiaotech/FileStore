@@ -182,6 +182,23 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// 把 `from` 到 `to` 读到的原样再写一遍，落盘。返回做成了没有。
+///
+/// 用在去不掉系统缓存的地方：落盘失败过的，缓存里还读得到，再落盘也不报错，其实不会写下去。再写一遍之后，
+/// 落盘成功才算数。写的和读到的一样，所以中间断电只会和没有写过时一样。
+fn write_again(file: &dyn SegmentFile, from: u64, to: u64) -> bool {
+    let mut r = Reader::new(file, to);
+    let mut at = from;
+    while at < to {
+        let part = r.get(at, to - at).to_vec();
+        if r.error.is_some() || write_all(file, &part, at).is_err() {
+            return false;
+        }
+        at += part.len() as u64;
+    }
+    file.sync().is_ok()
+}
+
 /// 读一段得出的。
 #[derive(Debug, Default)]
 pub struct Scanned {
@@ -389,9 +406,7 @@ fn look(
             return Ok(None);
         }
         let last = len - UNIT;
-        if synced {
-            file.skip_cache(last, UNIT);
-        }
+        let mut fresh = synced && file.skip_cache(last, UNIT);
         let mut b = [0; UNIT as usize];
         read_exact(file, &mut b, last)?;
         let found = RecordHead::decode_end(last, &b);
@@ -403,7 +418,7 @@ fn look(
             return Ok(None);
         }
         if synced {
-            file.skip_cache(from, len - from);
+            fresh &= file.skip_cache(from, len - from);
         }
         let (rest, listed_in) = match end.directory {
             None => (UNIT, None),
@@ -412,10 +427,15 @@ fn look(
                 None => return Ok(None),
             },
         };
+        if end.continues && synced && !fresh {
+            // 更早的目录，上次接着写之前就这样核对过。
+            let from = if end.adjacent { from } else { last };
+            fresh = write_again(file, from, len);
+        }
         let ending = Ending {
             directory: end.directory,
             rest: (rest, last.max(rest)),
-            continues: end.continues && synced,
+            continues: end.continues && fresh,
         };
         Ok(Some((id, ending, listed_in)))
     };
@@ -613,16 +633,21 @@ fn read_through(
         .map_err(|e| classify(&e))?;
     // 上次可能只是进程没了，读到的还在缓存里：先落盘。落盘失败过的，缓存里的不作数，从设备上读。
     let synced = write && !seen.unsynced && file.sync().is_ok();
-    file.skip_cache(0, seen.len);
+    let fresh = file.skip_cache(0, seen.len);
     let mut r = Reader::new(&*file, seen.len);
     let part = Part {
         from: UNIT,
         to: seen.len / UNIT * UNIT,
         // 合并出来的，放进 `segment/` 时整个都已经落盘。
         settled: if seen.merged { u64::MAX } else { UNIT },
-        durable: synced || !write,
+        durable: synced && fresh || !write,
     };
     let mut scanned = scan(&mut r, &seen.id, &part);
+    let mut durable = synced && fresh;
+    if synced && !fresh && r.error.is_none() && write_again(&*file, scanned.settled, seen.len) {
+        durable = true;
+        scanned.unsure.clear();
+    }
     if part.to < seen.len {
         scanned.tail = match scanned.tail {
             (0, 0) => (part.to, seen.len),
@@ -663,7 +688,7 @@ fn read_through(
     // 合并出来的也不补：它放进 `segment/` 时整个落过盘，里面有不完好的就是坏了；补到一半断了电的话，这条
     // 目录自己就成了坏了的一处。它本来就有目录，没有读到多半只是这一次读不出来。
     let mut directory = None;
-    if synced && !seen.merged && seen.error.is_none() && scanned.bad.is_empty() {
+    if durable && !seen.merged && seen.error.is_none() && scanned.bad.is_empty() {
         let at = aligned(seen.len);
         let new = NewDirectory {
             location,
