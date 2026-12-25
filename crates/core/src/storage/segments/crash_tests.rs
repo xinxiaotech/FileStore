@@ -226,20 +226,21 @@ impl Play {
 
     /// 一起写几个，落在同一批里。
     fn write(&mut self, ids: &[u64]) -> Result<(), String> {
-        let mut waiting = Vec::new();
+        let mut waiting: Vec<(u64, u64, bool)> = Vec::new();
         let soft = self.model.soft(self.engine());
         for &n in ids {
-            let there = self.model.fates.get(&n) == Some(&Fate::There) && !self.unsure(n);
-            let again = waiting.iter().any(|(m, _)| *m == n);
+            let unsure = self.unsure(n);
+            let there = self.model.fates.get(&n) == Some(&Fate::There) && !unsure;
+            let again = waiting.iter().any(|(m, ..)| *m == n);
             match self.engine().enqueue(oid(n), &content(n)) {
-                Ok(t) if (!there || soft) && !again => waiting.push((n, t)),
+                Ok(t) if (!there || soft) && !again => waiting.push((n, t, unsure)),
                 // “已存在”就要真的在：以后都读得出来时也在。有不见了的段文件时，驱动看不出来。
                 Err(StorageError::AlreadyExists)
                     if there || again || !self.model.away.is_empty() => {}
                 r => return Err(format!("写 {n}（在：{there}）：{r:?}")),
             }
         }
-        for (n, ticket) in waiting {
+        for (n, ticket, unsure) in waiting {
             let r = self.engine().wait(ticket);
             let before = self.model.fates.get(&n).copied();
             if before.is_some() {
@@ -248,10 +249,10 @@ impl Play {
             match r {
                 Ok(()) => {
                     self.model.set(n, Fate::There);
-                    // 盘上不全时又写了一份的，以前那条也还在，以后用的可能是它：不算。
+                    // 盘上不全、说不准在不在时又写了一份的，以前那条也还在，以后用的可能是它：不算。
                     let first = matches!(before, None | Some(Fate::Gone));
                     if let Some(t) = &mut self.twin
-                        && (first || !soft)
+                        && (first || !soft && !unsure)
                     {
                         t.fresh.insert(n);
                     }
