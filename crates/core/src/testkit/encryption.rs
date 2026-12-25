@@ -980,7 +980,7 @@ fn the_sizes_told_are_those_of_the_files_on_the_location() {
     let here = layer.survey().unwrap().locations[&a].clone();
     assert_eq!(here.replica_bytes, there(&w));
     layer.delete(gone).unwrap();
-    let p = layer.pending_deletes().unwrap()[&a];
+    let p = layer.pending_deletes().unwrap()[&a].clone();
     let left = layer.survey().unwrap().locations[&a].replica_bytes;
     assert_eq!(p.unsized_count, 0);
     assert!(p.bytes > 0);
@@ -988,11 +988,11 @@ fn the_sizes_told_are_those_of_the_files_on_the_location() {
     // 停用之后重写：换下来的那份是加密的，记的是它的大小。
     encryption::set_encrypted(&layer, "a", false).unwrap();
     w.rewrite();
-    let p = layer.pending_deletes().unwrap()[&a];
+    let p = layer.pending_deletes().unwrap()[&a].clone();
     let left = layer.survey().unwrap().locations[&a].replica_bytes;
     assert_eq!(p.unsized_count, 0);
     assert_eq!(left + p.bytes, there(&w));
     layer.delete(kept).unwrap();
-    let p = layer.pending_deletes().unwrap()[&a];
+    let p = layer.pending_deletes().unwrap()[&a].clone();
     assert_eq!((p.unsized_count, p.bytes), (0, there(&w)));
 }

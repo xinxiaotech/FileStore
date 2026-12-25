@@ -554,7 +554,7 @@ export function RemoveDialog(p: { l: LocationInfo; pendingDeleteCount?: number; 
       )}
       {(p.pendingDeleteCount ?? 0) > 0 && (
         <Note kind="warn">
-          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 份旧数据等待删除（过了宽限期才真的删，一般几分钟）。删完这里会自动更新，到时再移除；不想等，关掉这个对话框，在详情里点“现在就删…”。
+          <b>现在还不能移除：</b>这里还有 {p.pendingDeleteCount!.toLocaleString()} 份旧数据等待删除{p.l.pendingDelete?.problem ? `，${p.l.pendingDelete.problem.text}。` : '（过了宽限期才真的删，一般几分钟）。删完这里会自动更新，到时再移除；不想等，关掉这个对话框，在详情里点“现在就删…”。'}
         </Note>
       )}
       <Field label="输入名称确认" value={typed} onChange={setTyped} placeholder={p.l.name} />

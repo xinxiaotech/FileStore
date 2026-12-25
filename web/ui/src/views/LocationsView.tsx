@@ -110,7 +110,7 @@ export function LocationsView(p: LocationsViewProps) {
                       <td data-label="空间">
                         <div>
                           <SpaceUse l={l} />
-                          {l.pendingDelete && <div className="muted" style={{ marginTop: 4 }}>{`另有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等待删除`}</div>}
+                          {l.pendingDelete && <div className="muted" style={{ marginTop: 4 }}>{`另有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等待删除${l.pendingDelete.problem ? '，有的删不掉' : ''}`}</div>}
                         </div>
                       </td>
                       <td className="num" data-label="唯一副本">{l.onlyCopyBytes > 0 ? size(l.onlyCopyBytes) : <span className="muted">0 B</span>}</td>

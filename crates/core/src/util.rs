@@ -19,6 +19,17 @@ pub(crate) fn parse_span(s: &str, unit: u64) -> Option<u64> {
     num.parse::<u64>().ok()?.checked_mul(unit)
 }
 
+/// 从 `at` 到 `now`（都是毫秒）过了多久，说法和网页界面一样：“不到 1 分钟”“3 小时”“2 天”。
+pub fn elapsed(at: u64, now: u64) -> String {
+    let minutes = now.saturating_sub(at) / 60_000;
+    match minutes {
+        0 => "不到 1 分钟".into(),
+        1..60 => format!("{minutes} 分钟"),
+        60..1440 => format!("{} 小时", minutes / 60),
+        _ => format!("{} 天", minutes / 1440),
+    }
+}
+
 /// 128 位随机数，用作各种 id。
 pub(crate) fn random16() -> [u8; 16] {
     let mut b = [0u8; 16];

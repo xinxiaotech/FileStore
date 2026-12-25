@@ -215,11 +215,26 @@ export const oldDiskWaiting: LocationInfo = {
   free: 465 * GiB,
 }
 
+const DELETE_WHY = '临时错误：没有找到这个 object，可能在读不出来的地方：段文件 00000012-5b1f0c7e9a3d2468.seg 打不开：Input/output error (os error 5)'
+
 /** 排空完成的旧盘：没有副本了，可以移除。 */
 const draining: PendingDelete = { count: 7_420, bytes: 53 * GiB, unsizedCount: 0, firstDueAt: NOW + 3 * 60_000, lastDueAt: NOW + 5 * 60_000 }
 
 /** 刚排空完的旧盘：搬走的副本还没有真正删除。 */
 export const oldDiskDeleting: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, free: 427 * GiB, pendingDelete: draining }
+
+/** 删不掉的：驱动说有一个文件读不出来。文字和后端给的一样。 */
+export const undeletable: PendingDelete = {
+  count: 36, bytes: 212 * MiB, unsizedCount: 0, firstDueAt: NOW - 3 * 3600_000, lastDueAt: NOW - 3 * 3600_000,
+  problem: {
+    since: NOW - 3 * 3600_000,
+    why: DELETE_WHY,
+    text: `有的删不掉，已经 3 小时：${DELETE_WHY}。把它说的文件或者盘弄好，之后自己会删掉；弄不好就先排空这个存储位置，再强制移除`,
+  },
+}
+
+/** 排空完了，有的旧数据删不掉：不强制的移除会一直等。 */
+export const oldDiskStuck: LocationInfo = { ...oldDiskDeleting, driver: 'local-segments', pendingDelete: undeletable }
 
 /** 删完了，可以移除。 */
 export const oldDiskDrained: LocationInfo = { ...oldDisk, progress: undefined, tasks: [], objectCount: 0, bytes: 0, onlyCopyBytes: 0, onlyCopyFileCount: 0, free: 480 * GiB }

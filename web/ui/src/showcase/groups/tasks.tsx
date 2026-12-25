@@ -1,3 +1,4 @@
+import { undeletable } from '../../fixtures/locations'
 import { useState } from 'react'
 import { NOW } from '../../fixtures/locations'
 import { periodicOff, periodicRunning, tasksBackend, tasksBackendQuarantined, tasksBoosted, tasksBusy, tasksChecking, tasksIdle, tasksLoss, tasksMerging, tasksNeverChecked, tasksPaused, tasksPausedCorruptOnly, tasksPausedLimited, tasksQueued, tasksRecovered, tasksRecoveredWaiting } from '../../fixtures/tasks'
@@ -24,6 +25,7 @@ export default {
   stories: [
     { id: 'task-busy', title: '有任务在跑', desc: '调和、排空有进度；两天前的检查发现 3 份损坏，已自动修复（隔离），另有一批读不到。被隔离的副本列在下面：一份已在别处补齐，一份等待补齐，一份要删除后才能在原处补（它只能放在那块盘上）。', el: <TasksStory data={tasksBusy} /> },
     { id: 'task-idle', title: '空闲', desc: '', el: <TasksStory data={tasksIdle} /> },
+    { id: 'task-delete-stuck', title: '有的旧数据删不掉', desc: '等待删除的表里写明原因、多久了、怎么办，别的照常删。', el: <TasksStory data={{ ...tasksIdle, pendingDeletes: [{ ...undeletable, locationId: 'old', location: '旧盘 sdb1', offline: false }] }} /> },
     { id: 'task-waiting', title: '有副本要等存储位置上线才能删', desc: '按在等哪个存储位置分开写：两类各多少、占着哪里、涉及哪些文件；上线之后自动删。没有在等的时不显示这张卡片。', el: <TasksStory data={{ ...tasksIdle, waiting: [waitingUsb] }} /> },
     { id: 'task-unread', title: '其他副本读不出来，先不删', desc: '多余或到期的副本，靠来确认的别的副本读不出来：不是在等谁上线，写出多少、读不出来的在哪里，请用户看看那些盘。', el: <TasksStory data={{ ...tasksIdle, unread: unreadSeagate }} /> },
     { id: 'task-unread-too-many', title: '读不出来的太多', desc: '记不下了：不再读那块盘来确认，说明白。', el: <TasksStory data={{ ...tasksIdle, unread: unreadTooMany }} /> },

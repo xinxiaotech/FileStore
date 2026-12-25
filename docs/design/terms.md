@@ -114,7 +114,8 @@
 | 整理 | compact | `maintain compact` | 把 tile 里零碎、被遮住的 slice 重写成新 object |
 | 回收 | reclaim，待删除表 `reclaim_queue` | `maintain reclaim` | 物理删除到期的待删除记录对应的文件 |
 | 淘汰 | evict | | 去掉到期的缓存副本的记录（所在的存储位置触到保留空间时没到期的也去掉），文件交给回收 |
-| 等待删除的旧数据 | `PendingDeletes`，字段 `pending_delete`（`count`、`bytes`、`unsized_count`、`first_due_at`、`last_due_at`） | 网页“旧数据等待删除” | 待删除表里要删的文件（不含进行中的写入和复制的登记），过了宽限期由回收删掉 |
+| 旧数据删不掉 | `DeleteProblem`，`DeleteProblem::text`，字段 `pending_delete.problem`（`text`、`why`、`since`） | 界面“有的删不掉” | 一个存储位置上接连删不成的：驱动说的原因、从什么时候起、可以做什么；命令行、网页、不能移除的原因里是同一句 |
+| 等待删除的旧数据 | `PendingDeletes`，字段 `pending_delete`（`count`、`bytes`、`unsized_count`、`first_due_at`、`last_due_at`、`problem`） | 网页“旧数据等待删除” | 待删除表里要删的文件（不含进行中的写入和复制的登记），过了宽限期由回收删掉 |
 | 孤儿 | orphan | | 不属于任何文件的 blob、没有被引用的 object；放它们的检查还没有设计 |
 | 现在就删 | `end_grace_now`，接口 `/api/reclaim/now` | `maintain reclaim --now` | 不等宽限期，把等着删除的都算到期，接着回收一次 |
 | 删副本前的核对 | 模块 `data/confirm` | | 还在用的 object 的一份副本被删之前，把剩下的副本读出来核对，确认完好的够保底份数才删 |

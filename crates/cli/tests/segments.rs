@@ -243,3 +243,44 @@ fn a_lost_metadata_database_is_recovered_from_a_segment_location() {
     assert!(out.contains("d1：就是给出的"), "{out}");
     assert_eq!(cat(&db, "/a"), noise(1, 50_000));
 }
+
+/// 段文件读不出来时删掉的：每次要求回收都说没有删成、是哪个文件；又读得出来之后删掉。
+#[cfg(unix)]
+#[test]
+fn reclaiming_says_which_file_keeps_old_data_from_being_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, disk) = (dir.path().join("fs.db"), dir.path().join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    create_fs(&db, &[]);
+    let path = format!("path={}", disk.display());
+    ok(&db, &add("s", "local-segments", &path));
+    put(&db, "/f", &noise(1, 100_000));
+    let (segment, away) = (segments(&disk).remove(0), dir.path().join("away"));
+    let name = segment.file_name().unwrap().to_str().unwrap().to_string();
+    std::fs::rename(&segment, &away).unwrap();
+    // 打不开，用什么用户运行都一样。
+    std::os::unix::fs::symlink(&segment, &segment).unwrap();
+    let now = ["maintain", "reclaim", "--now", "--yes"];
+    {
+        let (_server, addr) = serve(&db, &[]);
+        ok(&db, &["file", "rm", "/f"]);
+        // 歇着的也马上再试，不然说不出为什么。
+        for args in [&now[..], &now[..2], &now[..2]] {
+            let said = ok(&db, args);
+            assert!(said.contains("没有删成") && said.contains(&name), "{said}");
+        }
+        let (_, body) = http(&addr, "GET", "/api/locations", &[], b"");
+        let body = String::from_utf8(body).unwrap();
+        // 才几秒，还不算一直删不掉。
+        assert!(
+            body.contains(r#""problem":null},"pending_delete_count":1"#),
+            "{body}"
+        );
+    }
+    // 没有常驻进程时一样。
+    let said = ok(&db, &["maintain", "reclaim"]);
+    assert!(said.contains("没有删成") && said.contains(&name), "{said}");
+    std::fs::remove_file(&segment).unwrap();
+    std::fs::rename(&away, &segment).unwrap();
+    assert!(ok(&db, &["maintain", "reclaim"]).contains("已回收 1 个 object"));
+}

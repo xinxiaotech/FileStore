@@ -253,7 +253,7 @@ pub(crate) fn run_in_daemon(
     let s = {
         let (layer, report) = (layer.clone(), report.clone());
         tasks.start(events, kind, None, move |progress| {
-            let r = filestore_core::tasks::execute(&layer, kind, progress)?;
+            let r = filestore_core::tasks::execute_asked(&layer, kind, progress)?;
             *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
             Ok(r)
         })

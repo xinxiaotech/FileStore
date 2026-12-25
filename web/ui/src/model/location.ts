@@ -329,7 +329,7 @@ function writeBlockReason(l: LocationInfo): string | null {
         return l.namedBy?.length
           ? `已经排空，这里没有副本了。还有设置点名它（${l.namedBy.join('、')}），到放置策略页改掉它们之后可以移除。`
           : l.pendingDelete
-            ? `已经排空，这里没有副本了。还有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等着删除，删完之后可以移除。`
+            ? `已经排空，这里没有副本了。还有 ${l.pendingDelete.count.toLocaleString()} 份旧数据等着删除，${l.pendingDelete.problem ? '有的删不掉，原因见“等待删除的旧数据”' : '删完之后可以移除'}。`
             : '已经排空，这里没有副本了，可以移除。'
       }
   }
@@ -435,7 +435,9 @@ export function drainDone(l: LocationInfo): boolean {
 export function actionsOf(l: LocationInfo): LocationAction[] {
   const out: LocationAction[] = []
   if (l.desired === 'pending') return ['enable', 'remove']
-  if (drainDone(l)) return ['remove', 'cancel-drain']
+  // 有的一直删不掉：普通的移除会一直等，强制移除也要点得到。
+  const stuck = l.pendingDelete?.problem != null
+  if (drainDone(l)) return stuck ? ['remove', 'force-remove', 'cancel-drain'] : ['remove', 'cancel-drain']
   if (l.observed === 'needs-action') out.push('resolve')
   // 下线的，或者意外离线的（期望状态不变，排空中的也一样）：都可以上线，会自动上线的也不必等。
   if (l.desired === 'offline' || l.observed === 'offline') out.push('online')
@@ -444,7 +446,7 @@ export function actionsOf(l: LocationInfo): LocationAction[] {
   if (l.desired === 'drained') out.push('cancel-drain')
   else out.push('drain')
   if (l.desired !== 'offline') out.push('take-offline')
-  if ((l.desired === 'drained' || l.desired === 'offline') && l.objectCount === 0) out.push('remove')
+  if ((l.desired === 'drained' || l.desired === 'offline') && l.objectCount === 0) out.push('remove', ...(stuck ? (['force-remove'] as const) : []))
   else out.push('force-remove')
   return out
 }

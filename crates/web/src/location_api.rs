@@ -311,6 +311,19 @@ fn pending_json(p: &filestore_core::data::PendingDeletes) -> String {
         ("unsized_count", p.unsized_count.to_string()),
         ("first_due_at", p.first_due_ms.to_string()),
         ("last_due_at", p.last_due_ms.to_string()),
+        // 有的一直删不掉：给人看的一句（和命令行一样）、驱动说的原因、从什么时候起；没有是 null。
+        (
+            "problem",
+            p.problem.as_ref().map_or("null".into(), |x| {
+                use filestore_core::clock::{Clock as _, SystemClock};
+                let now = SystemClock.now().0;
+                json::object(&[
+                    ("text", json::string(&x.text(now))),
+                    ("why", json::string(&x.why)),
+                    ("since", x.since_ms.to_string()),
+                ])
+            }),
+        ),
     ])
 }
 

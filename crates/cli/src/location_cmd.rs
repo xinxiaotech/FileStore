@@ -361,6 +361,10 @@ pub(crate) fn show_location(
         o.pending_delete_count,
         o.quarantined_count,
     ));
+    let pending = crate::maintain_cmd::pending_lines(layer, meta, Some(rec.id))?;
+    if let Some(p) = pending.into_iter().find_map(|p| p.problem) {
+        lines.push(format!("等待删除的文件：{p}"));
+    }
     let named = meta
         .with(|c| policy_store::named_by(c, rec.id))
         .map_err(|e| e.to_string())?;

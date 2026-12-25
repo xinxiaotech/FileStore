@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::DataError;
 
 /// 元数据库的结构版本，记在 `user_version` 里。改了表结构、或者里面存的内容的写法就加一，从不减小。
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// 写在文件开头的 `application_id`：是 FileStore 的元数据库。别的程序的库版本号可能碰巧一样。
 const APPLICATION_ID: i64 = i64::from_be_bytes(*b"\0\0\0\0FSMD");
@@ -99,7 +99,10 @@ CREATE TABLE location(
     key_file_stale INTEGER NOT NULL DEFAULT 0,
     old_content INTEGER NOT NULL DEFAULT 0,
     old_bytes INTEGER,
-    merge_problem TEXT
+    merge_problem TEXT,
+    delete_problem TEXT,
+    delete_problem_since INTEGER,
+    delete_problem_again INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE master_key(
     key_id BLOB PRIMARY KEY,

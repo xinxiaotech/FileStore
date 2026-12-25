@@ -570,7 +570,11 @@ impl Report {
                 r.protected_note()
             ),
             Report::Reclaim(r) if r.held => format!("没有回收：{}", crate::recovery::HELD),
-            Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
+            Report::Reclaim(r) => format!(
+                "{cancelled}回收了 {} 个 object{}",
+                r.removed,
+                r.failed_note()
+            ),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
                 "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}{}",
@@ -1177,7 +1181,7 @@ impl Tasks {
         kind: Kind,
     ) -> Submitted {
         let layer = layer.clone();
-        self.start(events, kind, None, move |p| execute(&layer, kind, p))
+        self.start(events, kind, None, move |p| execute_asked(&layer, kind, p))
     }
 
     /// 继续修复一个存储位置：它没有暂停自动修复时拒绝。
@@ -1535,6 +1539,18 @@ pub fn paused_location(layer: &DataLayer, name: &str) -> Result<LocationId, Cont
     Ok(id)
 }
 
+/// 用户要求的一次 [`execute`]：没有删成、歇着的旧数据也马上再试。
+pub fn execute_asked(
+    layer: &DataLayer,
+    kind: Kind,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Report, DataError> {
+    if kind == Kind::Reclaim {
+        layer.retry_deletes();
+    }
+    execute(layer, kind, progress)
+}
+
 /// 执行一个任务：每处理一份之前调用 `progress(已处理的份数, 总数)`，它返回假时在下一个取消点停下。
 /// 做完（没有被取消）时再调用一次 `progress(总数, 总数)`，进度停在全部做完。
 pub fn execute(
@@ -1608,6 +1624,7 @@ mod tests {
             removed: 2,
             cancelled: false,
             held: false,
+            failed: Vec::new(),
         })));
         assert_eq!(tasks.running().len(), 1);
         let _again = tasks.begin(Kind::Check, Origin::Auto).unwrap();
@@ -1687,6 +1704,7 @@ mod tests {
             removed: 1,
             cancelled: false,
             held: false,
+            failed: Vec::new(),
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&some);
@@ -1694,6 +1712,7 @@ mod tests {
             removed: 0,
             cancelled: true,
             held: false,
+            failed: Vec::new(),
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&cancelled);
@@ -1785,6 +1804,7 @@ mod tests {
                 removed: n,
                 cancelled: false,
                 held: false,
+                failed: Vec::new(),
             }))
         })
     }
@@ -1946,6 +1966,7 @@ mod tests {
             removed: 2,
             cancelled: false,
             held: false,
+            failed: Vec::new(),
         }));
         tasks.begin(Kind::Reclaim, Origin::Manual).unwrap().end(&ok);
         // 常驻进程发起、什么也没改的不留，元数据库里也不留。

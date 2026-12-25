@@ -158,6 +158,8 @@ pub(crate) struct PendingLine {
     pub(crate) text: String,
     /// 现在读不到，要等它上线才删。
     pub(crate) offline: bool,
+    /// 一直删不掉的原因和可以做什么；已经写在 `text` 里。
+    pub(crate) problem: Option<String>,
     last_due_ms: u64,
 }
 
@@ -191,12 +193,15 @@ pub(crate) fn pending_lines(
                 0 => "已经到期".to_string(),
                 m => format!("最早约 {m} 分钟后到期"),
             };
+            let problem = p.problem.as_ref().map(|x| x.text(now));
             PendingLine {
                 text: format!(
-                    "{} 上 {} 份旧数据等待删除{size}，{when}",
+                    "{} 上 {} 份旧数据等待删除{size}，{when}{}",
                     names.show(*l),
-                    p.count
+                    p.count,
+                    problem.as_ref().map_or(String::new(), |t| format!("；{t}"))
                 ),
+                problem,
                 offline,
                 last_due_ms: p.last_due_ms,
             }
@@ -263,7 +268,7 @@ pub(crate) fn reclaim_line(r: filestore_core::data::ReclaimReport) -> String {
     if r.held {
         filestore_core::tasks::Report::Reclaim(r).message()
     } else {
-        format!("已回收 {} 个 object", r.removed)
+        format!("已回收 {} 个 object{}", r.removed, r.failed_note())
     }
 }
 

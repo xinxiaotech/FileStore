@@ -1,9 +1,11 @@
-//! 有一个段文件这次启动读不出来，之后又好了：经数据层一样不丢，删掉的不回来。
+//! 有一个段文件这次启动读不出来，之后又好了：经数据层一样不丢，删掉的不回来；删不掉的说明原因。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::encryption::{World, files};
 use super::merging::{SEGMENTS, world};
+use crate::clock::Clock as _;
 use crate::data::{BlobId, MergeAsk};
 use crate::locations;
 use crate::placement::DesiredState;
@@ -161,4 +163,57 @@ fn what_is_deleted_while_a_segment_is_unreadable_does_not_come_back() {
         assert!(!w.shows_plaintext("a"), "第 {k} 个：删掉的内容还在");
     }
     assert!(kept >= 3, "{kept}");
+}
+
+/// 一直删不掉的说明原因、从什么时候起；一次没有删成不说。别的照常删，又读得出来之后删掉，不再说。
+#[test]
+fn why_old_files_stay_is_told_until_they_can_be_deleted() {
+    let (mut w, all) = two_locations();
+    w.start();
+    let at = w.segments("a")[1].clone();
+    let file = at.file_name().unwrap().to_str().unwrap().to_string();
+    let cut = w.restart_without(at);
+    all.iter().for_each(|(id, _)| w.remove(*id));
+    let before = w.waiting();
+    let a = locations::by_name(&w.r().meta, "a").unwrap().id;
+    let problem = |w: &World| {
+        let all = w.r().layer.pending_deletes().unwrap();
+        all.get(&a).and_then(|p| p.problem.clone())
+    };
+    w.clock.advance(Duration::from_secs(3600));
+    let since = w.clock.now().0;
+    let r = w.r().layer.reclaim_with(&mut |_, _| true).unwrap();
+    let left = w.waiting();
+    assert!(r.removed > 0 && left > 0 && r.removed as u64 + left == before);
+    let failed = &r.failed[0];
+    assert_eq!((r.failed.len(), failed.count as u64), (1, left));
+    assert!(
+        failed.location == "a" && failed.why.contains(&file),
+        "{r:?}"
+    );
+    assert_eq!(problem(&w), None, "只有一次");
+    // 马上再来一次也不算“一直”。
+    w.r().layer.retry_deletes();
+    w.r().layer.reclaim().unwrap();
+    assert_eq!(problem(&w), None);
+    assert_eq!(w.reclaim(), 0);
+    let p = problem(&w).unwrap();
+    assert!(p.why.contains(&file), "{p:?}");
+    assert_eq!(p.since_ms, since);
+    let said = p.text(w.clock.now().0);
+    assert!(
+        said.contains("1 小时") && said.contains(&file) && said.contains("强制移除"),
+        "{said}"
+    );
+    // 移除时说的是同一句。
+    w.desire("a", DesiredState::Drained);
+    let e = locations::remove(&w.r().meta, "a", false);
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains(&p.why) && e.contains("强制移除"), "{e}");
+    // 重新启动之后还记得，从什么时候起也没有变。
+    w.start();
+    assert_eq!(problem(&w).unwrap(), p);
+    w.restart_with(cut);
+    assert_eq!(w.reclaim() as u64, left);
+    assert_eq!((w.waiting(), problem(&w)), (0, None));
 }
