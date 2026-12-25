@@ -246,6 +246,34 @@ fn a_segment_with_a_damaged_record_is_not_continued() {
     assert_there(&open(&sim), [3, 4, 5, 6, 8]);
 }
 
+/// 开头坏了、靠以前的目录认出来的那条，内容也坏了：有好的一份时用好的。
+#[test]
+fn a_record_known_from_an_old_directory_is_checked_too() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [6]);
+    // 报了错，其实写成了。
+    sim.fault_after(2, Fault::Done);
+    assert!(e.put(oid(5), &content(5)).is_err());
+    sim.no_fault();
+    fill(&e, [5, 3, 4]);
+    let (name, at) = place(&e, 5);
+    e.close(true);
+    drop(e);
+    // 接着写了一些，没有正常停下：末尾没有结尾，中间有以前的目录。
+    let e = open(&sim);
+    fill(&e, [8]);
+    assert_eq!(place(&e, 8).0, name);
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.damage(&name, at.start + UNIT - 1..at.start + UNIT + 1);
+    for _ in 0..2 {
+        let e = open(&sim);
+        assert_there(&e, [3, 4, 5, 6, 8]);
+        e.close(true);
+    }
+}
+
 /// 改名其实做成了，却报告出错：新的也在盘上，要算上它。
 #[test]
 fn a_merged_file_whose_rename_only_seemed_to_fail_is_not_forgotten() {

@@ -303,7 +303,14 @@ fn scan(r: &mut Reader, id: &SegmentId, part: &Part) -> Scanned {
         }
         out.entries.push(e);
     }
-    out.entries.extend(recovered);
+    for e in recovered {
+        // 开头坏了，内容也可能坏了：照样要认得出来。
+        let (at, len) = (e.offset() + UNIT, u64::from(e.value));
+        if !e.delete && (at + len > r.len || r.sum(at, len) != e.sum) {
+            out.bad.insert(e.at);
+        }
+        out.entries.push(e);
+    }
     out.entries.sort_unstable_by_key(|e| e.at);
     out
 }
