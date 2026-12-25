@@ -165,7 +165,8 @@ impl ObjectStore for LocalStore {
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
         self.root.guard_write()?;
-        match fs::remove_file(self.object_path(id)) {
+        let path = self.object_path(id);
+        match sys::patiently(|| fs::remove_file(&path)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.root.guard_root_present()?;
@@ -243,7 +244,8 @@ impl ObjectStore for LocalStore {
 impl LocalStore {
     fn read_object(&self, id: ObjectId, from_device: bool) -> Result<Vec<u8>, StorageError> {
         self.root.guard()?;
-        let mut f = match File::open(self.object_path(id)) {
+        let path = self.object_path(id);
+        let mut f = match sys::patiently(|| File::open(&path)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // 目录整个不见了是不可用，只是这个 object 不在才是不存在。
@@ -296,12 +298,11 @@ mod tests {
     fn a_bare_mount_point_is_never_written_to() {
         for link in ["hardlink", "rename"] {
             let t = tempfile::tempdir().unwrap();
-            let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
-            fs::create_dir(&root).unwrap();
+            let root = t.path().join("mnt");
+            let plug = crate::testkit::plug::Plug::new(&root);
             let s = open(&root, &[("link", link)]).unwrap();
             s.init(lid(1)).unwrap();
-            fs::rename(&root, &disk).unwrap();
-            fs::create_dir(&root).unwrap();
+            plug.leave_bare();
             assert_eq!(s.put(oid(1), b"x"), Err(StorageError::Unavailable));
             assert_eq!(
                 s.put_snapshot("fs-a.db", &mut &b"x"[..], 1),

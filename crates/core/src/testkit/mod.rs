@@ -16,6 +16,7 @@ pub mod multi_location;
 pub mod naming;
 pub mod object_store;
 mod periodic;
+pub mod plug;
 mod quarantine;
 mod read_order;
 mod recovered_keys;

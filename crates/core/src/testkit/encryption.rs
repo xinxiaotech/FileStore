@@ -127,7 +127,11 @@ impl World {
 
     pub fn add_with(&mut self, name: &str, driver: &str, encrypt: bool) -> LocationId {
         let path = self.location_dir(name);
-        std::fs::create_dir_all(&path).unwrap();
+        // 段文件的会在用着的时候拔下来。
+        match driver == super::merging::SEGMENTS && !path.exists() {
+            true => drop(super::plug::Plug::new(&path)),
+            false => std::fs::create_dir_all(&path).unwrap(),
+        }
         let config = Config::new().with("path", path.to_str().unwrap());
         let rec = locations::add_with(
             &self.r().meta,

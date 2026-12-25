@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
 
 use super::super::root::classify;
 use super::super::{ObjectId, StorageError};
@@ -502,13 +503,13 @@ impl Engine {
         Ok(())
     }
 
-    /// 写坏了的段文件里还没有过写成的：整个删掉。
+    /// 写坏了的段文件里还没有过写成的：整个删掉。这里还打开着它，名字可能要等关掉了才没有：那样就留给 [`Self::tidy`]。
     fn remove_if_empty(&self, w: &Writer) -> bool {
         let Some(a) = w.active.as_ref().filter(|a| a.entries.is_empty()) else {
             return false;
         };
         let path = format!("{SEGMENT}/{}", a.id.file_name());
-        self.files.remove(&path).is_ok() && self.files.sync_dir().is_ok()
+        self.unlink_once(&path).is_ok() && self.files.sync_dir().is_ok()
     }
 
     /// 有没有 [`Self::flush`] 要做的。
@@ -588,7 +589,10 @@ impl Engine {
     }
 
     /// 删掉整个用不着的段文件，不用抄，盘满了也做得了。返回腾出多少。
+    ///
+    /// 删了、名字还在的（见 [`Files::is_gone`]）不算删掉，以后再来；一直去不掉的才报错。
     pub fn tidy(&self) -> Result<u64, StorageError> {
+        let _one = self.tidying.lock().unwrap();
         let mut freed = 0;
         loop {
             let gone = {
@@ -609,9 +613,14 @@ impl Engine {
             let mut removed = HashSet::new();
             let mut error = None;
             for g in &gone {
-                match self.files.remove(&super::index::path(&g.name)) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => error = Some(e),
-                    _ => drop(removed.insert(g.id)),
+                match self.unlink(&super::index::path(&g.name)) {
+                    Ok(true) => drop(removed.insert(g.id)),
+                    Ok(false) => {
+                        if let Some(e) = self.still_busy(g.id) {
+                            error = Some(e);
+                        }
+                    }
+                    Err(e) => error = Some(classify(&e)),
                 }
             }
             if !removed.is_empty() {
@@ -623,12 +632,27 @@ impl Engine {
                     .sum::<u64>();
             }
             match error {
-                Some(e) => return Err(classify(&e)),
+                Some(e) => return Err(e),
                 // 说到它们的删除记录不用留了，可能又有整个用不着的。
                 None if removed.is_empty() => return Ok(freed),
                 None => {}
             }
         }
+    }
+
+    /// 段文件 `id` 删了，名字还在。去不掉太久的话，返回要报的错误。
+    fn still_busy(&self, id: SegmentId) -> Option<StorageError> {
+        /// 杀毒、索引、备份软件多半用不了这么久。
+        const PASSES: Duration = Duration::from_secs(60);
+        let mut s = self.lock();
+        let g = s.index.gone.iter_mut().find(|g| g.id == id)?;
+        let since = *g.busy.get_or_insert_with(Instant::now);
+        (since.elapsed() > PASSES).then(|| {
+            StorageError::Transient(format!(
+                "旧的段文件 {} 删不掉：别的程序占着它，或者没有权限",
+                g.name
+            ))
+        })
     }
 
     /// 关掉。返回之后谁也不再动盘，等着写的都有了结果：上层接着就放开锁，别的程序可能马上接手。

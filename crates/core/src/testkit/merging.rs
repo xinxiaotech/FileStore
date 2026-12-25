@@ -9,6 +9,7 @@ use proptest::prelude::*;
 
 use super::encryption::{PLAINTEXT, World, confirm, content, files};
 use super::merge_rounds::{Shim, shimmed};
+use super::plug::Plug;
 use crate::benchmark;
 use crate::data::{BlobId, MergeAsk, MergeReport};
 use crate::encryption;
@@ -98,18 +99,18 @@ impl World {
         self.replug_after(name, |_| {});
     }
 
-    /// 同上，拔下来的时候对目录做些什么。
+    /// 同上，拔下来的时候对盘上的目录做些什么。
     pub fn replug_after(&self, name: &str, change: impl FnOnce(&std::path::Path)) {
-        let (dir, away) = (self.location_dir(name), self.location_dir("away"));
+        let plug = Plug::of(&self.location_dir(name));
         let online = || {
             self.r()
                 .live
                 .bring_online(&self.r().layer, &self.drivers, name)
         };
-        std::fs::rename(&dir, &away).unwrap();
+        plug.pull();
         assert!(online().is_err());
-        change(&away);
-        std::fs::rename(&away, &dir).unwrap();
+        change(&plug.disk);
+        plug.insert();
         online().unwrap();
     }
 

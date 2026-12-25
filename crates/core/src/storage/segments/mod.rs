@@ -141,6 +141,8 @@ struct Engine {
     stopping: AtomicBool,
     /// 从设备上读时，已经从系统缓存里去掉、还没有读过的一段。
     dropped: Mutex<Option<Dropped>>,
+    /// 一次只有一处在删用不着的段文件：两处删同一个，后来的那处在 Windows 上得到的是“拒绝访问”，不是“不存在”。
+    tidying: Mutex<()>,
     /// `spare` 不在，有空间了再建。
     spare_missing: AtomicBool,
     /// 正在做的合并已经写了多少：做完、旧的删掉之后还回来。
@@ -180,6 +182,7 @@ impl Engine {
             }),
             changed: Condvar::new(),
             merging: Mutex::new(None),
+            tidying: Mutex::new(()),
             dropped: Mutex::new(None),
             copied: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
@@ -203,8 +206,8 @@ impl Engine {
     /// 读出一个 object 的内容。不核对内容的校验和，记录的开头坏了也照样给出内容：上层本来就要核对，对得上
     /// 就能用，对不上就当作这份副本坏了，从别处补回来。只有设备真的读不出来才报错。
     fn get(&self, id: ObjectId, from_device: bool) -> Result<Vec<u8>, StorageError> {
-        let mut missing = String::new();
-        // 查到之后、打开之前，合并可能把它搬走了：再查一次。
+        let mut last = None;
+        // 查到之后、打开之前，合并可能把它搬走了：再查一次。旧的正在删时，Windows 上是拒绝打开。
         for _ in 0..5 {
             let (place, name, synced) = {
                 let s = self.lock();
@@ -216,8 +219,8 @@ impl Engine {
             };
             let file = match self.files.open(&name, false) {
                 Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing = name;
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound || self.files.is_passing(&e) => {
+                    last = Some((name, e));
                     continue;
                 }
                 Err(e) => return Err(classify(&e)),
@@ -236,7 +239,11 @@ impl Engine {
             data.drain(..read.min(UNIT as usize));
             return Ok(data);
         }
-        Err(StorageError::Transient(format!("{missing} 不见了")))
+        let (name, e) = last.expect("没有打开过");
+        Err(match e.kind() {
+            std::io::ErrorKind::NotFound => StorageError::Transient(format!("{name} 不见了")),
+            _ => classify(&e),
+        })
     }
 
     /// 之后读 `from` 到 `to` 来自设备。一次多去掉一段：接着读后面的时候不再去掉，不然预读进来的都白读，
@@ -353,9 +360,35 @@ impl Engine {
         }
     }
 
+    /// 删一次 `name`。名字还在也算出错。
+    fn unlink_once(&self, name: &str) -> std::io::Result<()> {
+        use std::io::ErrorKind::{NotFound, ResourceBusy};
+        match self.files.remove(name) {
+            Err(e) if e.kind() != NotFound => return Err(e),
+            _ => {}
+        }
+        // 做成了，名字也可能还在；关上闸之后没有真的去删。
+        match self.files.is_gone(name)? {
+            true => Ok(()),
+            false => Err(ResourceBusy.into()),
+        }
+    }
+
+    /// 删掉 `name`；返回名字是不是真的没有了。别处还占着它时等一小会儿，还占着就返回假，以后再来。
+    fn unlink(&self, name: &str) -> std::io::Result<bool> {
+        let passing = |e: &std::io::Error| {
+            e.kind() == std::io::ErrorKind::ResourceBusy || self.files.is_passing(e)
+        };
+        let pause = |d| self.files.pause(d);
+        match super::sys::patiently_if(passing, pause, || self.unlink_once(name)) {
+            Err(e) if passing(&e) => Ok(false),
+            r => r.map(|()| true),
+        }
+    }
+
     /// 让出占着的空间；已经让出过时返回假。
     fn release_spare(&self) -> bool {
         let there = !self.spare_missing.swap(true, Ordering::Relaxed);
-        there && self.files.remove(&spare()).is_ok()
+        there && self.unlink(&spare()).unwrap_or(false)
     }
 }

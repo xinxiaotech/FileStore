@@ -4,6 +4,7 @@
 use std::fs::{DirBuilder, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 pub trait Private {
     fn private(&mut self) -> &mut Self;
@@ -43,6 +44,33 @@ pub fn device_of(meta: &Metadata) -> u64 {
 #[cfg(not(unix))]
 pub fn device_of(_: &Metadata) -> u64 {
     0
+}
+
+/// Windows 上拒绝了、多半过一会儿就行的：文件正被删掉（名字要到都关掉了才没有），或者被别的程序（杀毒、索引、
+/// 备份）占着。正被删掉的和真的没有权限是同一个错误，分不开，所以只等一会儿，见 [`patiently`]。
+pub fn is_passing(e: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED，ERROR_SHARING_VIOLATION，ERROR_LOCK_VIOLATION，ERROR_DELETE_PENDING
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 303))
+}
+
+/// 做 `op`，碰到 `passing` 说会过去的错误时等一会儿（用 `pause`）再做，一共不到十分之一秒。
+pub fn patiently_if<T>(
+    passing: impl Fn(&io::Error) -> bool,
+    pause: impl Fn(Duration),
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    for wait in [1, 5, 20, 60] {
+        match op() {
+            Err(e) if passing(&e) => pause(Duration::from_millis(wait)),
+            r => return r,
+        }
+    }
+    op()
+}
+
+/// 同上，会过去的是 [`is_passing`] 说的那些；别的系统上就是做一次。
+pub fn patiently<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    patiently_if(is_passing, std::thread::sleep, op)
 }
 
 /// 是不是本进程（或整个系统）打开的文件太多、内存不够：说明不了存储位置有问题。

@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use super::super::StorageError;
 use super::super::root::Root;
@@ -21,7 +22,17 @@ pub trait Files: Send + Sync {
     /// `segment/` 里全部文件的名字，不带目录。
     fn list(&self) -> io::Result<Vec<String>>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// 做成了名字也可能还在，见 [`Self::is_gone`]。
     fn remove(&self, name: &str) -> io::Result<()>;
+    /// 名字是不是真的没有了。Windows 上删掉一个别处还打开着的文件，有的文件系统要等都关掉了才去掉它的名字：在那
+    /// 之前打不开、不能再建同名的，这时断电它还在。
+    fn is_gone(&self, name: &str) -> io::Result<bool>;
+    /// 这样的错误多半过一会儿就没有了：文件正被别人删掉，或者被别的程序占着。
+    fn is_passing(&self, e: &io::Error) -> bool;
+    /// 等一会儿再试。
+    fn pause(&self, how_long: Duration) {
+        std::thread::sleep(how_long);
+    }
     /// 把 `segment/` 目录落盘。
     fn sync_dir(&self) -> io::Result<()>;
     /// 可用空间。
@@ -129,23 +140,38 @@ impl Gated {
     }
 }
 
+impl Gated {
+    fn patiently<T>(&self, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        sys::patiently_if(|e| self.files.is_passing(e), |d| self.files.pause(d), op)
+    }
+}
+
 impl Files for Gated {
     fn create(&self, name: &str) -> io::Result<Arc<dyn SegmentFile>> {
-        let file = self.gate.step(|| self.files.create(name))?;
+        let file = self.patiently(|| self.gate.step(|| self.files.create(name)))?;
         Ok(self.file(file))
     }
     fn open(&self, name: &str, write: bool) -> io::Result<Arc<dyn SegmentFile>> {
-        let file = self.files.open(name, write)?;
+        let file = self.patiently(|| self.files.open(name, write))?;
         Ok(if write { self.file(file) } else { file })
     }
     fn list(&self) -> io::Result<Vec<String>> {
         self.files.list()
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.gate.step(|| self.files.rename(from, to))
+        self.patiently(|| self.gate.step(|| self.files.rename(from, to)))
     }
     fn remove(&self, name: &str) -> io::Result<()> {
         self.gate.step(|| self.files.remove(name))
+    }
+    fn is_gone(&self, name: &str) -> io::Result<bool> {
+        self.files.is_gone(name)
+    }
+    fn is_passing(&self, e: &io::Error) -> bool {
+        self.files.is_passing(e)
+    }
+    fn pause(&self, how_long: Duration) {
+        self.files.pause(how_long);
     }
     fn sync_dir(&self) -> io::Result<()> {
         self.gate.step(|| self.files.sync_dir())
@@ -223,11 +249,32 @@ impl Files for Disk {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        std::fs::rename(self.0.path().join(from), self.0.path().join(to))
+        let to = self.0.path().join(to);
+        std::fs::rename(self.0.path().join(from), &to)?;
+        // 那里目录没有办法落盘：把改了名的文件再落一次盘，旧的才能删。
+        if cfg!(windows) {
+            let file = sys::patiently(|| OpenOptions::new().write(true).open(&to))?;
+            file.sync_all()?;
+        }
+        Ok(())
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
         std::fs::remove_file(self.0.path().join(name))
+    }
+
+    fn is_gone(&self, name: &str) -> io::Result<bool> {
+        match self.0.path().join(name).symlink_metadata() {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            // 正在删掉的，问它也被拒绝。
+            Err(e) if sys::is_passing(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_passing(&self, e: &io::Error) -> bool {
+        sys::is_passing(e)
     }
 
     fn sync_dir(&self) -> io::Result<()> {

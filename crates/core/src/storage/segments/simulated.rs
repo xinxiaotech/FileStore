@@ -108,6 +108,13 @@ struct World {
     short: bool,
     /// 再读这么多次时，这一次读不出来。
     fail_read: Option<u64>,
+    /// 像 Windows 上不肯立刻去掉名字的文件系统那样删文件：删到一半、或者还有打开着的时候，名字还在，打开它、再删
+    /// 它都被拒绝；都关掉了才没有。
+    lingers: bool,
+    /// 删了、名字还在的。
+    doomed: BTreeSet<String>,
+    /// 每个文件打开着几处。
+    handles: BTreeMap<u64, usize>,
     /// 去不掉缓存（Windows、macOS 上就是这样）：落盘失败过的，读到的一直是缓存里的。
     keeps_cache: bool,
     /// 落盘卡住，和有没有卡在那里的。
@@ -122,6 +129,18 @@ pub struct Sim(Arc<Mutex<World>>);
 struct SimFile {
     sim: Sim,
     file: u64,
+}
+
+impl Drop for SimFile {
+    fn drop(&mut self) {
+        let mut w = self.sim.world();
+        let left = w.handles.get_mut(&self.file).expect("打开着");
+        *left -= 1;
+        if *left == 0 {
+            w.handles.remove(&self.file);
+            w.finish_removals();
+        }
+    }
 }
 
 fn off() -> io::Error {
@@ -148,6 +167,27 @@ impl World {
     fn ended(&self, fault: Option<Fault>) -> io::Result<()> {
         self.alive()?;
         fault.map_or(Ok(()), |f| Err(failure(f)))
+    }
+
+    fn handle(&mut self, sim: &Sim, file: u64) -> Arc<dyn SegmentFile> {
+        *self.handles.entry(file).or_default() += 1;
+        let sim = sim.clone();
+        Arc::new(SimFile { sim, file })
+    }
+
+    /// 删了的里面，已经没有打开着的，名字去掉。
+    fn finish_removals(&mut self) {
+        for name in std::mem::take(&mut self.doomed) {
+            match self.names.get(&name) {
+                Some(file) if self.handles.contains_key(file) => drop(self.doomed.insert(name)),
+                Some(_) => {
+                    let c = NameChange::Remove(name);
+                    apply(&mut self.names, &c);
+                    self.pending_names.push(c);
+                }
+                None => {}
+            }
+        }
     }
 
     fn used(&self) -> u64 {
@@ -189,6 +229,9 @@ impl Sim {
             skips: Vec::new(),
             short: false,
             fail_read: None,
+            lingers: false,
+            doomed: BTreeSet::new(),
+            handles: BTreeMap::new(),
             keeps_cache: false,
             hang: false,
             hanging: false,
@@ -232,6 +275,10 @@ impl Sim {
     /// 从现在起 `skip_cache` 什么也不做，断电、重新接入之后也是。
     pub fn keep_cache(&self) {
         self.world().keeps_cache = true;
+    }
+    /// 从现在起删文件像 Windows 上那样，断电、重新接入之后也是。
+    pub fn linger(&self) {
+        self.world().lingers = true;
     }
     /// 从现在起落盘都卡住，或者不再卡住。
     pub fn hang(&self, on: bool) {
@@ -314,6 +361,7 @@ impl Sim {
             o.capacity = w.capacity;
             o.stays = w.stays.clone();
             o.keeps_cache = w.keeps_cache;
+            o.lingers = w.lingers;
         }
         out
     }
@@ -350,6 +398,7 @@ impl Sim {
             o.next = w.next;
             o.stays = w.stays.clone();
             o.keeps_cache = w.keeps_cache;
+            o.lingers = w.lingers;
         }
         out
     }
@@ -431,6 +480,9 @@ impl Sim {
 impl Files for Sim {
     fn create(&self, name: &str) -> io::Result<Arc<dyn SegmentFile>> {
         let mut w = self.world();
+        if w.doomed.contains(name) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if w.names.contains_key(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -445,20 +497,17 @@ impl Files for Sim {
         apply(&mut w.names, &c);
         w.pending_names.push(c);
         w.ended(fault)?;
-        Ok(Arc::new(SimFile {
-            sim: self.clone(),
-            file,
-        }))
+        Ok(w.handle(self, file))
     }
 
     fn open(&self, name: &str, _write: bool) -> io::Result<Arc<dyn SegmentFile>> {
-        let w = self.world();
+        let mut w = self.world();
         w.alive()?;
         let file = *w.names.get(name).ok_or(io::ErrorKind::NotFound)?;
-        Ok(Arc::new(SimFile {
-            sim: self.clone(),
-            file,
-        }))
+        if w.doomed.contains(name) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(w.handle(self, file))
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
@@ -488,17 +537,41 @@ impl Files for Sim {
         if !w.names.contains_key(name) {
             return Err(io::ErrorKind::NotFound.into());
         }
-        if w.stays.contains(name) {
+        if w.stays.contains(name) || w.doomed.contains(name) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let fault = w.step()?;
         if let Some(f) = fault.filter(|_| !Fault::done(fault)) {
             return Err(failure(f));
         }
+        if w.lingers {
+            w.doomed.insert(name.into());
+            let ended = w.ended(fault);
+            drop(w);
+            // 标成要删和真的没有之间，别处看得见。
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            self.world().finish_removals();
+            return ended;
+        }
         let c = NameChange::Remove(name.into());
         apply(&mut w.names, &c);
         w.pending_names.push(c);
         w.ended(fault)
+    }
+
+    fn is_gone(&self, name: &str) -> io::Result<bool> {
+        let w = self.world();
+        w.alive()?;
+        Ok(!w.names.contains_key(name))
+    }
+
+    /// 模拟的盘上什么都快得多。
+    fn pause(&self, how_long: std::time::Duration) {
+        std::thread::sleep(how_long / 100);
+    }
+
+    fn is_passing(&self, e: &io::Error) -> bool {
+        self.world().lingers && e.kind() == io::ErrorKind::PermissionDenied
     }
 
     fn sync_dir(&self) -> io::Result<()> {
