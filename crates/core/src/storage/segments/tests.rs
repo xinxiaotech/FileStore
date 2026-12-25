@@ -2204,6 +2204,31 @@ fn a_location_copied_without_its_empty_directories_can_merge() {
         .for_each(|n| assert_eq!(s.get(oid(n)).unwrap(), content(n)));
 }
 
+/// 换成了别的存储位置的盘时，原来的段文件在那里找不到，不是删掉了：不说删除已经落盘，盘回来之后它们不会冒出来。
+#[test]
+fn files_missing_on_another_disk_are_not_taken_as_removed() {
+    let t = tempfile::tempdir().unwrap();
+    let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
+    std::fs::create_dir(&root).unwrap();
+    let s = store(&root, small());
+    s.init(LOCATION).unwrap();
+    (0..8).for_each(|n| s.put(oid(n), &content(n)).unwrap());
+    std::fs::rename(&root, &disk).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let o = store(&root, small());
+    o.init(LocationId([9; 16])).unwrap();
+    o.close().unwrap();
+    (0..8).for_each(|n| s.delete(oid(n)).unwrap());
+    assert!(s.settle_deletes().is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&disk, &root).unwrap();
+    s.settle_deletes().unwrap();
+    s.close().unwrap();
+    let s = store(&root, small());
+    s.claim(LOCATION).unwrap();
+    (0..8).for_each(|n| assert_eq!(s.get(oid(n)), Err(StorageError::NotFound)));
+}
+
 /// 接入时有一次读不出来，过几步又断电（或者盘满了）：盘上什么也没有坏，再接入时每个段文件都读得懂。
 #[test]
 fn one_failed_read_and_a_power_cut_while_opening_spoil_nothing() {
@@ -2310,6 +2335,60 @@ fn nobody_writes_after_close_returns() {
         assert_there(&open(&sim.power_cut(Unsynced::Lost, seed)), stored);
         Ok(())
     });
+}
+
+/// 合并完了，旧的段文件却删不掉：里面的旧内容还在盘上，不能说没有了。
+#[test]
+fn a_file_that_cannot_be_removed_may_still_hold_old_content() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, 0..6);
+    (0..3).for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+    e.flush().unwrap();
+    sim.cannot_remove(sim.segments());
+    for _ in 0..10 {
+        let _ = e.merge_step(1 << 20, MergeUrgency::All);
+    }
+    {
+        // 别的都做完了，只差删掉它。
+        let index = &e.lock().index;
+        let dead = index.segments.values().map(|s| index.dead_content(s));
+        assert_eq!((dead.sum::<u64>(), index.gone.is_empty()), (0, false));
+        assert!(!index.uncertain());
+    }
+    assert_eq!(e.residue(u64::MAX, || true), Residue::Possible);
+    sim.cannot_remove([]);
+    merge_all(&e, MergeUrgency::All);
+    assert_eq!(e.residue(u64::MAX, || true), Residue::None);
+}
+
+/// 最后一批里的一个，接入时内容读不出来，算没有写完；这次又写了一份，再删掉。过后原来那一份又读得出来：也删掉
+/// 了，不会冒出来。
+#[test]
+fn deleting_covers_a_record_that_looked_unfinished() {
+    let sim = Sim::new(1);
+    let e = open(&sim);
+    fill(&e, [3]);
+    // 开头和末尾不在同一块里：末尾那一块读不出来时，仍然认得出是谁。
+    let long = vec![7; 5000];
+    e.put(oid(5), &long).unwrap();
+    let name = place(&e, 5).0;
+    let end = sim.read(&name).len() as u64;
+    // 没有正常停下：接入时从头读，最后一批里的不完好算没有写完。
+    drop(e);
+    let sim = sim.restarted();
+    sim.make_unreadable(&name, end - 100..end);
+    let e = open(&sim);
+    assert!(e.get(oid(5), false).is_err());
+    e.put(oid(5), &long).unwrap();
+    e.delete(oid(5)).unwrap();
+    e.flush().unwrap();
+    drop(e);
+    let sim = sim.power_cut(Unsynced::Lost, 1);
+    sim.heal();
+    let e = open(&sim);
+    assert_there(&e, [3]);
+    assert_gone(&e, [5]);
 }
 
 /// 目录里有什么，一层层的，不管内容。
