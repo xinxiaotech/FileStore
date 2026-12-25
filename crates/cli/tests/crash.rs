@@ -77,20 +77,14 @@ fn killing_the_server_during_uploads_never_loses_acknowledged_files() {
     );
     // 存储位置在临时目录里：不保留空间，测试不取决于机器上还剩多少空间。
     assert!(cli(&db, &["fs", "set", "--reserve", "0"]).status.success());
-    for d in ["d1", "d2"] {
+    // 两种本地目录各一个。
+    for (d, driver) in [("d1", "local-dir"), ("d2", "local-segments")] {
         let p = format!("path={}", dir.path().join(d).display());
         assert!(
             cli(
                 &db,
                 &[
-                    "location",
-                    "add",
-                    "--enable",
-                    d,
-                    "--driver",
-                    "local-dir",
-                    "-c",
-                    &p
+                    "location", "add", "--enable", d, "--driver", driver, "-c", &p
                 ]
             )
             .status

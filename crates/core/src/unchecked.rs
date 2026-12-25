@@ -87,6 +87,7 @@ pub(crate) fn mark(c: &Connection, loc: LocationId) -> Result<(), DataError> {
         since_ms: crate::util::now_ms(),
         read_at_ms: None,
     };
+    crate::data::merge::suspect_old_content(c, loc)?;
     set_param(c, &key(loc), Some(&u.encode()))
 }
 

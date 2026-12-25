@@ -77,10 +77,19 @@
 | 启用（驱动） | enable，状态 `enabled` | `driver enable`、`driver disable` | 用户同意在这台机器上运行这个外部驱动，记在本机配置里；和存储位置的期望状态“启用”是两回事 |
 | 指纹（驱动） | fingerprint | | 驱动目录里全部文件一起算出的 SHA-256，启用时记下，每次启动前核对 |
 | 租约文件（rclone 驱动） | lease，文件 `.lease` | | 存储位置里的一个小文件，记着哪个程序正在用它、到什么时候；和待删除表的租约是两回事 |
-| 段文件驱动 | segment file driver，驱动名 `local-segments` | 界面上写“本地目录（合成大文件）” | 把 object 全部接着写进少数几个大文件的本地驱动；和一个 object 一个文件的本地目录驱动并存 |
+| 段文件驱动 | segment file driver，驱动名 `local-segments` | 界面上写“本地目录（合成大文件，试验性）” | 把 object 全部接着写进少数几个大文件的本地驱动；和一个 object 一个文件的本地目录驱动并存 |
 | 段文件 | segment，目录 `segment/`，扩展名 `.seg` | 界面上写“大文件” | 段文件驱动放 object 的文件 |
-| 合并（段文件） | merge | 按钮“现在就合并” | 把几个段文件里还在用的 object 抄进新的，删掉旧的，腾出空间；和“整理”（重写零碎的 slice）是两回事 |
-| 删掉了、还占着 | `reclaimable`（`Stat` 的字段） | | object 已经删掉、它在段文件里占的地方还没有腾出来 |
+| 合并（段文件） | merge，任务种类 `merge`，模块 `data/merge`，接口 `/api/location/merge` | `maintain merge`，按钮“现在就合并” | 把几个段文件里还在用的 object 抄进新的，删掉旧的，腾出空间；和“整理”（重写零碎的 slice）是两回事 |
+| 删除记录 | delete record，`Kind::Delete` | | 段文件里没有内容的一条，说明哪个段文件里的哪一条 object 记录删掉了 |
+| 目录记录 | directory record，`Kind::Directory`，类型 `Directory` | | 段文件末尾的一条，列出里面全部的 object 和删除记录 |
+| 记录号 | record number，`seq` | | 段文件里每条 object 记录一个的 64 位数，每次接入从随机数开始，合并时不变；删除记录靠它认准一条 |
+| 结尾 | end record，`Kind::End`，类型 `End` | | 段文件最后的 64 字节，指出最近的目录记录在哪里、是不是正常停下的 |
+| 合并一步 | `merge_step`，`MergeStep`、`MergeUrgency` | | 段文件驱动合并的单位：上层给出最多抄多少、有多急，返回做了多少、还剩多少 |
+| 合并的情形 | `MergeCase`，`MergeState::text`，接口里 `merge.case`、`merge.text`（加密的接口里 `old_content.merge`） | 见界面 | 删掉了、还占着的现在为什么不腾、什么时候腾；命令行、网页、错误里是同一句 |
+| 删掉了、还占着 | `reclaimable`（`Stat` 的字段，接口同名） | | object 已经删掉、它在段文件里占的地方还没有腾出来 |
+| 旧内容（段文件里） | `old_content`，类型 `OldContent` | | 启用加密或怀疑泄露之后，删掉了、还留在段文件里的没有加密的（或者用可能泄露了的密钥加密的）内容；合并掉才没有 |
+| 有没有留着删掉了的内容 | `Residue`，`residue` | | 驱动明说盘上还有没有删掉了的内容：一点也没有、没有删掉了的、可能有。只凭它去掉“旧内容”的记号 |
+| 合并要用的（保留空间的一层） | `ReserveLayer::Merge`，`keep_free` | | 设置的保留空间比合并抄一份要的少时，按要的算 |
 | 身份标记 | `identity` | | 写在存储位置里的存储位置 ID，接入和上线时核对，防止接错 |
 | 期望状态 | `DesiredState`，字段 `desired` | `location enable`、`read-only`、`offline`、`drain` | 用户想让存储位置处于什么状态：待启用、启用、只读、下线、排空。名字描述目标，不描述是否已经完成 |
 | 观察状态 | `ObservedState`，字段 `observed` |  | 系统看到存储位置实际怎样：在线、正在确认、离线、需要处理、降级、设备只读 |
@@ -105,7 +114,8 @@
 | 整理 | compact | `maintain compact` | 把 tile 里零碎、被遮住的 slice 重写成新 object |
 | 回收 | reclaim，待删除表 `reclaim_queue` | `maintain reclaim` | 物理删除到期的待删除记录对应的文件 |
 | 淘汰 | evict | | 去掉到期的缓存副本的记录（所在的存储位置触到保留空间时没到期的也去掉），文件交给回收 |
-| 等待删除的旧数据 | `PendingDeletes`，字段 `pending_delete`（`count`、`bytes`、`unsized_count`、`first_due_at`、`last_due_at`） | 网页“旧数据等待删除” | 待删除表里要删的文件（不含进行中的写入和复制的登记），过了宽限期由回收删掉 |
+| 旧数据删不掉 | `DeleteProblem`，`DeleteProblem::text`，字段 `pending_delete.problem`（`text`、`why`、`since`） | 界面“有的删不掉” | 一个存储位置上接连删不成的：驱动说的原因、从什么时候起、可以做什么；命令行、网页、不能移除的原因里是同一句 |
+| 等待删除的旧数据 | `PendingDeletes`，字段 `pending_delete`（`count`、`bytes`、`unsized_count`、`first_due_at`、`last_due_at`、`problem`） | 网页“旧数据等待删除” | 待删除表里要删的文件（不含进行中的写入和复制的登记），过了宽限期由回收删掉 |
 | 孤儿 | orphan | | 不属于任何文件的 blob、没有被引用的 object；放它们的检查还没有设计 |
 | 现在就删 | `end_grace_now`，接口 `/api/reclaim/now` | `maintain reclaim --now` | 不等宽限期，把等着删除的都算到期，接着回收一次 |
 | 删副本前的核对 | 模块 `data/confirm` | | 还在用的 object 的一份副本被删之前，把剩下的副本读出来核对，确认完好的够保底份数才删 |
@@ -114,7 +124,7 @@
 | 其他副本读不出来（因而先留着的） | `Unconfirmed`，模块 `data/unreadable`，接口 `unread` | | 该删、但靠来确认的副本丢失、损坏或读出错，因而没有删的 object；不是在等哪个存储位置上线 |
 | 不等了，直接删 | `delete_waiting`，任务种类 `delete-waiting` | `maintain waiting delete` | 用户让一批等待确认的副本不等那个存储位置上线就删：那里的副本不经核对就算数 |
 | 这一批的摘要 | `Digest`，接口 `confirm` | | 等待确认的副本给用户看时带的一个值，确认“不等了”时带回，认得出还是不是那一批 |
-| 后台任务 | `Task`，种类 `Kind`，登记处 `Tasks`（模块 `tasks`） | `task list` | 常驻进程在后台执行的维护（调和、回收、淘汰缓存、完整性检查、定期检查、继续修复、读到损坏之后的核对、整理、重写副本、对已有文件应用规则、不等了直接删、快照、测速）；看得到进度，可以取消、暂停。同一组的同时只有一个：每种自成一组，只有检查、定期检查、继续修复和读到损坏之后的核对算一组 |
+| 后台任务 | `Task`，种类 `Kind`，登记处 `Tasks`（模块 `tasks`） | `task list` | 常驻进程在后台执行的维护（调和、回收、淘汰缓存、完整性检查、定期检查、继续修复、读到损坏之后的核对、整理、合并、重写副本、对已有文件应用规则、不等了直接删、快照、测速）；看得到进度，可以取消、暂停。同一组的同时只有一个：每种自成一组，只有检查、定期检查、继续修复和读到损坏之后的核对算一组 |
 | 排队、排着 | `Queued`，`Tasks::submit`，字段 `queued`、`queued_at` | | 手动开始的后台任务在同组的任务进行时等在后面；和排着的一模一样的那次合并 |
 | 被中断 | interrupted，字段 `interrupted`，任务记录的结果 `interrupted` | | 常驻进程停止（或没有正常停止）时进行中或排着的后台任务的结局；不自动重做 |
 | 暂停（后台任务） | paused，字段 `paused`（`pause_reached`：已经停住），`Tasks::pause`、`pause_all` | | 让一个进行中的后台任务在两份之间停住，直到继续或取消；不保存。和“暂停自动修复”是两回事 |

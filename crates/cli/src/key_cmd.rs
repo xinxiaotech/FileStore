@@ -7,12 +7,12 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use filestore_core::data::DataLayer;
+use filestore_core::data::{DataLayer, MergeState};
 use filestore_core::encryption::{self, Lost, OldBackups, StillOld};
 use filestore_core::keys::{self, KeyId, Secret};
 use filestore_core::meta::Meta;
 use filestore_core::snapshot::{RecoverError, Unlock};
-use filestore_core::storage::DriverSource;
+use filestore_core::storage::{DriverSource, LocationId};
 
 use crate::cli::{EncryptTo, Failure, KeyCommand};
 use crate::open::{Need, open_all, open_meta};
@@ -30,7 +30,7 @@ pub(crate) fn dir() -> Result<PathBuf, String> {
 pub(crate) fn key(db: &Option<PathBuf>, cmd: KeyCommand) -> Result<(), Failure> {
     let out = &mut std::io::stdout();
     match cmd {
-        KeyCommand::Status => status(&*open_meta(db, true)?, out),
+        KeyCommand::Status => status(&*open_meta(db, true)?, None, out),
         KeyCommand::Backup { file, new } => backup(&*open_meta(db, true)?, file, new),
         KeyCommand::Confirm => {
             let meta = open_meta(db, true)?;
@@ -65,13 +65,15 @@ fn waiting(s: &keys::MasterStatus) -> Option<KeyId> {
         .map(|m| m.id)
 }
 
-fn status(meta: &Meta, out: &mut dyn Write) -> Result<(), Failure> {
+/// `layer`：常驻进程的；没有时说不出合并现在怎样。
+fn status(meta: &Meta, layer: Option<&DataLayer>, out: &mut dyn Write) -> Result<(), Failure> {
     let s = encryption::status(meta).map_err(text)?;
-    write!(out, "{}", describe(&s)).map_err(text)
+    let merging = |l: LocationId| layer?.merge_state(l);
+    write!(out, "{}", describe(&s, &merging)).map_err(text)
 }
 
 /// 加密现在怎样，给人看的几行。
-pub(crate) fn describe(s: &encryption::Status) -> String {
+fn describe(s: &encryption::Status, merging: &dyn Fn(LocationId) -> Option<MergeState>) -> String {
     let mut out = String::new();
     let mut line = |l: String| out += &(l + "\n");
     if let Some(p) = &s.problem {
@@ -131,6 +133,9 @@ pub(crate) fn describe(s: &encryption::Status) -> String {
         }
         for f in &l.unopened {
             state += &format!("，上面有打不开的密钥文件，没有动它：{f}");
+        }
+        if let Some(old) = &l.old_content {
+            state += &format!("，{}", old.describe(l.leaked, merging(l.id).as_ref()));
         }
         if l.leaked {
             state += "，还有数据用着泄露之前的密钥";
@@ -461,6 +466,11 @@ pub(crate) fn encrypt(
         let s = encryption::status_of(layer, name).map_err(text)?;
         Ok(s.map_or(0, |l| l.left_count))
     };
+    let merges = |layer: &DataLayer| {
+        let mut all = layer.location_view().into_iter();
+        let l = all.find(|l| l.name == name);
+        l.is_some_and(|l| layer.merge_state(l.id).is_some())
+    };
     let mut line = |l: String| writeln!(out, "{l}").map_err(text);
     match to {
         EncryptTo::On => {
@@ -473,6 +483,9 @@ pub(crate) fn encrypt(
                 line(format!(
                     "以前写的 {n} 份还没有加密，serve 或 mount 运行时会在后台一份份换过来，期间照常读写。"
                 ))?;
+                if merges(layer) {
+                    line("它把数据接着写在大文件里：换过来之后、合并之前，没有加密的旧内容还在里面，直接看文件就找得到。全部换过来之后会自动合并掉，做完没有用 key status 看。".into())?;
+                }
                 line(
                     "换掉的旧内容只是删除：用专门的恢复工具可能还找得回来。很在意的话，换一块盘、从一开始就加密，再把旧盘彻底擦除。".into(),
                 )?;
@@ -568,7 +581,8 @@ pub(crate) fn in_daemon(
             lost: true, yes, ..
         } => start_over(meta, live, layer, yes, out),
         KeyCommand::Change { leaked, .. } => change(meta, layer, leaked, out),
-        KeyCommand::Status | KeyCommand::Backup { .. } | KeyCommand::Confirm => {
+        KeyCommand::Status => status(meta, Some(layer), out),
+        KeyCommand::Backup { .. } | KeyCommand::Confirm => {
             Err("这条命令不能转给运行中的服务".into())
         }
     }

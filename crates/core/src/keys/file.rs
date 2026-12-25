@@ -373,6 +373,10 @@ fn look(
                 ],
             )?;
         }
+        if doubt || to != write {
+            // 元数据库不是和它同一个时候的：旧内容去掉了没有，不能照元数据库说的算。
+            crate::data::merge::suspect_old_content(&tx, loc)?;
+        }
         if !told {
             note_unopened(&tx, loc, &unopened)?;
         }

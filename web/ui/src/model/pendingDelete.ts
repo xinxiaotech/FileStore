@@ -13,6 +13,8 @@ export interface PendingDelete {
   /** 最早、最晚什么时候到期（毫秒时间戳）。 */
   firstDueAt: number
   lastDueAt: number
+  /** 有的一直删不掉：给人看的一句（和命令行一样，说明原因、多久了、可以做什么），驱动说的原因，从什么时候起。都删得掉时没有。 */
+  problem?: { text: string; why: string; since: number } | null
 }
 
 /** 任务页上的一行：哪个存储位置，离不离线。 */
@@ -33,6 +35,7 @@ export function pendingSizeText(p: PendingDelete): string {
 /** 什么时候开始删。 */
 export function pendingWhenText(p: PendingDelete, now: number, offline: boolean): string {
   if (offline) return '等它上线后删'
+  if (p.problem && p.firstDueAt <= now) return '已经到期'
   return p.firstDueAt <= now ? '已经到期，约 1 分钟内开始删' : `最早约 ${shortSpan(p.firstDueAt - now)}后删`
 }
 

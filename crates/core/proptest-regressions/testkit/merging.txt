@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f487e4b29db29da93aa5de161871d141834a381473da271ec7f0a526f682fd9e # shrinks to ops = [Write(0, 1)]
+cc 798cae9e8f5435c1f5b1965a0e4a98f838ad8a0af5014ac7507a019b58b0bc87 # shrinks to ops = [Write(4, 2), Reclaim, MergeWith(false, 5, 1, Short(false)), Now(1, Short(true)), Write(4, 2), Read(9), Rewrite, Merge(false, 6), Encrypt(0, true), Rewrite, Reconcile, Write(3, 4), Read(4), Write(2, 2), ReclaimWith(7, 1, Replug), Desired(0, 3), ReclaimWith(7, 2, Short(false)), MergeWith(true, 5, 2, Short(true)), MergeWith(false, 2, 1, Replug), Merge(false, 1), Merge(false, 255), Write(0, 2), Merge(true, 1), Merge(true, 255), Reconcile, Rewrite, Read(6), MergeWith(true, 4, 2, Damage), MergeWith(true, 1, 1, Short(true)), Rewrite]
+cc 0a7a4fb5f1c6447660afd3f7c12c8805ed20fe1837cbfbd4156636cc8142c683 # shrinks to ops = [Write(5, 1), Desired(0, 1), Write(5, 5), Write(11, 5), Reclaim, Desired(2, 2), MergeWith(false, 3, 1, Short(true)), Rewrite, Write(9, 1), Write(5, 2)]

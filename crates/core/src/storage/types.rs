@@ -62,6 +62,90 @@ pub struct Stat {
     /// 所在的底层文件系统的标识：同一个文件系统（分区）上的几个存储位置相同，它们共享空间。
     /// 报告剩余空间时这样的几个只算一次。给不出时 `None`，各算各的。
     pub filesystem: Option<u64>,
+    /// object 已经删掉、还没有腾出来的字节数，不算在可用空间里；要合并才腾得出来（见
+    /// [`super::ObjectStore::merge_step`]）。删掉就腾出来的驱动不给。
+    pub reclaimable: Option<u64>,
+    /// 合并要知道的；删掉就腾出来的驱动不给。
+    pub merge: Option<MergeSpace>,
+}
+
+/// 要靠合并腾出空间的存储位置，和空间有关的几个数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MergeSpace {
+    /// 有平时就该合并的（见 [`MergeUrgency::Routine`]）。
+    pub due: bool,
+    /// 照 [`MergeUrgency::LowSpace`] 合并能腾出多少字节。
+    pub gain: u64,
+    /// 正在合并的这一次已经抄了多少字节：做完、旧的删掉之后还回来。可用空间里已经少了这么多。
+    pub copied: u64,
+    /// 可用空间要留这么多给合并用，不然删掉多少都腾不出来：到这里就不再接收新数据。
+    pub keep_free: u64,
+}
+
+/// 盘上还有没有删掉了的内容（[`super::ObjectStore::residue`]）。查过、都清楚才说没有。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Residue {
+    /// 一个 object 的内容也没有，删掉的、在用的都没有。
+    Empty,
+    /// 没有删掉了的。
+    None,
+    /// 可能有：有删掉了还没有合并的，有读不懂的，或者说不出来。
+    #[default]
+    Possible,
+}
+
+/// 合并到什么程度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeUrgency {
+    /// 平时：用不着的占到一半的才合并，每腾出 1 字节最多抄 1 字节。
+    Routine,
+    /// 快没有空间了：占一成就合并。
+    LowSpace,
+    /// 只要还有删掉了的内容就合并，不管占多少：启用加密之后去掉没有加密的旧内容。
+    All,
+    /// 同上，但只管 [`super::ObjectStore::merge_point`] 在这之前写下的：做的期间又删掉的不管，不然一边有人
+    /// 删，一边就一直做不完。
+    Before(u64),
+}
+
+/// 做了一步合并。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct MergeStep {
+    /// 抄了多少字节。
+    pub copied: u64,
+    /// 腾出了多少字节。一次合并要几步时，做完的那一步才有。
+    pub freed: u64,
+    /// 照这个程度做下去，还能腾出多少字节。
+    pub remaining: u64,
+    /// 照这个程度没有可做的了。
+    pub done: bool,
+    /// 有该合并的合并不了。
+    pub blocked: Option<MergeBlocked>,
+}
+
+/// 为什么合并不了。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeBlocked {
+    /// 抄完才能删，盘上放不下。`need`：要先腾出多少字节，说不出时没有。
+    NoSpace { need: Option<u64> },
+    /// 有读不出来的地方，那个文件留着没有动。
+    Unreadable(String),
+}
+
+impl fmt::Display for MergeBlocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSpace { need: Some(n) } => write!(
+                f,
+                "空间不够：合并要先抄一份再删旧的，还要先腾出 {}",
+                crate::reserve::size_text(*n)
+            ),
+            Self::NoSpace { need: None } => {
+                write!(f, "空间不够：合并要先抄一份再删旧的")
+            }
+            Self::Unreadable(why) => write!(f, "{why}"),
+        }
+    }
 }
 
 /// object 大小的限制，单位字节。

@@ -105,6 +105,10 @@ pub(crate) fn log_event(e: Event, meta: &Meta, log: &Events) {
         }
         Event::Snapshot(r) => Some(r.message()),
         Event::Rewritten(r) => (r.rewritten + r.damaged + r.failed > 0).then(|| r.message()),
+        Event::Merged(r) => {
+            let any = r.at.iter().any(|a| a.freed + a.copied > 0);
+            any.then(|| r.message())
+        }
         Event::Failed(m) => Some(format!("后台任务出错：{m}")),
         _ => None,
     };

@@ -4,7 +4,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 
 ## 代码结构
 
-- `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。大的一块是一个目录：`data/`（`read.rs` 读、`upload.rs` 写成新的 object、`repair.rs` 修复、`reclaim.rs` 回收、`rows.rs` 元数据库里的行）、`locations/`（`records.rs` 记录和设置、`attach.rs` 接入、`live.rs` 运行中的、`removal.rs` 移除）、`snapshot/`（`name.rs` 名字、`state.rs` 设置和记着的结果、`recover.rs` 恢复）、`keys/`（主密钥、密钥文件）。
+- `crates/core`：命名层、数据层、存储层、存储位置管理、调和与回收。大的一块是一个目录：`data/`（`read.rs` 读、`upload.rs` 写成新的 object、`repair.rs` 修复、`reclaim.rs` 回收、`rows.rs` 元数据库里的行）、`locations/`（`records.rs` 记录和设置、`attach.rs` 接入、`live.rs` 运行中的、`removal.rs` 移除）、`snapshot/`（`name.rs` 名字、`state.rs` 设置和记着的结果、`recover.rs` 恢复）、`keys/`（主密钥、密钥文件）、`storage/segments/`（段文件驱动：`format.rs` 字节格式、`index.rs` 索引、`writer.rs` 写、`merge.rs` 合并、`recover.rs` 接入时重建、`simulated.rs` 测试用的模拟的盘）。`storage/root.rs` 是存储位置的根目录（身份标记、锁、快照区），本地目录和段文件两种驱动共用；`storage/sys.rs` 是平台相关的几件事。
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 分派命令，每组命令自己的在 `…_cmd.rs`（`location_cmd.rs`、`metadata_cmd.rs` 等）；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`），`daemon_commands.rs` 执行转来的命令，`daemon_log.rs` 是它自己说的话，`daemon_lock.rs` 是它的锁；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`local_config.rs` 本机配置（自动挂载的记录，不进元数据库）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`lib.rs` 的 `route` 只分派，每组接口自己的在 `…_api.rs`；`server.rs` 收发请求，`auth.rs` 登录，`params.rs`、`reply.rs` 是读参数和回答的共同部分，`setup.rs` 是还没有文件系统时的服务。
 - `crates/fuse`、`crates/winfsp`：挂载前端。`crates/fuse` 里 `lib.rs` 是文件系统的各个操作，`mount.rs` 挂上和撤掉，`mount_table.rs` 读系统的挂载表。

@@ -37,6 +37,8 @@ pub enum ReserveLayer {
     Global,
     /// 内置默认值。
     Builtin,
+    /// 比设置的多：合并要先抄一份才能腾出空间，至少留这么多。
+    Merge,
 }
 
 impl ReserveLayer {
@@ -46,6 +48,7 @@ impl ReserveLayer {
             ReserveLayer::Location => "location",
             ReserveLayer::Global => "global",
             ReserveLayer::Builtin => "builtin",
+            ReserveLayer::Merge => "merge",
         }
     }
 
@@ -55,6 +58,7 @@ impl ReserveLayer {
             ReserveLayer::Location => "这个存储位置自己的设置",
             ReserveLayer::Global => "整个文件系统的设置",
             ReserveLayer::Builtin => "内置默认",
+            ReserveLayer::Merge => "合并要用的，比设置的多",
         }
     }
 }
@@ -210,6 +214,22 @@ pub fn resolve(own: Option<Reserve>, global: Option<Reserve>) -> (Reserve, Reser
     }
 }
 
+/// 一个存储位置生效的保留空间：设置的值、来自哪一层、按总空间算出的字节数。`keep_free` 是合并至少要留的
+/// （见 [`crate::storage::MergeSpace::keep_free`]），不用合并的是 0。
+pub fn effective(
+    own: Option<Reserve>,
+    global: Option<Reserve>,
+    total: Option<u64>,
+    keep_free: u64,
+) -> (Reserve, ReserveLayer, u64) {
+    let (r, layer) = resolve(own, global);
+    let bytes = r.effective(total);
+    if keep_free > bytes {
+        return (r, ReserveLayer::Merge, keep_free);
+    }
+    (r, layer, bytes)
+}
+
 /// 存在元数据库里的写法解析回来；坏了的当作没有设置（[`unreadable`] 列出它们，给人看）。
 pub(crate) fn decode(s: Option<String>) -> Option<Reserve> {
     s.and_then(|s| Reserve::parse(&s).ok())
@@ -323,6 +343,23 @@ mod tests {
         assert_eq!(Reserve::parse("5%").unwrap().effective(None), 0);
         assert_eq!(Reserve::NONE.effective(Some(GIB)), 0);
         assert_eq!(Reserve::parse("100%").unwrap().effective(Some(GIB)), GIB);
+    }
+
+    #[test]
+    fn what_a_merge_needs_is_kept_even_when_the_setting_is_less() {
+        let none = Some(Reserve::NONE);
+        assert_eq!(
+            effective(none, None, Some(GIB), 0),
+            (Reserve::NONE, ReserveLayer::Location, 0)
+        );
+        assert_eq!(
+            effective(none, None, Some(GIB), 7),
+            (Reserve::NONE, ReserveLayer::Merge, 7)
+        );
+        assert_eq!(
+            effective(None, None, Some(GIB), 7),
+            (BUILTIN_RESERVE, ReserveLayer::Builtin, GIB)
+        );
     }
 
     #[test]

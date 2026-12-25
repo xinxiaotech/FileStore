@@ -65,6 +65,8 @@ struct State {
     positions: HashMap<ObjectId, u64>,
     /// 读不出来的 object（盘上那一块坏了），别的照常。
     unreadable: HashMap<ObjectId, StorageError>,
+    /// 删不掉的 object 和报的错。
+    undeletable: HashMap<ObjectId, StorageError>,
     /// 被停住的调用：进来之后等到放行才继续。
     held: HashSet<Op>,
     /// 正停着等放行的调用数。
@@ -184,6 +186,15 @@ impl Control {
         match error {
             Some(e) => st.unreadable.insert(id, e),
             None => st.unreadable.remove(&id),
+        };
+    }
+
+    /// 让删这一个 object 一直返回 `error`，别的照常；`None` 恢复正常。
+    pub fn fail_deleting(&self, id: ObjectId, error: Option<StorageError>) {
+        let mut st = self.disk.lock();
+        match error {
+            Some(e) => st.undeletable.insert(id, e),
+            None => st.undeletable.remove(&id),
         };
     }
 
@@ -445,6 +456,9 @@ impl ObjectStore for MemoryStore {
         if st.read_only {
             return Err(StorageError::ReadOnly);
         }
+        if let Some(e) = st.undeletable.get(&id) {
+            return Err(e.clone());
+        }
         st.cached.remove(&id);
         match st.objects.remove(&id) {
             Some(data) => {
@@ -462,6 +476,8 @@ impl ObjectStore for MemoryStore {
                 total: Some(cap),
                 free: Some(cap.saturating_sub(st.used)),
                 filesystem: None,
+                reclaimable: None,
+                merge: None,
             },
             None => Stat::default(),
         })
@@ -648,6 +664,8 @@ mod tests {
                 total: Some(10),
                 free: Some(4),
                 filesystem: None,
+                reclaimable: None,
+                merge: None,
             }
         );
         s.delete(oid(1)).unwrap();

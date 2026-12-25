@@ -220,8 +220,8 @@ pub fn backup(meta: &Meta, dest: &Path, plain: bool) -> Result<bool, DataError> 
     let tmp = temp_file(meta);
     meta.backup_to(&tmp.0)?;
     let at = |e: std::io::Error| DataError::Meta(format!("{}：{e}", dest.display()));
-    let written = pack(&tmp.0, dest, Some(&lock))
-        .and_then(|()| crate::storage::local::sync_dir(dir_of(dest)));
+    let written =
+        pack(&tmp.0, dest, Some(&lock)).and_then(|()| crate::storage::sys::sync_dir(dir_of(dest)));
     if let Err(e) = written {
         if e.kind() != std::io::ErrorKind::AlreadyExists {
             let _ = std::fs::remove_file(dest);
@@ -517,7 +517,7 @@ fn room_for_copy(meta: &Meta) -> Result<(), String> {
     let Some(path) = meta.path() else {
         return Ok(());
     };
-    let disk = crate::storage::local::disk_free(dir_of(path));
+    let disk = crate::storage::sys::disk_free(dir_of(path));
     let (Ok(free), Ok(size)) = (disk, meta.size()) else {
         return Ok(());
     };

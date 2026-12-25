@@ -422,7 +422,7 @@ impl Target for OsTarget {
     }
 
     fn drop_cache(&mut self, i: usize) -> bool {
-        crate::storage::local::drop_file_cache(&self.file(i))
+        crate::storage::sys::drop_cache(&self.file(i))
     }
 
     fn read(&mut self, i: usize) -> Result<Vec<u8>, Stop> {

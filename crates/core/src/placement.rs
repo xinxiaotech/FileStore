@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::storage::LocationId;
+use crate::reserve::{Reserve, effective};
+use crate::storage::{LocationId, Stat};
 
 /// 存储位置的标签：键值对，全部由用户设置。
 pub type Tags = BTreeMap<String, String>;
@@ -413,6 +414,11 @@ pub struct LocationInfo {
     pub free: Option<u64>,
     /// 生效的保留空间（字节）：可用空间不高于它时不再往这里放新数据。0 表示不保留。
     pub reserve: u64,
+    /// 正在合并的占着、做完就还回来的已经算进 `free`。删掉了、还占着的字节数，要合并才腾得出来（见
+    /// [`crate::storage::Stat::reclaimable`]），删掉就腾出来的没有。
+    pub reclaimable: Option<u64>,
+    /// 其中现在合并就能腾出来的：为腾空间淘汰副本时先算上它。
+    pub merge_gain: u64,
     /// 往这里写的每份副本比内容多占的字节：加密的存储位置上不是 0。
     pub overhead: u64,
 }
@@ -428,8 +434,20 @@ impl LocationInfo {
             observed: ObservedState::Online,
             free: None,
             reserve: 0,
+            reclaimable: None,
+            merge_gain: 0,
             overhead: 0,
         }
+    }
+
+    /// 填上空间：`st` 是最近查到的，保留空间按设置和合并要留的算。
+    pub fn with_space(mut self, st: &Stat, own: Option<Reserve>, global: Option<Reserve>) -> Self {
+        let merge = st.merge.unwrap_or_default();
+        self.free = st.free.map(|f| f.saturating_add(merge.copied));
+        self.reserve = effective(own, global, st.total, merge.keep_free).2;
+        self.reclaimable = st.reclaimable;
+        self.merge_gain = merge.gain;
+        self
     }
 
     pub fn tag(mut self, key: &str, value: &str) -> Self {

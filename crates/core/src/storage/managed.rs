@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::{Capabilities, Limits, LocationId, ObjectId, ObjectStore, Stat, StorageError};
+use super::{
+    Capabilities, Limits, LocationId, MergeSpace, MergeStep, MergeUrgency, ObjectId, ObjectStore,
+    Residue, Stat, StorageError,
+};
 
 #[derive(Clone, Debug)]
 pub struct ManagedOptions {
@@ -59,6 +62,9 @@ struct HealthState {
     free: Option<u64>,
     /// 所在文件系统的标识（驱动给出的）。
     filesystem: Option<u64>,
+    /// 删掉了、还没有腾出来的字节数，和合并要知道的。
+    reclaimable: Option<u64>,
+    merge: Option<MergeSpace>,
     /// 正在写的字节数：开始写时已经从 `free` 里扣掉，写完之前查到的空间里可能还没有它们。
     writing: u64,
     /// 写成了的字节数的累计（回绕）。查空间期间写成的，查到的数里可能没有，也要扣掉。
@@ -124,6 +130,18 @@ impl Health {
 
     pub fn last_error(&self) -> Option<LastError> {
         self.state.lock().unwrap().last_error.clone()
+    }
+
+    /// 最近一次查到的空间。
+    pub fn stat(&self) -> Stat {
+        let h = self.state.lock().unwrap();
+        Stat {
+            total: h.total,
+            free: h.free,
+            filesystem: h.filesystem,
+            reclaimable: h.reclaimable,
+            merge: h.merge,
+        }
     }
 
     /// 最近一次查到的（总空间，可用空间）。
@@ -588,6 +606,8 @@ impl Shared {
             let pending = h.writing.saturating_add(h.written.wrapping_sub(since));
             h.total = st.total;
             h.filesystem = st.filesystem;
+            h.reclaimable = st.reclaimable;
+            h.merge = st.merge;
             h.free = st.free.map(|f| f.saturating_sub(pending));
         }
     }
@@ -688,13 +708,46 @@ impl ObjectStore for ManagedStore {
         self.0.stat()
     }
 
-    fn recorded_stat(&self) -> Stat {
-        let h = self.0.health.state.lock().unwrap();
-        Stat {
-            total: h.total,
-            free: h.free,
-            filesystem: h.filesystem,
+    fn merge_step(&self, max: u64, how: MergeUrgency) -> Result<MergeStep, StorageError> {
+        // 读一遍、写一遍。
+        let r = self.count(false, |s| s.merge_step(max, how));
+        if let Ok(step) = &r {
+            super::meter::add(step.copied.saturating_mul(2));
         }
+        r
+    }
+
+    fn recorded_stat(&self) -> Stat {
+        self.0.health.stat()
+    }
+
+    fn merges(&self) -> bool {
+        self.0.inner.merges()
+    }
+
+    fn merge_point(&self) -> Result<u64, StorageError> {
+        self.0.call(Use::Space, |s| s.merge_point())
+    }
+
+    fn residue(&self, before: u64) -> Residue {
+        self.0
+            .call(Use::Space, |s| Ok(s.residue(before)))
+            .unwrap_or_default()
+    }
+
+    fn abandon_merge(&self) {
+        let _ = self.0.call(Use::Space, |s| {
+            s.abandon_merge();
+            Ok(())
+        });
+    }
+
+    fn settle_deletes(&self) -> Result<(), StorageError> {
+        self.count(false, |s| s.settle_deletes())
+    }
+
+    fn activity(&self) -> (u64, usize) {
+        (self.calls_done(), *self.0.in_flight.lock().unwrap())
     }
 
     fn limits(&self) -> Limits {

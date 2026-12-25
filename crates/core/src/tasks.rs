@@ -18,7 +18,7 @@ use rusqlite::params;
 
 use crate::data::{
     CheckReport, CompactReport, DataError, DataLayer, DeleteWaiting, DroppedReport, EvictReport,
-    HoldOutcome, ReclaimReport, ReconcileReport, ResumeReport,
+    HoldOutcome, MergeAsk, ReclaimReport, ReconcileReport, ResumeReport,
 };
 use crate::events::Events;
 use crate::locations::{self, ControlError};
@@ -56,6 +56,8 @@ pub enum Kind {
     Benchmark,
     /// 重写副本：启用、停用加密或换了密钥之后，把已有的副本换成现在的方式。
     Rewrite,
+    /// 合并：腾出删掉了、还占着的空间（见 `data/merge`）。进度的单位是 KiB。
+    Merge,
 }
 
 impl Kind {
@@ -74,6 +76,7 @@ impl Kind {
             "delete-waiting" => Kind::DeleteWaiting,
             "benchmark" => Kind::Benchmark,
             "rewrite" => Kind::Rewrite,
+            "merge" => Kind::Merge,
             _ => return None,
         })
     }
@@ -93,6 +96,7 @@ impl Kind {
             Kind::DeleteWaiting => "delete-waiting",
             Kind::Benchmark => "benchmark",
             Kind::Rewrite => "rewrite",
+            Kind::Merge => "merge",
         }
     }
 
@@ -112,6 +116,7 @@ impl Kind {
             Kind::DeleteWaiting => "不等了，直接删",
             Kind::Benchmark => "测速",
             Kind::Rewrite => "重写副本",
+            Kind::Merge => "合并",
         }
     }
 
@@ -152,6 +157,8 @@ impl Kind {
             // 同时只测一个：两个一起测会互相影响。
             Kind::Benchmark => 8,
             Kind::Rewrite => 9,
+            // 一个存储位置上同时只合并一次。
+            Kind::Merge => 10,
         }
     }
 }
@@ -473,6 +480,7 @@ pub enum Report {
     DeleteWaiting(DroppedReport),
     Benchmark(crate::benchmark::BenchmarkReport),
     Rewrite(crate::data::RewriteReport),
+    Merge(crate::data::MergeReport),
 }
 
 impl Report {
@@ -490,6 +498,7 @@ impl Report {
             Report::DeleteWaiting(r) => r.cancelled,
             Report::Benchmark(r) => r.result.is_none(),
             Report::Rewrite(r) => r.cancelled,
+            Report::Merge(r) => r.cancelled,
         }
     }
 
@@ -524,6 +533,8 @@ impl Report {
             // 每一次都留着：设置页和任务页要看得到快照做没做、放到了哪里。
             Report::Snapshot(_) | Report::DeleteWaiting(_) | Report::Benchmark(_) => true,
             Report::Rewrite(r) => r.rewritten + r.damaged + r.failed > 0,
+            // 只是又试了一次、还是合并不了的不留：原因在存储位置的状态里一直看得到。
+            Report::Merge(r) => r.at.iter().any(|a| a.freed + a.copied > 0),
         }
     }
 
@@ -548,6 +559,7 @@ impl Report {
             Report::DeleteWaiting(r) => format!("{cancelled}{}", r.message()),
             Report::Benchmark(r) => r.message(),
             Report::Rewrite(r) => format!("{cancelled}{}", r.message()),
+            Report::Merge(r) => format!("{cancelled}{}", r.message()),
             Report::Reconcile(r) => format!(
                 "{cancelled}调和：看了 {} 个 object，复制 {}，移除 {}，未达成 {}，出错 {}{}",
                 r.checked,
@@ -558,7 +570,11 @@ impl Report {
                 r.protected_note()
             ),
             Report::Reclaim(r) if r.held => format!("没有回收：{}", crate::recovery::HELD),
-            Report::Reclaim(r) => format!("{cancelled}回收了 {} 个 object", r.removed),
+            Report::Reclaim(r) => format!(
+                "{cancelled}回收了 {} 个 object{}",
+                r.removed,
+                r.failed_note()
+            ),
             Report::Evict(r) => format!("{cancelled}{}", r.message()),
             Report::Check(r) => format!(
                 "{cancelled}核对 {} 份副本{}：丢失 {}，损坏 {}，读不到 {}，隔离 {}{}{}{}{}",
@@ -1140,6 +1156,7 @@ impl Tasks {
             let label = kind.label();
             events.push(match (&result, &about) {
                 // 测速的结果里没有说是在测速。
+                (Ok(r @ Report::Merge(_)), _) => r.message(),
                 (Ok(r @ Report::Benchmark(_)), Some(t)) => format!("测速 {t}：{}", r.message()),
                 (Ok(r), Some(t)) => format!("{t}：{}", r.message()),
                 (Ok(r), None) => r.message(),
@@ -1164,7 +1181,7 @@ impl Tasks {
         kind: Kind,
     ) -> Submitted {
         let layer = layer.clone();
-        self.start(events, kind, None, move |p| execute(&layer, kind, p))
+        self.start(events, kind, None, move |p| execute_asked(&layer, kind, p))
     }
 
     /// 继续修复一个存储位置：它没有暂停自动修复时拒绝。
@@ -1181,6 +1198,23 @@ impl Tasks {
                 layer.resume_repair_with(id, p).map(Report::ResumeRepair)
             }),
         )
+    }
+
+    /// 合并存储位置 `name`：把删掉了、还占着的全部腾出来。没有启用、不在线、用不着合并的拒绝。
+    pub fn start_merge(
+        &self,
+        layer: &Arc<DataLayer>,
+        events: &Arc<Events>,
+        name: &str,
+    ) -> Result<Submitted, ControlError> {
+        let id = locations::by_name(layer.meta(), name)?.id;
+        layer.can_merge(id)?;
+        let layer = layer.clone();
+        Ok(self.start(events, Kind::Merge, Some(name), move |p| {
+            layer
+                .merge_with(MergeAsk::Now(Some(id)), p)
+                .map(Report::Merge)
+        }))
     }
 
     /// 不等存储位置 `name` 上线，直接删 `what` 说的那一批。
@@ -1505,6 +1539,18 @@ pub fn paused_location(layer: &DataLayer, name: &str) -> Result<LocationId, Cont
     Ok(id)
 }
 
+/// 用户要求的一次 [`execute`]：没有删成、歇着的旧数据也马上再试。
+pub fn execute_asked(
+    layer: &DataLayer,
+    kind: Kind,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Report, DataError> {
+    if kind == Kind::Reclaim {
+        layer.retry_deletes();
+    }
+    execute(layer, kind, progress)
+}
+
 /// 执行一个任务：每处理一份之前调用 `progress(已处理的份数, 总数)`，它返回假时在下一个取消点停下。
 /// 做完（没有被取消）时再调用一次 `progress(总数, 总数)`，进度停在全部做完。
 pub fn execute(
@@ -1530,6 +1576,7 @@ pub fn execute(
             crate::encryption::upkeep(layer);
             Report::Rewrite(layer.rewrite_copies_with(&mut track)?)
         }
+        Kind::Merge => Report::Merge(layer.merge_with(MergeAsk::Now(None), &mut track)?),
         Kind::ResumeRepair => {
             return Err(DataError::Invalid("继续修复要指定存储位置".into()));
         }
@@ -1577,6 +1624,7 @@ mod tests {
             removed: 2,
             cancelled: false,
             held: false,
+            failed: Vec::new(),
         })));
         assert_eq!(tasks.running().len(), 1);
         let _again = tasks.begin(Kind::Check, Origin::Auto).unwrap();
@@ -1656,6 +1704,7 @@ mod tests {
             removed: 1,
             cancelled: false,
             held: false,
+            failed: Vec::new(),
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&some);
@@ -1663,6 +1712,7 @@ mod tests {
             removed: 0,
             cancelled: true,
             held: false,
+            failed: Vec::new(),
         }));
         let t = tasks.begin(Kind::Reclaim, Origin::Auto).unwrap();
         t.end(&cancelled);
@@ -1754,6 +1804,7 @@ mod tests {
                 removed: n,
                 cancelled: false,
                 held: false,
+                failed: Vec::new(),
             }))
         })
     }
@@ -1915,6 +1966,7 @@ mod tests {
             removed: 2,
             cancelled: false,
             held: false,
+            failed: Vec::new(),
         }));
         tasks.begin(Kind::Reclaim, Origin::Manual).unwrap().end(&ok);
         // 常驻进程发起、什么也没改的不留，元数据库里也不留。

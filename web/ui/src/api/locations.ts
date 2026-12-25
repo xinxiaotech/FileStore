@@ -1,5 +1,5 @@
 import { ApiError, get, post } from '../api'
-import type { CheckEvery, DesiredState, LocationInfo, ReserveLayer } from '../model/location'
+import type { CheckEvery, DesiredState, LocationInfo, MergeInfo, ReserveLayer } from '../model/location'
 import type { PendingDelete } from '../model/pendingDelete'
 import type { BenchmarkInfo } from '../model/benchmark'
 import type { Submitted } from './tasks'
@@ -70,6 +70,10 @@ export interface ApiLocation {
   fallbackReplicaBytes: number
   total: number | null
   free: number | null
+  /** 删掉了、还占着的字节数，合并之后才腾出来；删掉就腾出空间的驱动、离线的是 null。 */
+  reclaimable: number | null
+  /** 合并得怎样；不用合并的驱动、离线的是 null。 */
+  merge: MergeInfo | null
   /** 和它在同一块盘上的别的存储位置（名字）；离线的、驱动给不出的不在里面。 */
   sameDisk: string[]
   /** 生效的保留空间（字节），0 是不保留。 */
@@ -160,6 +164,8 @@ export function toLocationInfo(l: ApiLocation): LocationInfo {
     drainUnreachable: l.unreachableCount == null ? undefined : { count: l.unreachableCount, bytes: l.unreachableBytes ?? 0, at: l.unreachableAt ?? [] },
     total: l.total,
     free: l.free,
+    reclaimable: l.reclaimable,
+    merge: l.merge,
     sameDisk: l.sameDisk,
     reserve: l.reserve > 0 ? l.reserve : null,
     reserveFrom: l.reserveFrom,
@@ -195,6 +201,9 @@ export const checkEveryQuery = (c: CheckEvery) => (c === 'off' ? 0 : c)
 export const getApiLocations = () => get<ApiLocation[]>('/api/locations')
 
 export const getLocations = async () => (await getApiLocations()).map(toLocationInfo)
+
+/** 现在就合并，把删掉了、还占着的全部腾出来；在后台进行，立刻返回。 */
+export const mergeLocation = (name: string) => post<Submitted>('/api/location/merge', { name })
 
 /** 开始测一个存储位置的速度，在后台做，立刻返回。acceptTraffic：在网络上的，用户已经知道会占用多少流量。 */
 export const startBenchmark = (name: string, acceptTraffic: boolean) => post<Submitted>('/api/location/benchmark', { name, accept_traffic: acceptTraffic || undefined })

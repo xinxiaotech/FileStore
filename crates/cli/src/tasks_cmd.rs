@@ -28,7 +28,17 @@ fn unit(k: filestore_core::tasks::Kind) -> &'static str {
         Kind::Snapshot => "个存储位置",
         Kind::Benchmark => "步",
         Kind::Rewrite => "份副本",
+        Kind::Merge => "",
     }
+}
+
+/// 进度：做了多少、一共多少。合并的单位是 KiB，写成大小。
+fn amount(t: &filestore_core::tasks::Task) -> String {
+    if t.kind == filestore_core::tasks::Kind::Merge {
+        let size = |kib: u64| filestore_core::reserve::size_text(kib << 10);
+        return format!("已腾出 {} / {}", size(t.done()), size(t.total()));
+    }
+    format!("已处理 {} / {} {}", t.done(), t.total(), unit(t.kind))
 }
 
 /// `task list` 列出几条最近结束的任务。
@@ -110,7 +120,7 @@ pub(crate) fn print_tasks(
                 w(out, "进行中：".into())?;
                 for t in &running {
                     let progress = if t.total() > 0 {
-                        format!("已处理 {} / {} {}", t.done(), t.total(), unit(t.kind))
+                        amount(t)
                     } else {
                         "刚开始".into()
                     };
@@ -243,7 +253,7 @@ pub(crate) fn run_in_daemon(
     let s = {
         let (layer, report) = (layer.clone(), report.clone());
         tasks.start(events, kind, None, move |progress| {
-            let r = filestore_core::tasks::execute(&layer, kind, progress)?;
+            let r = filestore_core::tasks::execute_asked(&layer, kind, progress)?;
             *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
             Ok(r)
         })
@@ -331,13 +341,9 @@ pub(crate) fn follow(
                 queued_said = true;
                 "排队：等同组的任务结束".to_string()
             }
-            Status::Running(t) if t.total() > 0 => format!(
-                "已处理 {} / {} {}（{}%）",
-                t.done(),
-                t.total(),
-                unit(kind),
-                t.done() * 100 / t.total()
-            ),
+            Status::Running(t) if t.total() > 0 => {
+                format!("{}（{}%）", amount(&t), t.done() * 100 / t.total())
+            }
             Status::Running(_) => "进行中".to_string(),
         };
         if line != last {

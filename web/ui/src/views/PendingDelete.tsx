@@ -7,6 +7,7 @@ export function PendingHere(p: { pending: PendingDelete; offline: boolean; grace
     <div>
       <div className="label">等待删除的旧数据</div>
       <div>{p.held ? `${p.pending.count.toLocaleString()} 份，恢复后保护解除之后才删` : pendingText(p.pending, p.now, p.offline)}</div>
+      {p.pending.problem && <Note kind="warn">{p.pending.problem.text}。</Note>}
       <div className="muted" style={{ marginTop: 4 }}>{graceText(p.graceMs)}</div>
       {!p.held && !p.offline && <div style={{ marginTop: 8 }}><button type="button" className="btn small" onClick={p.onDeleteNow}>现在就删…</button></div>}
     </div>
@@ -25,7 +26,7 @@ export function PendingTable(p: { rows: PendingDeleteAt[]; held: boolean; now: n
               <td>{r.location}</td>
               <td className="num" data-label="份数">{r.count.toLocaleString()}</td>
               <td data-label="大小">{pendingSizeText(r).replace(/^共 /, '')}</td>
-              <td data-label="什么时候">{p.held ? '恢复后保护解除之后' : pendingWhenText(r, p.now, r.offline)}</td>
+              <td data-label="什么时候">{p.held ? '恢复后保护解除之后' : r.problem ? `${pendingWhenText(r, p.now, r.offline)}。${r.problem.text}` : pendingWhenText(r, p.now, r.offline)}</td>
             </tr>
           ))}
         </tbody>

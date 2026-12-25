@@ -2,6 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use crate::clock::{Clock as _, SystemClock};
 use crate::data::DataError;
 use crate::locations::ControlError;
 use crate::locations::records::{by_name, list, parse_desired};
@@ -287,9 +288,14 @@ fn still_used(c: &rusqlite::Connection, id: LocationId) -> Result<Option<String>
     }
     let waiting = count("SELECT COUNT(*) FROM reclaim_queue WHERE location_id=?1")?;
     if waiting > 0 {
-        return Ok(Some(format!(
-            "这里还有 {waiting} 个文件等待删除，等回收完成再移除"
-        )));
+        let problem = crate::data::delete_problem(c, id)?;
+        return Ok(Some(match problem {
+            None => format!("这里还有 {waiting} 个文件等待删除，等回收完成再移除"),
+            Some(p) => {
+                let now = SystemClock.now().0;
+                format!("这里还有 {waiting} 个文件等待删除，{}", p.text(now))
+            }
+        }));
     }
     let unchecked = crate::unchecked::of(c, id)?.is_some();
     Ok(unchecked.then(|| {

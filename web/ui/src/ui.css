@@ -85,6 +85,7 @@
 /* 一块盘的空间：这里存了、其他占用，还剩的留白 */
 .fs .bar.space { display: flex; }
 .fs .bar.space .other { background: #b4b8ae; }
+.fs .bar.space .deleted { background: repeating-linear-gradient(135deg, var(--accent) 0 2px, #dfe3da 2px 5px); }
 .fs .bar.space.off b { background: #8b9097; }
 .fs .space-use { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-variant-numeric: tabular-nums; }
 .fs .space-main { font-size: 13px; }
@@ -93,6 +94,7 @@
 .fs .space-part.warn { color: var(--warn); font-weight: 600; }
 .fs .space-part i.sw { width: 8px; }
 .fs i.sw.space-here { background: var(--accent); }
+.fs i.sw.space-deleted { background: repeating-linear-gradient(135deg, var(--accent) 0 2px, #dfe3da 2px 5px); }
 .fs i.sw.space-other { background: #b4b8ae; }
 .fs i.sw.space-free { background: #e6e7e2; box-shadow: inset 0 0 0 1px #b4b8ae; }
 

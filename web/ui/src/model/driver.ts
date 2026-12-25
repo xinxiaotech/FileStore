@@ -2,6 +2,17 @@
 
 import type { LocationInfo } from './location'
 
+/** 本机的目录有两种存法，添加之后不能换：各种情况用哪一种。 */
+export const LOCAL_CHOICES: { when: string; use: string; why: string }[] = [
+  { when: '机械硬盘，小文件很多', use: '合成大文件', why: '读一个小文件磁头只移动一次' },
+  { when: 'exFAT 的外置盘', use: '合成大文件', why: '一个小文件常占 128 KiB，合起来不浪费' },
+  { when: '常要整个拷走、扫描', use: '合成大文件', why: '1 TiB 约一千个文件，不是几百万个' },
+  { when: '固态盘，主要是大文件', use: '本地目录', why: '快慢差不多，删了马上有空间' },
+  { when: '盘经常快满，又不断删改', use: '本地目录', why: '合并要先有空间才能腾出空间' },
+  { when: '另外用同步、备份软件拷走', use: '本地目录', why: '大文件改一点就要重传很大一块' },
+  { when: '经挂载访问的网盘', use: '都不合适', why: '用外部驱动；合成大文件每次写都可能整个重传' },
+]
+
 /** text 文字；number 非负整数；choice 从 choices 里选；secret 密钥；path 运行服务的那台机器上的路径。 */
 export type SettingKind = 'text' | 'number' | 'choice' | 'secret' | 'path'
 

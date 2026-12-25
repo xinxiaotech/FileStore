@@ -16,7 +16,7 @@ use crate::placement::{
 };
 use crate::snapshot::{self, Form, RecoverError, SnapshotName, Source, Unlock};
 use crate::storage::local::LocalStore;
-use crate::storage::{Config, LocationId, builtin_drivers};
+use crate::storage::{Config, Driver, LocationId, builtin_drivers};
 
 /// 写进去的内容里都有的一段：在存储位置上不该找得到。
 pub const PLAINTEXT: &[u8] = b"KNOWN-PLAINTEXT-MARKER";
@@ -26,6 +26,9 @@ pub struct World {
     pub config: PathBuf,
     pub clock: ManualClock,
     pub copies: usize,
+    pub drivers: Vec<Arc<dyn Driver>>,
+    /// 没有时是要 `copies` 份、哪里都行。
+    pub policy: Option<Policy>,
     pub on: Option<Running>,
 }
 
@@ -46,6 +49,8 @@ impl World {
             dir,
             clock: ManualClock::new(Timestamp(1_000_000)),
             copies,
+            drivers: builtin_drivers(),
+            policy: None,
             on: None,
         };
         let meta = w.open_meta();
@@ -76,13 +81,14 @@ impl World {
     pub fn start(&mut self) {
         self.on = None;
         let meta = Arc::new(self.open_meta());
-        let attached = locations::attach_all(&meta, &builtin_drivers()).unwrap();
+        let attached = locations::attach_all(&meta, &self.drivers).unwrap();
         let live = Arc::new(LiveLocations::new(meta.clone(), &attached));
         let mut policy = Policy::new(vec![ReplicaRequirementClause::n_of(
             self.copies,
             Selector::any(),
         )]);
         policy.min_copies = MinCopies::of(1);
+        let policy = self.policy.clone().unwrap_or(policy);
         let options = Options {
             max_object_size: 4096,
             memory_cache_bytes: 0,
@@ -116,16 +122,19 @@ impl World {
 
     /// 添加并启用一个存储位置，重新启动。
     pub fn add(&mut self, name: &str, encrypt: bool) -> LocationId {
+        self.add_with(name, "local-dir", encrypt)
+    }
+
+    pub fn add_with(&mut self, name: &str, driver: &str, encrypt: bool) -> LocationId {
         let path = self.location_dir(name);
         std::fs::create_dir_all(&path).unwrap();
         let config = Config::new().with("path", path.to_str().unwrap());
-        let drivers = builtin_drivers();
         let rec = locations::add_with(
             &self.r().meta,
-            &drivers,
+            &self.drivers,
             &SystemClock,
             name,
-            "local-dir",
+            driver,
             config,
             encrypt,
         )
@@ -971,7 +980,7 @@ fn the_sizes_told_are_those_of_the_files_on_the_location() {
     let here = layer.survey().unwrap().locations[&a].clone();
     assert_eq!(here.replica_bytes, there(&w));
     layer.delete(gone).unwrap();
-    let p = layer.pending_deletes().unwrap()[&a];
+    let p = layer.pending_deletes().unwrap()[&a].clone();
     let left = layer.survey().unwrap().locations[&a].replica_bytes;
     assert_eq!(p.unsized_count, 0);
     assert!(p.bytes > 0);
@@ -979,11 +988,11 @@ fn the_sizes_told_are_those_of_the_files_on_the_location() {
     // 停用之后重写：换下来的那份是加密的，记的是它的大小。
     encryption::set_encrypted(&layer, "a", false).unwrap();
     w.rewrite();
-    let p = layer.pending_deletes().unwrap()[&a];
+    let p = layer.pending_deletes().unwrap()[&a].clone();
     let left = layer.survey().unwrap().locations[&a].replica_bytes;
     assert_eq!(p.unsized_count, 0);
     assert_eq!(left + p.bytes, there(&w));
     layer.delete(kept).unwrap();
-    let p = layer.pending_deletes().unwrap()[&a];
+    let p = layer.pending_deletes().unwrap()[&a].clone();
     assert_eq!((p.unsized_count, p.bytes), (0, there(&w)));
 }

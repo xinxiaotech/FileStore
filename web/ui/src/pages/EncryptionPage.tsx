@@ -1,5 +1,7 @@
 import { useState } from 'react'
+import { failText } from '../api'
 import { getEncryption, importMasterKey } from '../api/encryption'
+import { mergeLocation } from '../api/locations'
 import { useApp } from '../app'
 import { MasterKeyFlow } from '../components/MasterKeyFlow'
 import { Overlay } from '../components/Overlay'
@@ -28,6 +30,16 @@ export function EncryptionPage() {
   /** 做完了；对话框已经关掉（可能又开了别的）时只重读。 */
   const done = (shown = true) => {
     if (shown) show(undefined)
+    void info.reload()
+    reload()
+  }
+  const merge = async (l: LocationEncryption) => {
+    try {
+      await mergeLocation(l.name)
+      notify('ok', `“${l.name}”开始合并，进度在它的详情和任务页里。`)
+    } catch (e) {
+      notify('bad', failText(`合并“${l.name}”失败`, e))
+    }
     void info.reload()
     reload()
   }
@@ -64,6 +76,7 @@ export function EncryptionPage() {
         onSwitch={(l) => show({ what: 'switch', l })}
         onOpenLocation={(id) => navigate('locations', [id])}
         onOpenTasks={() => navigate('tasks')}
+        onMerge={(l) => void merge(l)}
       />
       {open?.what === 'backup' && (
         <MasterKeyFlow

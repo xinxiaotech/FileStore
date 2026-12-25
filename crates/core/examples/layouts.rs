@@ -600,14 +600,14 @@ fn with_writers(
 /// 正在量的一种办法。
 enum Layout {
     Files(Box<dyn ObjectStore>, PathBuf),
-    Appended(Appended),
+    Appended(Box<Appended>),
 }
 
 impl Layout {
     fn store(&self) -> &dyn ObjectStore {
         match self {
             Self::Files(s, _) => &**s,
-            Self::Appended(a) => a,
+            Self::Appended(a) => &**a,
         }
     }
 
@@ -911,7 +911,7 @@ fn measure(
                 store.init(LocationId(new_id().0))?;
                 Layout::Files(store, dir.clone())
             } else {
-                Layout::Appended(Appended::create(&dir)?)
+                Layout::Appended(Box::new(Appended::create(&dir)?))
             };
             storage(args, &layout, column, round as u64 + 1, &mut tables[0])?;
             drop(layout);

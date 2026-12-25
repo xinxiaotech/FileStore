@@ -159,6 +159,7 @@ pub(crate) fn open_with(
 pub(crate) fn write_locations(
     out: &mut dyn std::io::Write,
     meta: &Meta,
+    layer: &DataLayer,
     live: &locations::LiveLocations,
     daemon: bool,
 ) -> Result<(), Failure> {
@@ -168,7 +169,7 @@ pub(crate) fn write_locations(
     for note in filestore_core::reserve::unreadable(meta).unwrap_or_default() {
         w(out, format!("注意：{note}"))?;
     }
-    let facts = Facts::read(meta, live, daemon)?;
+    let facts = Facts::read(meta, layer, live, daemon)?;
     for l in live.locations() {
         let f = facts.of(&l);
         w(
@@ -186,8 +187,8 @@ pub(crate) fn write_locations(
                     .map_or(String::new(), |e| format!("  最近错误：{e}")),
             ),
         )?;
-        if let Some(d) = f.waiting {
-            w(out, format!("  {d}"))?;
+        for more in [f.merge, f.waiting].into_iter().flatten() {
+            w(out, format!("  {more}"))?;
         }
     }
     Ok(())
@@ -196,13 +197,14 @@ pub(crate) fn write_locations(
 /// 一个存储位置现在的状态和设置，一项一行；另外说出定期检查到期了多少。`daemon` 见 [`write_locations`]。
 pub(crate) fn location_facts(
     meta: &Meta,
+    layer: &DataLayer,
     live: &locations::LiveLocations,
     id: filestore_core::storage::LocationId,
     daemon: bool,
 ) -> Result<Vec<String>, Failure> {
     use filestore_core::periodic::{self, CheckEvery};
     let err = |e: filestore_core::data::DataError| e.to_string();
-    let facts = Facts::read(meta, live, daemon)?;
+    let facts = Facts::read(meta, layer, live, daemon)?;
     let l = live.locations().into_iter().find(|l| l.id == id);
     let l = l.ok_or("它刚被移除了")?;
     let f = facts.of(&l);
@@ -230,9 +232,9 @@ pub(crate) fn location_facts(
     ];
     out.extend(f.error.map(|e| format!("最近错误：{e}")));
     out.extend(f.waiting);
+    out.extend([format!("空间：{}", f.space), f.reserve]);
+    out.extend(f.merge);
     out.extend([
-        format!("空间：{}", f.space),
-        f.reserve,
         format!("{}{due}", f.check_every),
         f.auto_online,
         encryption.to_string(),
@@ -243,6 +245,7 @@ pub(crate) fn location_facts(
 /// 说明存储位置的状态要用的，读一次。
 struct Facts<'a> {
     meta: &'a Meta,
+    layer: &'a DataLayer,
     live: &'a locations::LiveLocations,
     daemon: bool,
     records: Vec<locations::LocationRecord>,
@@ -256,6 +259,8 @@ struct LocationFacts {
     observed: &'static str,
     desired: &'static str,
     space: String,
+    /// 删掉了、还占着的空间，和合并得怎样；没有时不说。
+    merge: Option<String>,
     reserve: String,
     check_every: String,
     auto_online: String,
@@ -267,11 +272,13 @@ struct LocationFacts {
 impl<'a> Facts<'a> {
     fn read(
         meta: &'a Meta,
+        layer: &'a DataLayer,
         live: &'a locations::LiveLocations,
         daemon: bool,
     ) -> Result<Self, Failure> {
         Ok(Self {
             meta,
+            layer,
             live,
             daemon,
             records: locations::list(meta).map_err(|e| e.to_string())?,
@@ -283,12 +290,12 @@ impl<'a> Facts<'a> {
 
     fn of(&self, l: &filestore_core::placement::LocationInfo) -> LocationFacts {
         use filestore_core::placement::ObservedState;
-        use filestore_core::reserve::{resolve, size_text};
+        use filestore_core::reserve::{ReserveLayer, resolve, size_text};
         let (live, daemon) = (self.live, self.daemon);
         let record = self.records.iter().find(|r| r.id == l.id);
         let (setting, layer) = resolve(record.and_then(|r| r.reserve), self.reserve_global);
         let h = live.health_of(l.id);
-        let (total, free) = h.as_ref().map_or((None, None), |h| h.space());
+        let (total, free) = (h.as_ref().and_then(|h| h.stat().total), l.free);
         // 设置里有比例而总空间不知道：比例这部分暂按 0 算，要说出来，不能写成“不保留”。
         let share_unknown = setting.percent.is_some_and(|p| p > 0.0) && total.is_none();
         let reserve = format!(
@@ -299,7 +306,11 @@ impl<'a> Facts<'a> {
                 (b, true) => format!("{}，总空间不知道，比例暂不算", size_text(b)),
                 (b, false) => size_text(b),
             },
-            layer.label(),
+            if l.reserve > setting.effective(total) {
+                ReserveLayer::Merge.label()
+            } else {
+                layer.label()
+            },
             if setting.percent.is_some() {
                 format!("：{}", setting.describe())
             } else {
@@ -336,6 +347,7 @@ impl<'a> Facts<'a> {
             observed,
             desired: desired.and_then(Result::ok).unwrap_or(l.desired.label()),
             space: format!("可用 {} / 总共 {}", known(free), known(total)),
+            merge: self.merge(l),
             reserve,
             check_every: format!("定期检查：{}（{}）", every.describe(), every_layer.label()),
             auto_online: format!(
@@ -352,6 +364,26 @@ impl<'a> Facts<'a> {
                 .or_else(|| live.problem_of(l.id).map(|p| p.text)),
             waiting: waiting.filter(|_| daemon).map(|w| w.describe()),
         }
+    }
+
+    /// 删掉了、还占着多少，什么时候腾出来，腾不出来的原因。
+    fn merge(&self, l: &filestore_core::placement::LocationInfo) -> Option<String> {
+        use filestore_core::reserve::size_text;
+        let st = self.layer.merge_state(l.id)?;
+        // 没有还占着的，也可能还要为旧内容完整地合并一遍。
+        let held = st.text().map(|text| {
+            let how = match st.by_hand() {
+                true => format!("（maintain merge {}）", l.name),
+                false => String::new(),
+            };
+            match l.reclaimable.filter(|h| *h > 0) {
+                Some(h) => format!("删掉了、还占着：{}，{text}{how}", size_text(h)),
+                None => format!("可能还有删掉了的旧内容：{text}{how}"),
+            }
+        });
+        let kept = st.problem.map(|why| format!("有合并不了的：{why}"));
+        let all: Vec<String> = held.into_iter().chain(kept).collect();
+        (!all.is_empty()).then(|| all.join("；"))
     }
 }
 

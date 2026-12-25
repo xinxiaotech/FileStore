@@ -96,9 +96,14 @@ struct ModelBlob {
     durable: Vec<u8>,
 }
 
+/// 给出数据层用的存储：内存里的那个照样记着全部 object、按吩咐出错，可以在它上面加一个真的驱动对照。
+/// 每次重启再调用一次。
+pub type Wrap = Box<dyn Fn(&Arc<MemoryStore>) -> Arc<dyn ObjectStore>>;
+
 pub struct Env {
     meta: Arc<Meta>,
     store: Arc<MemoryStore>,
+    wrap: Wrap,
     control: Control,
     clock: ManualClock,
     compact_threshold: usize,
@@ -114,20 +119,21 @@ impl Env {
 
     /// 刷出之后 tile 里的 slice 数达到 `threshold` 就自动整理。
     pub fn with_compact_threshold(threshold: usize) -> Self {
-        Self::build(threshold, 1)
+        Self::build(threshold, 1, Box::new(|s| s.clone()))
     }
 
-    fn build(threshold: usize, unit: u64) -> Self {
+    fn build(threshold: usize, unit: u64, wrap: Wrap) -> Self {
         let meta = Arc::new(Meta::open_memory().unwrap());
         meta.init(TILE_SIZE * unit, 0).unwrap();
         super::record_locations(&meta, [(LocationId([1; 16]), "l")]);
         let (store, control) = MemoryStore::standalone(None);
         let store = Arc::new(store);
         let clock = ManualClock::new(Timestamp(1_000_000));
-        let layer = Self::layer(&meta, &store, &clock, threshold, unit);
+        let layer = Self::layer(&meta, wrap(&store), &clock, threshold, unit);
         Env {
             meta,
             store,
+            wrap,
             control,
             clock,
             compact_threshold: threshold,
@@ -138,13 +144,12 @@ impl Env {
 
     fn layer(
         meta: &Arc<Meta>,
-        store: &Arc<MemoryStore>,
+        store: Arc<dyn ObjectStore>,
         clock: &ManualClock,
         threshold: usize,
         unit: u64,
     ) -> DataLayer {
-        let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> =
-            vec![(LocationId([1; 16]), store.clone() as Arc<dyn ObjectStore>)];
+        let stores: Vec<(LocationId, Arc<dyn ObjectStore>)> = vec![(LocationId([1; 16]), store)];
         let options = Options {
             max_object_size: MAX_OBJECT_SIZE * unit,
             // 很低的触发条件，让随机测试里也会自动整理。
@@ -164,7 +169,7 @@ impl Env {
     pub fn restart(&mut self) {
         self.layer = Self::layer(
             &self.meta,
-            &self.store,
+            (self.wrap)(&self.store),
             &self.clock,
             self.compact_threshold,
             self.unit,
@@ -322,7 +327,12 @@ fn check<T: PartialEq + std::fmt::Debug>(
 
 /// `unit`：所有的大小和偏移放大的倍数，内容随之放大（见 [`super::stretch`]）。
 pub fn run_actions(actions: &[Action], unit: u64) -> Result<(), String> {
-    let mut env = Env::build(3, unit);
+    run_actions_on(actions, unit, Box::new(|s| s.clone()))
+}
+
+/// 同 [`run_actions`]，数据层用 `wrap` 给出的存储。
+pub fn run_actions_on(actions: &[Action], unit: u64, wrap: Wrap) -> Result<(), String> {
+    let mut env = Env::build(3, unit, wrap);
     let mut live: Vec<ModelBlob> = Vec::new();
     let mut deleted: Vec<BlobId> = Vec::new();
 
@@ -982,9 +992,13 @@ mod tests {
 
     #[test]
     fn data_survives_reopening_on_a_real_directory() {
+        for driver in crate::storage::builtin_drivers() {
+            survives_reopening(&*driver);
+        }
+    }
+
+    fn survives_reopening(driver: &dyn crate::storage::Driver) {
         use crate::storage::Config;
-        use crate::storage::Driver;
-        use crate::storage::local::LocalDirDriver;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("meta.db");
         let disk = dir.path().join("disk");
@@ -996,7 +1010,7 @@ mod tests {
                 meta.init(TILE_SIZE, 0).unwrap();
                 crate::testkit::record_locations(&meta, [(LocationId([1; 16]), "l")]);
             }
-            let store = LocalDirDriver.open(&config).unwrap();
+            let store = driver.open(&config).unwrap();
             if first {
                 store.init(LocationId([1; 16])).unwrap();
             } else {

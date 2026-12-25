@@ -60,9 +60,16 @@ pub(crate) fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             blockers.map(|b| b.waits.clone()),
         );
         let problem = svc.live.problem_of(r.id);
-        let (total, free) = health.as_ref().map_or((None, None), |h| h.space());
+        let stat = health.as_ref().map(|h| h.stat()).unwrap_or_default();
+        let merge = stat.merge.unwrap_or_default();
+        let total = stat.total;
+        // 正在合并的占着的，做完就还回来。
+        let free = stat.free.map(|f| f.saturating_add(merge.copied));
         let free = free.filter(|_| online(r.id));
-        let (setting, layer, reserve) = locations::effective_reserve(r.reserve, global, total);
+        let (setting, layer, reserve) =
+            filestore_core::reserve::effective(r.reserve, global, total, merge.keep_free);
+        // 删掉了、还占着的，和合并得怎样；不用合并的驱动没有。
+        let merging = svc.layer.merge_state(r.id).filter(|_| online(r.id));
         let (check_every, check_from) =
             filestore_core::periodic::resolve(r.check_every, check_global);
         // 按生效的周期现在到期的副本：份数和大小（不定期检查的、读不出来的是 null）。设置周期的
@@ -231,6 +238,31 @@ pub(crate) fn locations_json(svc: &Services) -> Result<String, (u16, String)> {
             ("benchmark", benchmark_api::of_location(svc, r.id, &r.name)),
             ("total", json::opt_u64(total)),
             ("free", json::opt_u64(free)),
+            // 删掉了、还占着的字节数，合并之后才腾出来；删掉就腾出空间的驱动是 null。
+            (
+                "reclaimable",
+                json::opt_u64(stat.reclaimable.filter(|_| online(r.id))),
+            ),
+            (
+                "merge",
+                merging.map_or("null".into(), |m| {
+                    json::object(&[
+                        // 现在是哪种情形，和给人看的一句（没有还占着的是 null）。
+                        ("case", json::string(m.case.name())),
+                        ("text", json::opt_string(m.text().as_deref())),
+                        // 过多久自己再试；不是在等时间的是 null。
+                        (
+                            "retry_ms",
+                            json::opt_u64(m.retry().map(|d| d.as_millis() as u64)),
+                        ),
+                        ("freed", m.freed.to_string()),
+                        ("remaining", m.remaining.to_string()),
+                        ("problem", json::opt_string(m.problem.as_deref())),
+                        // 可能还有该去掉的旧内容：没有还占着的，也还要合并一遍。
+                        ("old_content", m.old.to_string()),
+                    ])
+                }),
+            ),
             // 和它在同一块盘上、因此共用上面两个数的别的存储位置。离线的、驱动给不出的不知道，不在里面。
             (
                 "same_disk",
@@ -279,6 +311,19 @@ fn pending_json(p: &filestore_core::data::PendingDeletes) -> String {
         ("unsized_count", p.unsized_count.to_string()),
         ("first_due_at", p.first_due_ms.to_string()),
         ("last_due_at", p.last_due_ms.to_string()),
+        // 有的一直删不掉：给人看的一句（和命令行一样）、驱动说的原因、从什么时候起；没有是 null。
+        (
+            "problem",
+            p.problem.as_ref().map_or("null".into(), |x| {
+                use filestore_core::clock::{Clock as _, SystemClock};
+                let now = SystemClock.now().0;
+                json::object(&[
+                    ("text", json::string(&x.text(now))),
+                    ("why", json::string(&x.why)),
+                    ("since", x.since_ms.to_string()),
+                ])
+            }),
+        ),
     ])
 }
 
@@ -305,6 +350,16 @@ pub(crate) fn set_desired(svc: &Services, req: &Request) -> R {
     svc.live.release_taken_offline(&svc.layer);
     svc.live.invalidate();
     Ok(ok())
+}
+
+/// `POST /api/location/merge`：现在就合并 `name`，把删掉了、还占着的全部腾出来，立刻返回任务的编号。
+pub(crate) fn merge(svc: &Services, req: &Request) -> R {
+    need_post(req)?;
+    let s = svc
+        .tasks
+        .start_merge(&svc.layer, &svc.events, param(req, "name")?)
+        .map_err(fs_err)?;
+    Ok(crate::tasks_api::submitted_json(s))
 }
 
 /// `POST /api/location/cancel-drain`：取消排空，回答回到了哪个期望状态。

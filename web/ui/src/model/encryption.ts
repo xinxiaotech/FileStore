@@ -71,7 +71,23 @@ export interface LocationEncryption {
   leaked: boolean
   /** 其中被隔离的副本数：不会重写，删掉它们才换得完。 */
   leakedQuarantined: number
+  /** 删掉了、可能还留在大文件里的旧内容（启用加密之前的，或者用可能泄露了的密钥加密的），合并掉才没有；没有是 null。 */
+  oldContent: OldContent | null
 }
+
+/**
+ * bytes 是最多多少，里面可能也有删掉了的新内容；还不知道时是 null。problem 是去不掉的原因。
+ * merge 是那里的合并现在怎样（和存储位置页面、命令行说的是同一句），离线时是 null；canMerge 是现在能要求合并。
+ */
+export interface OldContent {
+  bytes: number | null
+  problem: string | null
+  merge: string | null
+  canMerge: boolean
+}
+
+/** 旧内容最多还有多少：“最多 1.2 GiB”；有去不掉的时，那个文件里的不算在里面。 */
+export const oldContentSize = (o: OldContent): string => (o.bytes == null ? '多少还不知道' : o.bytes === 0 ? (o.problem ? '在去不掉的那个文件里，多少不知道' : '算出来是 0 B，完整合并一遍之后才确定没有') : `最多 ${size(o.bytes)}${o.problem ? '，加上去不掉的那个文件里的' : ''}`)
 
 export interface EncryptionInfo {
   /** 在用的主密钥；还没有用过加密时是 null。 */

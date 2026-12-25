@@ -10,6 +10,8 @@ mod fallback;
 mod kept_keys;
 mod last_look;
 mod location_preview;
+mod merge_rounds;
+mod merging;
 pub mod multi_location;
 pub mod naming;
 pub mod object_store;
@@ -25,6 +27,7 @@ mod reserve;
 mod rules;
 mod snapshot;
 mod tag_policy;
+mod unreadable_segments;
 
 /// 随机测试一半的时候把所有大小放大这么多倍：平时的 object 只有几个字节，小得不会去压缩。
 pub(crate) const STRETCHED: u64 = 1024;

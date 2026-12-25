@@ -19,6 +19,7 @@ mod extents;
 pub(crate) mod forecast;
 mod inspect;
 mod memory;
+pub(crate) mod merge;
 mod pending;
 mod quarantine;
 mod read;
@@ -70,14 +71,16 @@ pub use inspect::{
     BlobStructure, ClauseStatus, FallbackReason, MinCopiesStatus, ObjectDetail, PlacementStatus,
     QuarantinedReplica, Readable, ReplicaInfo, ReplicaLocation, SliceInfo, TileDetail, TileSummary,
 };
-pub use pending::{NOTHING_DELETED_WHILE_HELD, PendingDeletes};
+pub use merge::{Keeper, MergeAsk, MergeCase, MergeReport, MergeState, MergedAt, OldContent};
+pub(crate) use pending::delete_problem;
+pub use pending::{DeleteProblem, NOTHING_DELETED_WHILE_HELD, PendingDeletes};
 pub use quarantine::{
     QuarantineDeleted, QuarantineList, QuarantineReason, QuarantineSelection, QuarantineTotals,
     QuarantinedAt, QuarantinedCopy, Refill,
 };
 use read::ReadFor;
 pub(crate) use read::is_intact;
-pub use reclaim::ReclaimReport;
+pub use reclaim::{NotDeleted, ReclaimReport};
 pub use reconcile::ReconcileReport;
 pub use reconcile::{full_reconcile_requested, request_full_reconcile};
 pub use repair::{PAUSE_MIN_MISSING, PAUSE_MIN_PERCENT, RepairPause, ResumeReport, mass_loss};
@@ -260,6 +263,10 @@ pub struct DataLayer {
     backlog: Arc<Mutex<backlog::Backlog>>,
     /// 最近读过的 object 的内容，只给用户的读取用。
     memory: memory::MemoryCache,
+    /// 各存储位置的合并做得怎样、什么时候再试（见 `merge` 模块）。
+    merging: Mutex<merge::Notes>,
+    /// 删不掉的旧数据过多久再试。
+    delete_rests: Mutex<reclaim::DeleteRests>,
     /// 等待建读缓存的 object（有上限，去重）。
     cache_jobs: Mutex<cache::Jobs>,
     /// 读取时读到损坏的副本的 object，等常驻进程的维护循环核对（有上限，去重，只在内存里）。
@@ -329,6 +336,8 @@ impl DataLayer {
             unreadable: Mutex::default(),
             undecodable: Mutex::default(),
             backlog: Arc::default(),
+            merging: Mutex::default(),
+            delete_rests: Mutex::default(),
             cache_jobs: Mutex::default(),
             suspects: Mutex::default(),
             repair_lock: Mutex::default(),
@@ -443,6 +452,8 @@ impl DataLayer {
             let (Some(total), Some(free)) = (st.total, st.free) else {
                 continue;
             };
+            // 正在合并的占着的，马上还回来。
+            let free = free.saturating_add(st.merge.map_or(0, |m| m.copied));
             let key = st.filesystem.ok_or(l.id);
             let e = seen.entry(key).or_insert((total, free, l.reserve));
             // 各自记着的数不是同一时刻查的，取较小的。
@@ -1007,6 +1018,7 @@ impl DataLayer {
     /// 不再使用一个存储位置。进行中的读写已经拿到的句柄不受影响。
     pub fn detach(&self, id: LocationId) {
         self.stores.write().unwrap().retain(|(i, _)| *i != id);
+        self.merging_detached(id);
     }
 
     /// 运行中接入一个新的存储位置。已经接入的存储位置不能重复接入。
@@ -1017,6 +1029,7 @@ impl DataLayer {
         }
         stores.push((id, store));
         drop(stores);
+        self.merging_reattached(id);
         let now = self.clock.now();
         self.unreadable.lock().unwrap().came_online(id, now);
         true

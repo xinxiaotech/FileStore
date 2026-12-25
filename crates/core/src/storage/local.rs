@@ -10,271 +10,19 @@
 //!   metadata/<名字>            快照区：元数据库快照
 //! ```
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-use crate::util::{hex, parse_hex16, random16};
+use crate::util::hex;
 
+use super::root::{Layout, LinkMode, OBJECT, Root, classify, probe_writable};
 use super::{
     Capabilities, Config, Driver, DriverInfo, Limits, LocationId, ObjectId, ObjectStore, Stat,
-    StorageError,
+    StorageError, sys,
 };
 
 const MIB: u64 = 1024 * 1024;
-
-/// 平台相关的几件事：新建的文件和目录只有属主能访问（Windows 上不设权限位）、
-/// 设备号、目录落盘、可用空间。
-mod sys {
-    use std::fs::{DirBuilder, Metadata, OpenOptions};
-    use std::io;
-    use std::path::Path;
-
-    pub trait Private {
-        fn private(&mut self) -> &mut Self;
-    }
-
-    #[cfg(unix)]
-    impl Private for OpenOptions {
-        fn private(&mut self) -> &mut Self {
-            std::os::unix::fs::OpenOptionsExt::mode(self, 0o600)
-        }
-    }
-    #[cfg(unix)]
-    impl Private for DirBuilder {
-        fn private(&mut self) -> &mut Self {
-            std::os::unix::fs::DirBuilderExt::mode(self, 0o700)
-        }
-    }
-    #[cfg(not(unix))]
-    impl Private for OpenOptions {
-        fn private(&mut self) -> &mut Self {
-            self
-        }
-    }
-    #[cfg(not(unix))]
-    impl Private for DirBuilder {
-        fn private(&mut self) -> &mut Self {
-            self
-        }
-    }
-
-    /// 所在设备的编号，用来发现盘被换掉。Windows 上拿不到，恒为 0，
-    /// 这时只在接入时核对身份标记。
-    #[cfg(unix)]
-    pub fn device_of(meta: &Metadata) -> u64 {
-        std::os::unix::fs::MetadataExt::dev(meta)
-    }
-    #[cfg(not(unix))]
-    pub fn device_of(_: &Metadata) -> u64 {
-        0
-    }
-
-    /// 是不是本进程（或整个系统）打开的文件太多、内存不够：说明不了存储位置有问题。
-    pub fn process_limit(e: &io::Error) -> bool {
-        #[cfg(unix)]
-        let too_many = {
-            use rustix::io::Errno;
-            [Errno::MFILE.raw_os_error(), Errno::NFILE.raw_os_error()]
-        };
-        // ERROR_TOO_MANY_OPEN_FILES
-        #[cfg(windows)]
-        let too_many = [4];
-        #[cfg(not(any(unix, windows)))]
-        let too_many: [i32; 0] = [];
-        e.kind() == io::ErrorKind::OutOfMemory
-            || e.raw_os_error().is_some_and(|c| too_many.contains(&c))
-    }
-
-    /// 之后从 `f` 读到的来自设备，不是系统缓存里以前读过的。Linux 上丢掉这个文件干净的缓存页；
-    /// macOS 上让这个句柄的读写不经过缓存；别的系统没有做。是提示，做不成也照常读。
-    pub fn skip_cache(f: &std::fs::File) {
-        #[cfg(target_os = "linux")]
-        let _ = rustix::fs::fadvise(f, 0, None, rustix::fs::Advice::DontNeed);
-        #[cfg(target_os = "macos")]
-        let _ = rustix::fs::fcntl_nocache(f, true);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = f;
-    }
-
-    /// 把一个已经落盘的文件从系统的缓存里去掉。只有 Linux 上做得到（[`skip_cache`] 对别的句柄之后
-    /// 的读也有效）；macOS 上只能管自己的句柄，已经在缓存里的仍可能从缓存读。
-    pub fn drop_cache(path: &Path) -> bool {
-        cfg!(target_os = "linux") && std::fs::File::open(path).map(|f| skip_cache(&f)).is_ok()
-    }
-
-    /// 文件的内容在盘上从哪里开始（字节）。只有 Linux 上问得到，要文件系统支持（ext4、XFS、Btrfs、NTFS
-    /// 可以，exFAT、FAT 不行）；空文件、还没有定下位置的也说不出。
-    #[cfg(target_os = "linux")]
-    pub fn position(path: &Path) -> Option<u64> {
-        use rustix::ioctl::{Updater, ioctl, opcode};
-        /// 见内核文档 filesystems/fiemap：要问的范围，后面跟着放回答的地方（这里只放一段）。
-        #[repr(C)]
-        #[derive(Default)]
-        struct Request {
-            start: u64,
-            length: u64,
-            flags: u32,
-            mapped: u32,
-            room: u32,
-            reserved: u32,
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct Extent {
-            logical: u64,
-            physical: u64,
-            length: u64,
-            reserved64: [u64; 2],
-            flags: u32,
-            reserved: [u32; 3],
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct Fiemap(Request, Extent);
-        const UNKNOWN: u32 = 2;
-        const FS_IOC_FIEMAP: rustix::ioctl::Opcode = opcode::read_write::<Request>(b'f', 11);
-
-        let file = std::fs::File::open(path).ok()?;
-        let mut map = Fiemap::default();
-        map.0.length = u64::MAX;
-        map.0.room = 1;
-        // SAFETY: 内核读写 `Request` 和它后面 `room` 个 `Extent`，`map` 正好这么大、布局相同。
-        unsafe { ioctl(&file, Updater::<FS_IOC_FIEMAP, Fiemap>::new(&mut map)) }.ok()?;
-        (map.0.mapped > 0 && map.1.flags & UNKNOWN == 0).then_some(map.1.physical)
-    }
-    #[cfg(not(target_os = "linux"))]
-    pub fn position(_: &Path) -> Option<u64> {
-        None
-    }
-
-    /// 目录是不是在网络文件系统里，或者经 FUSE 挂载的目录里（可能是网盘，也可能不是）。只在 Linux
-    /// 上分得出，别的系统上算不在。
-    #[cfg(target_os = "linux")]
-    pub fn on_network(path: &Path) -> bool {
-        // NFS、SMB（三个）、CephFS、9p、AFS、FUSE，见 statfs(2)。
-        const KINDS: [u32; 8] = [
-            0x6969,
-            0x517b,
-            0xff53_4d42,
-            0xfe53_4d42,
-            0x00c3_6400,
-            0x0102_1997,
-            0x5346_414f,
-            0x6573_5546,
-        ];
-        rustix::fs::statfs(path).is_ok_and(|s| KINDS.contains(&(s.f_type as u32)))
-    }
-    #[cfg(not(target_os = "linux"))]
-    pub fn on_network(_: &Path) -> bool {
-        false
-    }
-
-    /// 把目录项落盘。Windows 不能对目录做这件事，文件系统自己的日志保证目录项的顺序。
-    #[cfg(unix)]
-    pub fn sync_dir(path: &Path) -> io::Result<()> {
-        std::fs::File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    pub fn sync_dir(_: &Path) -> io::Result<()> {
-        Ok(())
-    }
-
-    /// 改名，目标已存在时失败、不覆盖。系统或者文件系统没有这样的操作时返回别的错误。
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
-    }
-    #[cfg(windows)]
-    pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
-        let (from, to) = (wide(from), wide(to));
-        // SAFETY: 两个路径都以 0 结尾。没有给“替换已有的”，目标存在时失败。
-        match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } {
-            0 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-    pub fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    /// 目录所在的文件系统的标识：Unix 上是设备号，Windows 上是卷的序列号。
-    #[cfg(unix)]
-    pub fn filesystem_of(path: &Path) -> Option<u64> {
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| std::os::unix::fs::MetadataExt::dev(&m))
-    }
-    #[cfg(windows)]
-    pub fn filesystem_of(path: &Path) -> Option<u64> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut volume = [0u16; 1024];
-        // SAFETY: `wide` 以 0 结尾；`volume` 的长度如实传入。
-        let ok =
-            unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
-        if ok == 0 {
-            return None;
-        }
-        let mut serial = 0u32;
-        // SAFETY: `volume` 由上一步填成以 0 结尾的卷路径；不要的输出传空指针和 0 长度。
-        let ok = unsafe {
-            GetVolumeInformationW(
-                volume.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                &mut serial,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (ok != 0).then_some(u64::from(serial))
-    }
-
-    /// （总空间，普通用户可用空间），单位字节。
-    #[cfg(unix)]
-    pub fn space(path: &Path) -> io::Result<(u64, u64)> {
-        let s = rustix::fs::statvfs(path).map_err(io::Error::from)?;
-        Ok((
-            s.f_blocks.saturating_mul(s.f_frsize),
-            s.f_bavail.saturating_mul(s.f_frsize),
-        ))
-    }
-    #[cfg(windows)]
-    pub fn space(path: &Path) -> io::Result<(u64, u64)> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        // SAFETY: `wide` 以 0 结尾，三个输出指针指向有效的局部变量。
-        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((total, avail))
-    }
-}
-use sys::{Private, device_of};
-pub(crate) use sys::{rename_new, sync_dir};
-
-/// `path` 所在的盘的可用空间。
-pub(crate) fn disk_free(path: &Path) -> io::Result<u64> {
-    Ok(sys::space(path)?.1)
-}
-
-/// 把一个已经落盘的文件从系统的缓存里去掉；做不到时返回假。
-pub(crate) fn drop_file_cache(path: &Path) -> bool {
-    sys::drop_cache(path)
-}
 
 fn default_limits() -> Limits {
     Limits {
@@ -282,15 +30,6 @@ fn default_limits() -> Limits {
         max: 1024 * MIB,
         preferred: 8 * MIB,
     }
-}
-
-/// 把 object 放到最终路径的方式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkMode {
-    /// 硬链接再删除临时文件：目标存在则失败，不会覆盖。
-    HardLink,
-    /// 文件系统不支持硬链接时：在实例内按 id 串行，确认目标不存在再改名。
-    Rename,
 }
 
 /// 本地目录驱动。配置项：
@@ -330,51 +69,28 @@ fn parse(config: &Config) -> Result<Parsed, String> {
     })
 }
 
-/// 把 I/O 错误归入存储层的错误分类。
-fn classify(e: &io::Error) -> StorageError {
-    use io::ErrorKind::*;
-    if sys::process_limit(e) {
-        return StorageError::ProcessLimit(e.to_string());
-    }
-    match e.kind() {
-        NotFound => StorageError::Unavailable,
-        StorageFull | QuotaExceeded => StorageError::NoSpace,
-        ReadOnlyFilesystem => StorageError::ReadOnly,
-        PermissionDenied => StorageError::NeedsAttention(format!("没有权限：{e}")),
-        Interrupted | TimedOut | WouldBlock => StorageError::Transient(e.to_string()),
-        _ => StorageError::Transient(e.to_string()),
-    }
-}
-
-/// 在 `root` 里创建目录 `sub`（可以有几级）。`root` 自己不在时失败，绝不把它建出来：存储位置的目录被
-/// 移走（盘被拔掉、改了名）时，建出来的空目录会占着原来的路径。新建出来的每一级都要把它的名字写进
-/// 上一级并落盘，否则崩溃后新目录里已经落盘的 object 会因为目录项丢失而找不到。
-fn make_dir(root: &Path, sub: &Path) -> io::Result<()> {
-    if root.join(sub).is_dir() {
-        return Ok(());
-    }
-    let mut parent = root.to_path_buf();
-    for level in sub.components() {
-        let dir = parent.join(level);
-        // 只建这一级：上一级（包括 `root`）不在时系统报“不存在”，不看一眼再建，免得中间被移走。
-        match DirBuilder::new().private().create(&dir) {
-            Ok(()) => sync_dir(&parent)?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        parent = dir;
-    }
-    Ok(())
-}
-
 impl Driver for LocalDirDriver {
     fn info(&self) -> DriverInfo {
         DriverInfo {
-            name: "local-dir".into(),
+            name: Layout::Files.driver().into(),
             description: "把 object 存成本地目录下的文件".into(),
             default_limits: default_limits(),
             capabilities: Capabilities::default(),
         }
+    }
+
+    fn settings(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("path", "目录，要已经存在（必填）"),
+            (
+                "max_object_size",
+                "object 大小的上限，字节（可选，默认 1 GiB）",
+            ),
+            (
+                "link",
+                "hardlink 或 rename：把写好的文件放到位的办法，没有硬链接的文件系统（exFAT）用 rename（可选，默认 hardlink）",
+            ),
+        ]
     }
 
     fn check(&self, config: &Config) -> Result<(), String> {
@@ -389,7 +105,8 @@ impl Driver for LocalDirDriver {
         if p.path.join(".location").exists() {
             return Ok(());
         }
-        probe_writable(&p.path).map_err(|e| format!("目录不可写，或文件系统缺少需要的操作：{e}"))
+        probe_writable(&p.path, p.link)
+            .map_err(|e| format!("目录不可写，或文件系统缺少需要的操作：{e}"))
     }
 
     fn open(&self, config: &Config) -> Result<Box<dyn ObjectStore>, StorageError> {
@@ -398,289 +115,44 @@ impl Driver for LocalDirDriver {
     }
 }
 
-/// 在目录里实测创建、`fsync`、硬链接、改名和删除，完成后清理。
-fn probe_writable(root: &Path) -> io::Result<()> {
-    let name = format!(".probe-{}", hex(&random16()));
-    make_dir(root, Path::new(&name))?;
-    let dir = root.join(name);
-    let result = (|| {
-        let a = dir.join("a");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .private()
-            .open(&a)?;
-        f.write_all(b"probe")?;
-        f.sync_all()?;
-        fs::hard_link(&a, dir.join("b"))?;
-        fs::rename(dir.join("b"), dir.join("c"))?;
-        sync_dir(&dir)?;
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&dir);
-    result
-}
-
-/// 实例拿着根目录的哪种权利。
-enum Hold {
-    /// 刚打开，还没有确认这里就是要用的那个存储位置：什么也不建、不删，只能查看。用
-    /// [`ObjectStore::claim`] 接入，或者用 [`ObjectStore::init`] 新建之后才能存取。
-    Unclaimed,
-    /// 持有独占锁。
-    Locked(File),
-    /// 只读地看一眼（[`LocalStore::read_only`]）：不上锁，什么也不写。
-    ReadOnly,
-    Closed,
-}
-
-/// 写入时在 incoming/ 里起的临时文件名的开头：object 的和快照的。之后是 `.` 和 32 个十六进制字符。
-/// 目录成为存储位置之前里面就可能有别人的文件，用日期、校验和起的名字不能和它一样。
-const OBJECT: &str = "filestore-object";
-const SNAPSHOT: &str = "filestore-snapshot";
-
-/// 一个新的临时文件名：每次写入各用各的，互不冲突。
-fn temp_name(what: &str) -> String {
-    format!("{what}.{}", hex(&random16()))
-}
-
-/// 是不是 [`temp_name`] 起的名字。
-fn is_temp_name(name: &str) -> bool {
-    name.split_once('.').is_some_and(|(what, tag)| {
-        matches!(what, OBJECT | SNAPSHOT)
-            && tag.len() == 32
-            && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
-
-struct Inner {
-    hold: Hold,
-    /// 接入时读到的身份标记，用于设备变化时重新核对。
-    expected: Option<LocationId>,
-}
-
 pub struct LocalStore {
-    root: PathBuf,
+    root: Root,
     limits: Limits,
-    link: LinkMode,
-    device: u64,
-    /// 打开时看的，见 [`ObjectStore::network`]。
-    network: bool,
-    inner: Mutex<Inner>,
-    /// `Rename` 方式下，保证“确认不存在再改名”不被同一实例内的并发打断。
-    place: Mutex<()>,
 }
 
 impl LocalStore {
     fn open(p: Parsed) -> Result<Self, StorageError> {
-        let meta = fs::metadata(&p.path).map_err(|e| classify(&e))?;
-        if !meta.is_dir() {
-            return Err(StorageError::NeedsAttention(format!(
-                "{} 不是目录",
-                p.path.display()
-            )));
-        }
         Ok(Self {
-            network: sys::on_network(&p.path),
-            root: p.path,
+            root: Root::open(p.path, p.link, Layout::Files)?,
             limits: p.limits,
-            link: p.link,
-            device: device_of(&meta),
-            inner: Mutex::new(Inner {
-                hold: Hold::Unclaimed,
-                expected: None,
-            }),
-            place: Mutex::new(()),
         })
     }
 
     /// 只读地打开一个目录，恢复元数据库时读里面的身份标记和快照用：什么也不建、不删，不要求目录
     /// 可写，也不要求它是存储位置。正被另一个实例使用时照样能读（见 [`LocalStore::in_use`]）。
     pub fn read_only(path: &Path) -> Result<Self, StorageError> {
-        let store = Self::open(Parsed {
-            path: path.to_path_buf(),
+        Ok(Self {
+            root: Root::read_only(path.to_path_buf(), Layout::Files)?,
             limits: default_limits(),
-            link: LinkMode::HardLink,
-        })?;
-        store.inner.lock().unwrap().hold = Hold::ReadOnly;
-        Ok(store)
+        })
     }
 
     /// 目录是不是正被另一个实例独占着。只看已有的锁文件，没有就不建。
     pub fn in_use(&self) -> bool {
-        File::open(self.root.join(".lock"))
-            .is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
-    }
-
-    /// 上独占锁。
-    fn take_lock(&self, inner: &mut Inner) -> Result<(), StorageError> {
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .private()
-            .open(self.root.join(".lock"))
-            .map_err(|e| classify(&e))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(StorageError::Busy(String::new()));
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(classify(&e)),
-        }
-        inner.hold = Hold::Locked(lock);
-        Ok(())
-    }
-
-    /// 清掉崩溃时留在 incoming/ 里的临时文件。只在持有独占锁、确认是自己的存储位置之后调用，这时
-    /// 遗留的必是崩溃留下的。只删驱动自己起的名字：目录成为存储位置之前里面就可能有别人的文件。
-    fn clean_incoming(&self) {
-        if let Ok(entries) = fs::read_dir(self.root.join("incoming")) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_str().is_some_and(is_temp_name) {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-    }
-
-    fn marker(&self) -> PathBuf {
-        self.root.join(".location")
-    }
-
-    fn read_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
-        let read = || {
-            let mut f = File::open(self.marker())?;
-            if from_device {
-                sys::skip_cache(&f);
-            }
-            io::read_to_string(&mut f)
-        };
-        match read() {
-            Ok(s) => parse_hex16(&s)
-                .map(|b| Some(LocationId(b)))
-                .ok_or_else(|| StorageError::NeedsAttention("身份标记内容无法识别".into())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // 标记不存在，区分“目录不见了”和“这个目录没有标记”。
-                if self.root.is_dir() {
-                    Ok(None)
-                } else {
-                    Err(StorageError::Unavailable)
-                }
-            }
-            Err(e) => Err(classify(&e)),
-        }
-    }
-
-    /// 存取数据之前的检查：已经接入或新建，加上 [`LocalStore::guard_present`]。
-    fn guard(&self) -> Result<(), StorageError> {
-        if matches!(self.inner.lock().unwrap().hold, Hold::Unclaimed) {
-            return Err(StorageError::NeedsAttention("还没有核对身份标记".into()));
-        }
-        self.guard_present()
-    }
-
-    /// 写入和删除之前的检查：不是只读打开的，加上 [`LocalStore::guard`]。
-    fn guard_write(&self) -> Result<(), StorageError> {
-        if matches!(self.inner.lock().unwrap().hold, Hold::ReadOnly) {
-            return Err(StorageError::ReadOnly);
-        }
-        self.guard()
-    }
-
-    fn check_identity(&self, from_device: bool) -> Result<Option<LocationId>, StorageError> {
-        self.guard_present()?;
-        let id = self.read_identity(from_device)?;
-        self.inner.lock().unwrap().expected = id;
-        Ok(id)
-    }
-
-    /// 没有关闭，目录还在，所在设备没有变（盘没被换掉或没挂载）。
-    ///
-    /// 访问目录时不拿着 `inner` 的锁：目录所在的文件系统卡住时，`close` 还能马上放开独占锁。
-    fn guard_present(&self) -> Result<(), StorageError> {
-        let expected = {
-            let inner = self.inner.lock().unwrap();
-            if matches!(inner.hold, Hold::Closed) {
-                return Err(StorageError::Unavailable);
-            }
-            inner.expected
-        };
-        let meta = fs::metadata(&self.root).map_err(|e| classify(&e))?;
-        if device_of(&meta) != self.device {
-            // 设备变了：重新核对标记，和接入时一致才继续。
-            let now = self.read_identity(false)?;
-            if expected.is_none() || now != expected {
-                return Err(StorageError::IdentityMismatch);
-            }
-        }
-        Ok(())
-    }
-
-    /// 建好根目录里面的目录 `dir`；根目录不在时失败（见 [`make_dir`]）。
-    fn make_parent(&self, dir: &Path) -> io::Result<()> {
-        let sub = dir.strip_prefix(&self.root).expect("在根目录里面");
-        make_dir(&self.root, sub)
+        self.root.in_use()
     }
 
     fn object_path(&self, id: ObjectId) -> PathBuf {
         let h = hex(&id.0);
-        self.root.join("object").join(&h[0..2]).join(&h)
+        self.root.path().join("object").join(&h[0..2]).join(&h)
     }
 }
 
 impl ObjectStore for LocalStore {
     fn put(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
-        self.guard_write()?;
+        self.root.guard_write()?;
         let target = self.object_path(id);
-        let incoming = self.root.join("incoming");
-        make_dir(&self.root, Path::new("incoming")).map_err(|e| classify(&e))?;
-        let tmp = incoming.join(temp_name(OBJECT));
-        let written = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .private()
-                .open(&tmp)?;
-            f.write_all(data)?;
-            f.sync_all()
-        })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(classify(&e));
-        }
-        let parent = target.parent().expect("object 路径总有父目录");
-        if let Err(e) = self.make_parent(parent) {
-            let _ = fs::remove_file(&tmp);
-            return Err(classify(&e));
-        }
-        let placed = match self.link {
-            LinkMode::HardLink => match fs::hard_link(&tmp, &target) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&tmp);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            LinkMode::Rename => {
-                let _serial = self.place.lock().unwrap();
-                if target.exists() {
-                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
-                } else {
-                    fs::rename(&tmp, &target)
-                }
-            }
-        };
-        match placed {
-            Ok(()) => sync_dir(parent).map_err(|e| classify(&e)),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    Err(StorageError::AlreadyExists)
-                } else {
-                    Err(classify(&e))
-                }
-            }
-        }
+        self.root.write_new(OBJECT, &target, |f| f.write_all(data))
     }
 
     fn get(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
@@ -692,11 +164,11 @@ impl ObjectStore for LocalStore {
     }
 
     fn delete(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.guard_write()?;
+        self.root.guard_write()?;
         match fs::remove_file(self.object_path(id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.guard_root_present()?;
+                self.root.guard_root_present()?;
                 Err(StorageError::NotFound)
             }
             Err(e) => Err(classify(&e)),
@@ -704,13 +176,7 @@ impl ObjectStore for LocalStore {
     }
 
     fn stat(&self) -> Result<Stat, StorageError> {
-        self.guard()?;
-        let (total, free) = sys::space(&self.root).map_err(|e| classify(&e))?;
-        Ok(Stat {
-            total: Some(total),
-            free: Some(free),
-            filesystem: sys::filesystem_of(&self.root),
-        })
+        self.root.stat()
     }
 
     fn limits(&self) -> Limits {
@@ -727,194 +193,61 @@ impl ObjectStore for LocalStore {
 
     /// 网络上的不问：多半说不出，白打开一次文件。
     fn position(&self, id: ObjectId) -> Option<u64> {
-        if self.network {
+        if self.root.network() {
             return None;
         }
         sys::position(&self.object_path(id))
     }
 
     fn network(&self) -> bool {
-        self.network
+        self.root.network()
     }
 
     fn identity(&self) -> Result<Option<LocationId>, StorageError> {
-        self.check_identity(false)
+        self.root.check_identity(false)
     }
 
     fn identity_from_device(&self) -> Result<Option<LocationId>, StorageError> {
-        self.check_identity(true)
+        self.root.check_identity(true)
     }
 
     fn claim(&self, expected: LocationId) -> Result<(), StorageError> {
-        let matches = || Ok::<_, StorageError>(self.identity()? == Some(expected));
-        if !matches()? {
-            return Err(StorageError::IdentityMismatch);
-        }
-        {
-            let mut inner = self.inner.lock().unwrap();
-            match inner.hold {
-                Hold::Unclaimed => self.take_lock(&mut inner)?,
-                Hold::Locked(_) => return Ok(()),
-                Hold::ReadOnly => return Err(StorageError::ReadOnly),
-                Hold::Closed => return Err(StorageError::Unavailable),
-            }
-        }
-        // 上锁期间盘可能刚被换掉：再核对一次，才动里面的文件。
-        if !matches()? {
-            self.close()?;
-            return Err(StorageError::IdentityMismatch);
-        }
-        self.clean_incoming();
-        Ok(())
+        self.root.claim(expected).map(drop)
     }
 
     fn init(&self, id: LocationId) -> Result<(), StorageError> {
-        self.guard_present()?;
-        let fresh = {
-            let mut inner = self.inner.lock().unwrap();
-            match inner.hold {
-                Hold::Unclaimed => {
-                    self.take_lock(&mut inner)?;
-                    true
-                }
-                Hold::ReadOnly => return Err(StorageError::ReadOnly),
-                Hold::Locked(_) | Hold::Closed => false,
-            }
-        };
-        let mut f = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .private()
-            .open(self.marker())
-        {
-            Ok(f) => f,
-            Err(e) => {
-                // 没有新建成：不留着上面刚拿到的权利，放开锁。
-                if fresh {
-                    self.inner.lock().unwrap().hold = Hold::Unclaimed;
-                }
-                return Err(if e.kind() == io::ErrorKind::AlreadyExists {
-                    StorageError::AlreadyExists
-                } else {
-                    classify(&e)
-                });
-            }
-        };
-        f.write_all(hex(&id.0).as_bytes())
-            .map_err(|e| classify(&e))?;
-        f.sync_all().map_err(|e| classify(&e))?;
-        make_dir(&self.root, Path::new("incoming")).map_err(|e| classify(&e))?;
-        make_dir(&self.root, Path::new("object")).map_err(|e| classify(&e))?;
-        sync_dir(&self.root).map_err(|e| classify(&e))?;
-        self.inner.lock().unwrap().expected = Some(id);
-        Ok(())
+        self.root.init(id)
     }
 
     fn close(&self) -> Result<(), StorageError> {
-        let mut inner = self.inner.lock().unwrap();
-        if let Hold::Locked(lock) = std::mem::replace(&mut inner.hold, Hold::Closed) {
-            let _ = lock.unlock();
-        }
-        Ok(())
+        self.root.close()
     }
 
     fn put_snapshot(&self, name: &str, src: &mut dyn Read, _len: u64) -> Result<(), StorageError> {
-        self.guard_write()?;
-        let target = self.snapshot_path(name)?;
-        let incoming = self.root.join("incoming");
-        make_dir(&self.root, Path::new("incoming")).map_err(|e| classify(&e))?;
-        let tmp = incoming.join(temp_name(SNAPSHOT));
-        let written = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .private()
-                .open(&tmp)?;
-            io::copy(src, &mut f)?;
-            f.sync_all()
-        })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(classify(&e));
-        }
-        let parent = target.parent().expect("快照路径总有父目录");
-        if let Err(e) = self.make_parent(parent) {
-            let _ = fs::remove_file(&tmp);
-            return Err(classify(&e));
-        }
-        let placed = self.place_new(&tmp, &target);
-        match placed {
-            Ok(()) => sync_dir(parent).map_err(|e| classify(&e)),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    Err(StorageError::AlreadyExists)
-                } else {
-                    Err(classify(&e))
-                }
-            }
-        }
+        self.root.put_snapshot(name, src)
     }
 
     fn get_snapshot(&self, name: &str, dst: &mut dyn Write) -> Result<u64, StorageError> {
-        self.guard()?;
-        let mut f = match File::open(self.snapshot_path(name)?) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.guard_root_present()?;
-                return Err(StorageError::NotFound);
-            }
-            Err(e) => return Err(classify(&e)),
-        };
-        // 读出的错误按存储位置的问题分类；写不进 `dst` 是调用方那一侧的问题，也只能这样报。
-        io::copy(&mut f, dst).map_err(|e| classify(&e))
+        self.root.get_snapshot(name, dst)
     }
 
     fn list_snapshots(&self) -> Result<Vec<String>, StorageError> {
-        self.guard()?;
-        let entries = match fs::read_dir(self.root.join("metadata")) {
-            Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.guard_root_present()?;
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(classify(&e)),
-        };
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| classify(&e))?;
-            if entry.file_type().is_ok_and(|t| t.is_file())
-                && let Some(n) = entry.file_name().to_str()
-                && super::snapshot_name_ok(n)
-            {
-                names.push(n.to_string());
-            }
-        }
-        names.sort();
-        Ok(names)
+        self.root.list_snapshots()
     }
 
     fn delete_snapshot(&self, name: &str) -> Result<(), StorageError> {
-        self.guard_write()?;
-        match fs::remove_file(self.snapshot_path(name)?) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.guard_root_present()?;
-                Err(StorageError::NotFound)
-            }
-            Err(e) => Err(classify(&e)),
-        }
+        self.root.delete_snapshot(name)
     }
 }
 
 impl LocalStore {
     fn read_object(&self, id: ObjectId, from_device: bool) -> Result<Vec<u8>, StorageError> {
-        self.guard()?;
+        self.root.guard()?;
         let mut f = match File::open(self.object_path(id)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // 目录整个不见了是不可用，只是这个 object 不在才是不存在。
-                self.guard_root_present()?;
+                self.root.guard_root_present()?;
                 return Err(StorageError::NotFound);
             }
             Err(e) => return Err(classify(&e)),
@@ -926,47 +259,11 @@ impl LocalStore {
         f.read_to_end(&mut buf).map_err(|e| classify(&e))?;
         Ok(buf)
     }
-
-    /// 快照区里名叫 `name` 的文件的路径；名字不合法时拒绝，免得写到快照区外面。
-    fn snapshot_path(&self, name: &str) -> Result<PathBuf, StorageError> {
-        if !super::snapshot_name_ok(name) {
-            return Err(StorageError::NeedsAttention(format!(
-                "快照的名字不合法：{name}"
-            )));
-        }
-        Ok(self.root.join("metadata").join(name))
-    }
-
-    /// 把写好的临时文件放到 `target`，目标已存在则失败（错误种类是已存在），不覆盖。
-    fn place_new(&self, tmp: &Path, target: &Path) -> io::Result<()> {
-        match self.link {
-            LinkMode::HardLink => {
-                fs::hard_link(tmp, target)?;
-                let _ = fs::remove_file(tmp);
-                Ok(())
-            }
-            LinkMode::Rename => {
-                let _serial = self.place.lock().unwrap();
-                if target.exists() {
-                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
-                } else {
-                    fs::rename(tmp, target)
-                }
-            }
-        }
-    }
-
-    fn guard_root_present(&self) -> Result<(), StorageError> {
-        if self.root.is_dir() {
-            Ok(())
-        } else {
-            Err(StorageError::Unavailable)
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::root::{is_temp_name, make_dir, temp_name};
     use super::*;
     use std::sync::Arc;
 
@@ -991,6 +288,39 @@ mod tests {
         let store = open(dir.path(), &[]).unwrap();
         store.init(lid(1)).unwrap();
         (dir, store)
+    }
+
+    /// 盘没了、路径上只剩空的挂载点，写入在那之前就通过了检查时也一样：什么也不建，不说写成了。这里设备号没有
+    /// 变，所以写入之前的检查看不出来。
+    #[test]
+    fn a_bare_mount_point_is_never_written_to() {
+        for link in ["hardlink", "rename"] {
+            let t = tempfile::tempdir().unwrap();
+            let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
+            fs::create_dir(&root).unwrap();
+            let s = open(&root, &[("link", link)]).unwrap();
+            s.init(lid(1)).unwrap();
+            fs::rename(&root, &disk).unwrap();
+            fs::create_dir(&root).unwrap();
+            assert_eq!(s.put(oid(1), b"x"), Err(StorageError::Unavailable));
+            assert_eq!(
+                s.put_snapshot("fs-a.db", &mut &b"x"[..], 1),
+                Err(StorageError::IdentityMismatch)
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_location_copied_without_its_empty_directories_can_be_written_to() {
+        let (dir, s) = fresh();
+        s.close().unwrap();
+        fs::remove_dir(dir.path().join("incoming")).unwrap();
+        fs::remove_dir(dir.path().join("object")).unwrap();
+        let s = open(dir.path(), &[]).unwrap();
+        s.claim(lid(1)).unwrap();
+        s.put(oid(1), b"x").unwrap();
+        assert_eq!(s.get(oid(1)).unwrap(), b"x");
     }
 
     #[test]

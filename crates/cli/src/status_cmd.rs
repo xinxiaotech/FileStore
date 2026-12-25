@@ -39,7 +39,7 @@ pub(crate) fn print_status(
     daemon: bool,
 ) -> Result<(), Failure> {
     writeln!(out, "存储位置：").map_err(|e| e.to_string())?;
-    write_locations(out, meta, live, daemon)?;
+    write_locations(out, meta, layer, live, daemon)?;
     let survey = layer.survey().map_err(|e| e.to_string())?;
     let (total, free) = layer.capacity();
     writeln!(
@@ -142,6 +142,7 @@ pub(crate) fn print_status(
         let what = match (held, p.offline) {
             (true, _) => "：恢复后保护解除之后才删",
             (_, true) => "",
+            _ if p.problem.is_some() => "",
             _ => {
                 "：到期后运行 maintain reclaim，或让 serve 自动回收；不想等用 maintain reclaim --now"
             }
