@@ -26,6 +26,7 @@ use super::merge::Merging;
 use super::recover::NewDirectory;
 use super::simulated::{Fault, Random, Sim, Unsynced};
 use super::{Engine, Tuning};
+use crate::testkit::plug::Plug;
 
 fn open(sim: &Sim) -> Engine {
     Engine::open(sim.files(), LOCATION, small(), true).unwrap()
@@ -2209,20 +2210,18 @@ fn a_location_copied_without_its_empty_directories_can_merge() {
 #[test]
 fn files_missing_on_another_disk_are_not_taken_as_removed() {
     let t = tempfile::tempdir().unwrap();
-    let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
-    std::fs::create_dir(&root).unwrap();
+    let root = t.path().join("mnt");
+    let plug = Plug::new(&root);
     let s = store(&root, small());
     s.init(LOCATION).unwrap();
     (0..8).for_each(|n| s.put(oid(n), &content(n)).unwrap());
-    std::fs::rename(&root, &disk).unwrap();
-    std::fs::create_dir(&root).unwrap();
+    plug.leave_bare();
     let o = store(&root, small());
     o.init(LocationId([9; 16])).unwrap();
     o.close().unwrap();
     (0..8).for_each(|n| s.delete(oid(n)).unwrap());
     assert!(s.settle_deletes().is_err());
-    std::fs::remove_dir_all(&root).unwrap();
-    std::fs::rename(&disk, &root).unwrap();
+    plug.put_back();
     s.settle_deletes().unwrap();
     s.close().unwrap();
     let s = store(&root, small());
@@ -2411,8 +2410,8 @@ fn tree(dir: &Path) -> BTreeSet<std::path::PathBuf> {
 fn nothing_is_created_where_another_disk_is_mounted_now() {
     for (other, merging) in [(false, false), (false, true), (true, false), (true, true)] {
         let t = tempfile::tempdir().unwrap();
-        let (root, disk) = (t.path().join("mnt"), t.path().join("disk"));
-        std::fs::create_dir(&root).unwrap();
+        let root = t.path().join("mnt");
+        let plug = Plug::new(&root);
         let s = store(&root, small());
         s.init(LOCATION).unwrap();
         if merging {
@@ -2420,9 +2419,8 @@ fn nothing_is_created_where_another_disk_is_mounted_now() {
             (0..20).step_by(2).for_each(|n| s.delete(oid(n)).unwrap());
         }
         s.settle_deletes().unwrap();
-        let files = self::disk(&root);
-        std::fs::rename(&root, &disk).unwrap();
-        std::fs::create_dir(&root).unwrap();
+        let files = disk(&root);
+        plug.leave_bare();
         if other {
             let o = store(&root, small());
             o.init(LocationId([9; 16])).unwrap();
@@ -2441,8 +2439,7 @@ fn nothing_is_created_where_another_disk_is_mounted_now() {
         assert!(kept.is_err(), "别的盘 {other}：{kept:?}");
         assert_eq!(tree(&root), before, "别的盘 {other}，合并 {merging}");
         // 盘回来了：以前的都在，照常能写。
-        std::fs::remove_dir_all(&root).unwrap();
-        std::fs::rename(&disk, &root).unwrap();
+        plug.put_back();
         s.put(oid(51), &content(51)).unwrap();
         s.close().unwrap();
         let s = store(&root, small());

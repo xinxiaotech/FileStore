@@ -720,7 +720,7 @@ fn open_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// 不再用 `name` 了：几秒之内它的文件都关掉了。
 #[cfg(target_os = "linux")]
 fn assert_released(r: &Rig, name: &str, what: &str) {
-    let dir = r.w.location_dir(name);
+    let dir = r.w.location_dir(name).canonicalize().unwrap();
     assert!(!open_in(&dir).is_empty(), "{what}：没有测到要测的");
     locations::set_desired(&r.w.r().meta, name, crate::placement::DesiredState::Offline).unwrap();
     r.w.r().live.release_taken_offline(&r.w.r().layer);

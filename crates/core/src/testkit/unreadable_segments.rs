@@ -10,10 +10,41 @@ use crate::data::{BlobId, MergeAsk};
 use crate::locations;
 use crate::placement::DesiredState;
 
-/// 读不出来的一个段文件：原处换成打不开的东西（用什么用户运行都一样）。
+/// 读不出来的一个段文件（用什么用户运行都一样）：原处换成打不开的东西；Windows 上是别的程序独占着它。
 struct Cut {
+    #[cfg(unix)]
     at: PathBuf,
+    #[cfg(unix)]
     away: PathBuf,
+    #[cfg(windows)]
+    held: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Cut {
+    fn new(world: &World, at: PathBuf) -> Self {
+        let away = world.dir.path().join("away.seg");
+        std::fs::rename(&at, &away).unwrap();
+        std::os::unix::fs::symlink(&at, &at).unwrap();
+        Self { at, away }
+    }
+    fn heal(self) {
+        std::fs::remove_file(&self.at).unwrap();
+        std::fs::rename(&self.away, &self.at).unwrap();
+    }
+}
+
+#[cfg(windows)]
+impl Cut {
+    fn new(_: &World, at: PathBuf) -> Self {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut o = std::fs::OpenOptions::new();
+        let held = o.read(true).share_mode(0).open(at).unwrap();
+        Self { held }
+    }
+    fn heal(self) {
+        drop(self.held);
+    }
 }
 
 impl World {
@@ -26,25 +57,16 @@ impl World {
     /// 重新启动，这次 `at` 读不出来。
     fn restart_without(&mut self, at: PathBuf) -> Cut {
         self.stop();
-        let away = self.dir.path().join("away.seg");
-        std::fs::rename(&at, &away).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&at, &at).unwrap();
-        #[cfg(not(unix))]
-        std::fs::create_dir(&at).unwrap();
+        let cut = Cut::new(self, at);
         self.start();
         assert!(self.r().problems.is_empty());
-        Cut { at, away }
+        cut
     }
 
     /// 又读得出来了，重新启动。
     fn restart_with(&mut self, cut: Cut) {
         self.stop();
-        #[cfg(unix)]
-        std::fs::remove_file(&cut.at).unwrap();
-        #[cfg(not(unix))]
-        std::fs::remove_dir(&cut.at).unwrap();
-        std::fs::rename(&cut.away, &cut.at).unwrap();
+        cut.heal();
         self.start();
         assert!(self.r().problems.is_empty());
     }
