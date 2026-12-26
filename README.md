@@ -116,6 +116,7 @@ filestore service install
 - **开机就启动，不等登录**（只有 Linux）：加 `--boot`。退出登录之后也继续运行。它打开 systemd 的 linger，这对你的**全部**用户服务都生效，不只是 FileStore；命令会列出别的受影响的，卸载时关掉。
 - **查看、停止、启动**：`filestore service status`（在不在运行、日志在哪里）、`filestore service stop`、`filestore service start`。
 - **卸载**：`filestore service uninstall`。只去掉登记和记下的登录，文件系统和数据不动。
+- **NixOS**：不用这条命令，用 flake 里的模块，见[在 NixOS 上使用](docs/guide/nixos.md)。
 - **换了程序的位置**：再运行一次 `filestore service install`。
 
 | 系统 | 用的是 | 出错退出后 | 有没有试过 |
