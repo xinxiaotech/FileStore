@@ -36,6 +36,9 @@ fn config(o: &MountOptions) -> Config {
         MountOption::Subtype("filestore".into()),
         // 权限由内核查，不能去掉：见 [`CHECKED_BY_KERNEL`]。
         MountOption::DefaultPermissions,
+        // 网页和命令行能把文件的属主改成 root、设上 setuid 位：不能让它在这台机器上起作用。
+        MountOption::NoSuid,
+        MountOption::NoDev,
     ];
     if o.read_only {
         cfg.mount_options.push(MountOption::RO);
