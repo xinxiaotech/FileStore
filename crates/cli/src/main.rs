@@ -4,7 +4,7 @@
 //!   `maintain_cmd`、`waiting_cmd`、`quarantine_cmd`、`status_cmd`、`check_cmd`、`tasks_cmd`、`policy_cmd`、
 //!   `rules_cmd`、`key_cmd`、`benchmark_cmd`、`drivers_cmd`。`open`：按需要打开元数据库和存储位置。
 //! - `daemon`、`serve`：常驻进程（serve、mount）；`client`：发现常驻进程时把命令转给它；
-//!   `remote`：两者之间的本地协议；`mounts`：挂载管理；`local_config`：本机配置（要自动挂载的挂载）。
+//!   `remote`：两者之间的本地协议；`mounts`：挂载管理；`service`：登记成系统服务；`local_config`：本机配置（要自动挂载的挂载）。
 //! - `files`、`blob`：文件和 blob 命令；`key_cmd`：主密钥和加密的命令；`benchmark_cmd`：测速的命令。`drivers_cmd`：外部驱动的命令，和
 //!   这个进程用的驱动。
 
@@ -35,6 +35,7 @@ mod quarantine_cmd;
 mod remote;
 mod rules_cmd;
 mod serve;
+mod service;
 mod status_cmd;
 mod tasks_cmd;
 mod time_text;

@@ -98,53 +98,31 @@ filestore policy set --copies 2      # 每个 object 存两份，要有两个存
 2. `filestore driver enable <id> --yes`，每次改了文件都要重新启用；目录里多出一个文件也算改了，所以驱动不要往自己的目录里写东西。用户给的目录里可能原来就有东西：清理和撤销（`uninit`）时只删驱动自己建的，别人的空目录也不能删。启动时的当前目录是系统给它的工作目录，不是驱动目录：`command` 里要用自己目录里的文件写成 `{dir}/driver.py`。
 3. `filestore driver test <id> -c 键=值`：逐项检查只创建不覆盖、并发、独占、关掉重开、写到一半被强行结束、撤销新建时不动用户原来的目录等，不对的写明哪里不对；按 Ctrl-C 会先删掉测试写下的东西再退出。写到标准错误的内容会带着驱动的名字显示出来。
 
-## 自动挂载与随系统启动
+## 自动挂载与自动启动
 
 挂载时勾上“服务启动时自动挂载”（命令行是 `filestore mount <目录> --auto-mount`，要先有运行中的 `serve`），这个挂载就记在这台机器的用户配置目录里（Linux `~/.config/filestore`，macOS `~/Library/Application Support/FileStore`，Windows `%LOCALAPPDATA%\FileStore`），不进元数据库；以后 `serve` 每次启动时自动挂上。`filestore mounts` 列出挂载和自动挂载的记录。
 
-FileStore 不会自己随系统启动。要开机或登录后就有网页界面和挂载，用系统自带的办法让 `filestore serve` 随登录启动，例如（把路径换成自己的；元数据库不在默认位置时加上 `--db`）：
+要登录后就有网页界面和挂载，把它登记成系统服务。先创建好文件系统（`filestore fs create`，或者运行 `filestore serve` 在网页上创建，再停掉它），然后运行：
 
-Linux（systemd 用户服务）：写入 `~/.config/systemd/user/filestore.service`，再运行 `systemctl --user enable --now filestore`。要在登录之前就启动，再运行一次 `loginctl enable-linger`。
-
-```ini
-[Unit]
-Description=FileStore
-
-[Service]
-ExecStart=/usr/local/bin/filestore serve
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
+```sh
+filestore service install
 ```
 
-macOS（launchd）：写入 `~/Library/LaunchAgents/filestore.plist`，再运行 `launchctl load ~/Library/LaunchAgents/filestore.plist`。
+它马上启动，以后每次登录后自动启动 `serve`，不需要管理员权限。
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>filestore</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/local/bin/filestore</string>
-    <string>serve</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-```
+- **改监听地址、登录**：`FILESTORE_AUTH=用户名:密码 filestore service install --listen 0.0.0.0:8080`。已经登记过的，再运行一次就按新的来。登录记在本机配置目录里只有你能读的文件 `service-auth`，以后重新登记时不写也沿用；要去掉它，先卸载再登记。
+- **开机就启动，不等登录**（只有 Linux）：加 `--boot`。退出登录之后也继续运行。
+- **查看、停止、启动**：`filestore service status`（在不在运行、日志在哪里）、`filestore service stop`、`filestore service start`。
+- **卸载**：`filestore service uninstall`。只去掉登记和记下的登录，文件系统和数据不动。
+- **换了程序的位置**：再运行一次 `filestore service install`。
 
-Windows（任务计划程序）：在命令提示符里运行下面这一行，登录后启动。
+| 系统 | 用的是 | 出错退出后 | 有没有试过 |
+|---|---|---|---|
+| Linux | systemd 用户服务 `filestore.service` | 5 秒后再启动 | 在 Ubuntu 24.04 的容器里试过，包括重启 |
+| macOS | launchd，`~/Library/LaunchAgents/filestore.plist` | 自动再启动 | 没有在真机上试过 |
+| Windows | 当前用户的登录启动项 `FileStore` | 下次登录才再启动 | 没有在真机上试过；登录时可能闪一下黑色窗口 |
 
-```bat
-schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\filestore.exe\" serve"
-```
-
-这几个例子没有在真机上逐一试过；Windows 上这样启动的进程在注销、关机时能不能把没落盘的数据写完，也还没有核对过，停止之前可以先在网页的设置页里停止服务。
+一个用户只能登记一个文件系统。Windows 注销、关机时能不能把没落盘的数据写完，还没有核对过；关机之前可以先运行 `filestore service stop`。没有 systemd 的 Linux，用它自己的办法运行 `filestore serve`；用 Docker 的见[用容器运行](docs/guide/container.md)。
 
 ## 元数据库的快照与恢复
 

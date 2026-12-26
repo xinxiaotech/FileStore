@@ -101,7 +101,17 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         Command::File(c) => file(db, c),
         Command::Debug(DebugCommand::Blob(c)) => blob_command(db, c),
         Command::Licenses => licenses(),
-        Command::Serve { listen, webdav } => serve::serve(db, listen, webdav),
+        Command::Serve {
+            listen,
+            webdav,
+            auth_file,
+        } => {
+            if let Some(file) = auth_file {
+                filestore_web::login_from_file(&file)?;
+            }
+            serve::serve(db, listen, webdav)
+        }
+        Command::Service(c) => crate::service::service(db, c),
         Command::Mount {
             mountpoint,
             allow_other,

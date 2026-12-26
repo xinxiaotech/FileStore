@@ -13,13 +13,46 @@ pub(crate) fn is_local_host(h: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// 是否设置了登录（环境变量 `FILESTORE_AUTH=用户名:密码`）。
+/// 从文件里读来的登录，代替环境变量。
+static FROM_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 登录：`用户名:密码`，从文件里读来的，或者环境变量 `FILESTORE_AUTH`。
+fn login() -> Option<String> {
+    let env = || std::env::var("FILESTORE_AUTH").ok();
+    let login = FROM_FILE.get().cloned().or_else(env);
+    login.filter(|v| !v.is_empty())
+}
+
+/// 写得对不对：`用户名:密码`。
+pub fn check_login(login: &str) -> Result<(), String> {
+    match login.split_once(':') {
+        Some((user, password)) if !user.is_empty() && !password.is_empty() => {
+            match login.contains(char::is_control) {
+                true => Err("登录的用户名和密码里不能有控制字符".into()),
+                false => Ok(()),
+            }
+        }
+        _ => Err("登录要写成 用户名:密码，两样都不能空".into()),
+    }
+}
+
+/// 登录从文件的第一行读。读不出来、写得不对时报错，不当作没有设置登录。
+pub fn login_from_file(path: &std::path::Path) -> Result<(), String> {
+    let fail = |e: String| format!("读登录的文件 {}：{e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| fail(e.to_string()))?;
+    let login = text.lines().next().unwrap_or_default();
+    check_login(login).map_err(fail)?;
+    let _ = FROM_FILE.set(login.into());
+    Ok(())
+}
+
+/// 是否设置了登录。
 pub(crate) fn auth_configured() -> bool {
-    std::env::var("FILESTORE_AUTH").is_ok_and(|v| !v.is_empty())
+    login().is_some()
 }
 
 fn authorized(req: &Request) -> bool {
-    let Ok(want) = std::env::var("FILESTORE_AUTH") else {
+    let Some(want) = login() else {
         return true;
     };
     let Some(v) = req.headers.get("authorization") else {

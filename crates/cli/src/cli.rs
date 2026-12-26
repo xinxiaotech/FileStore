@@ -115,7 +115,13 @@ pub enum Command {
         /// 同时在 /dav/ 下提供 WebDAV。默认不开，也可以在网页的“访问方式”页开关
         #[arg(long)]
         webdav: bool,
+        /// 登录用的“用户名:密码”从这个文件的第一行读，代替环境变量 FILESTORE_AUTH
+        #[arg(long, value_name = "文件")]
+        auth_file: Option<PathBuf>,
     },
+    /// 系统服务：让 serve 登录后（或开机时）自动启动
+    #[command(subcommand)]
+    Service(crate::service::ServiceCommand),
     /// 显示 FileStore 和其中第三方组件的许可
     Licenses,
     /// 排查问题用的底层命令
@@ -765,6 +771,8 @@ impl Command {
             ) => Here,
             Self::Driver(V::List | V::Enable { .. } | V::Disable { .. } | V::Test { .. }) => Here,
             Self::Serve { .. } | Self::Licenses => Here,
+            // 找操作系统；Windows 上停止时再把 stop 转给常驻进程。
+            Self::Service(_) => Here,
             // 没有常驻进程时，自己就是常驻进程：那时独占。
             Self::Mount { .. } => Daemon,
             // 没有常驻进程时报错；看和去掉自动挂载的记录除外，那是本机配置。

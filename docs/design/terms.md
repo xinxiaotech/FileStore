@@ -221,6 +221,7 @@
 | 没有挂上 | 挂载状态的值 `NotMounted`（`not-mounted`），原因在 `error` | | 要自动挂载、常驻进程启动时没能挂上的挂载：记录留在列表里，写明原因；取消勾选自动挂载后从列表里去掉 |
 | 重新挂载 | `remount` | `mounts remount` | 把没有挂着的挂载（被外部卸载、没有挂上）按记录里的选项再挂上 |
 | 清除记录 | `forget` | `mounts forget` | 把没有挂着的挂载从列表里去掉；自动挂载的，本机配置里的记录也去掉 |
+| 系统服务 | service，模块 `service` | `service install`、`service uninstall`、`service status`、`service start`、`service stop` | 登记给操作系统、由它在登录后（或开机时）启动的 `serve`；和“常驻进程”不是一回事：手工运行的 `serve` 也是常驻进程，但没有登记 |
 | 自动挂载 | `auto_mount` | `mount --auto-mount`、`mounts auto` | 挂载的选项：记进本机配置，常驻进程启动时按记下的选项挂上 |
 | 只在这次运行里有效 | `this_run_only` | | 前台运行的 `mount <目录>` 在命令行上给的挂载：不记进本机配置，不能勾选自动挂载，进程退出就没有了 |
 | 访问方式 | 网页界面的一页（地址 `#mounts`） | | 用到文件的几种办法：挂载、WebDAV、网页；写明各自的地址、谁能连、要不要登录 |

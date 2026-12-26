@@ -36,6 +36,7 @@ mod tasks_api;
 mod transfer_api;
 mod webdav_api;
 
+pub use auth::{check_login, login_from_file};
 pub use filestore_core::events::Events;
 pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
 pub use server::Server;

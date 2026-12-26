@@ -358,6 +358,7 @@ pub(crate) fn start_daemon(
         events: events.clone(),
         live: o.live.clone(),
         drivers: o.drivers.clone(),
+        stop: stop.clone(),
     };
     let listener = remote::Listener::start(&o.db_path, service.into_handler())
         .map_err(|e| format!("无法开启命令行接口：{e}"))?;

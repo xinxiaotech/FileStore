@@ -588,3 +588,32 @@ fn without_a_login_only_this_machine_gets_in() {
         }
     }
 }
+
+/// 登录从文件里读；文件不在、写得不对时不启动，不当作没有设置登录。
+#[test]
+fn a_login_file_that_cannot_be_used_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    let file = dir.path().join("login");
+    let arg = ["--auth-file", file.to_str().unwrap()];
+    let refused = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.arg("--db")
+            .arg(&db)
+            .args(["serve", "--listen", "127.0.0.1:0"]);
+        let o = c.args(arg).output().unwrap();
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("读登录的文件"));
+    };
+    refused();
+    for bad in ["", "\nme:secret\n", "me\n", "me:\n", ":secret\n"] {
+        std::fs::write(&file, bad).unwrap();
+        refused();
+    }
+    std::fs::write(&file, "me:secret\n").unwrap();
+    let (_server, addr) = serve(&db, &arg);
+    assert_eq!(http(&addr, "GET", "/api/status", &[], b"").0, 401);
+    let login = ("Authorization", "Basic bWU6c2VjcmV0");
+    assert_eq!(http(&addr, "GET", "/api/status", &[login], b"").0, 200);
+}

@@ -155,7 +155,7 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
             </div>
           ) : (
             <p className="muted" style={{ margin: '12px 0 0' }}>
-              勾了“自动挂载”的，服务每次启动时挂上；没勾的只在这次运行里有效。服务退出时全部卸载。要开机就挂上，还要让服务随系统启动。
+              勾了“自动挂载”的，服务每次启动时挂上；没勾的只在这次运行里有效。服务退出时全部卸载。要登录后就挂上，在这台机器上运行一次 <span className="mono">filestore service install</span>，让服务自动启动。
               {d.configFile && <>自动挂载记在 <span className="mono" style={{ overflowWrap: 'anywhere' }}>{d.configFile}</span>。</>}
             </p>
           )}
@@ -184,7 +184,7 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
               )}
               <Check
                 label="服务启动时自动挂载"
-                hint={d.configError ? '本机配置用不了，见上面的说明' : '记在这台机器上；服务（serve 或 mount）每次启动时挂上。随系统启动要另外设置'}
+                hint={d.configError ? '本机配置用不了，见上面的说明' : '记在这台机器上；服务（serve 或 mount）每次启动时挂上。要服务自动启动，用 filestore service install'}
                 checked={f.autoMount && !d.configError}
                 onChange={d.configError ? undefined : (v) => set('autoMount', v)}
               />

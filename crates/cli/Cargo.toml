@@ -23,6 +23,7 @@ winfsp = ["dep:filestore-winfsp"]
 
 [target.'cfg(windows)'.dependencies]
 filestore-winfsp = { path = "../winfsp", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [[bin]]
 name = "filestore"

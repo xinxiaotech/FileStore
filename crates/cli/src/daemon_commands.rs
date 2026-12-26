@@ -27,6 +27,8 @@ pub(crate) struct Service {
     pub(crate) events: Arc<filestore_core::events::Events>,
     pub(crate) live: Arc<LiveLocations>,
     pub(crate) drivers: Arc<dyn filestore_core::storage::DriverSource>,
+    /// 像收到退出信号一样停止。
+    pub(crate) stop: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Service {
@@ -66,6 +68,7 @@ impl Service {
             events,
             live,
             drivers,
+            stop,
         } = self;
         let mountpoint_at = |p: &std::path::Path| mounts::normalize(&client.path(p)?);
         match command {
@@ -376,11 +379,16 @@ impl Service {
             Command::Metadata(MetadataCommand::Snapshot(SnapshotCommand::List { .. })) => {
                 crate::metadata_cmd::print_snapshots(Some(tasks), layer, meta, io.out)
             }
+            Command::Service(crate::service::ServiceCommand::Stop) => {
+                stop();
+                Ok(())
+            }
             // 不转来的（见 `Command::way`）。
             Command::Fs(_)
             | Command::Policy(_)
             | Command::Driver(_)
             | Command::Serve { .. }
+            | Command::Service(_)
             | Command::Licenses
             | Command::Location(
                 LocationCommand::Add { .. }
