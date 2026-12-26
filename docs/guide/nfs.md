@@ -161,6 +161,8 @@ mount -t nfs4 -o vers=4.2,hard 192.168.1.10:/srv/fs /mnt/fs
 192.168.1.10:/srv/fs /mnt/fs nfs4 vers=4.2,hard,_netdev,nofail 0 0
 ```
 
+几个人共用的电脑，挂载选项里再加上 `nosuid,nodev`（没有试过）：能管理 FileStore 的人、和共享里有 root 权限的人，可以放一个属于 root、带 setuid 位的程序进来；不加的话，在这台电脑上运行它就成了 root。
+
 **文件归谁**：NFS 只传用户和组的编号，不传名字。两台电脑上同一个人的编号要一样（用 `id` 看）。刚建好的共享只有 root 能写，先**在装 FileStore 的机器上**给自己建一个目录，编号换成自己的（在客户端上做，去掉了 `no_root_squash` 时会报 `Permission denied`）：
 
 ```sh
