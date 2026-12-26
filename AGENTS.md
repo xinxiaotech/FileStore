@@ -44,6 +44,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/cli/tests` 是用真实的程序做的端到端测试。几组都用、完全一样的（运行命令、起常驻进程、发请求）在 `common/mod.rs`；网页接口的在 `web/`，按说的是什么分文件，是同一个测试程序。
 - 挂载相关的测试（`crates/cli/tests/mount.rs` 等）需要系统装有 FUSE 和 `/dev/fuse`。
 - `tests/pjdfstest/run.sh`：在容器里挂载并跑 POSIX 一致性测试（需要 Docker 和 `/dev/fuse`，先 `cargo build --release -p filestore-cli`）。改了命名层或挂载前端要跑。
+- `tests/container/run.sh`：构建好镜像后（`docker build -f container/Dockerfile -t filestore .`），用 `container/` 里的 compose 文件运行一遍：创建、后插的盘、换容器、挂载到宿主机、强杀后恢复。改了 `container/` 或挂载管理要跑。
 - `tests/winfsp/smoke.ps1`：Windows 上真实 WinFsp 的冒烟测试，只在 CI 的 `windows-mount` 任务里跑。
 - 外部驱动的测试要用 Python 3.8 以上，rclone 驱动的（`crates/driver-rclone/tests/rclone.rs`）要在搜索路径里有 rclone 1.64 以上；没有时跳过并在输出里说明，`cargo test` 照样通过。改了 rclone 驱动要在有 rclone 的环境里跑一遍。
 - 崩溃测试（`crates/cli/tests/crash.rs`）：持续上传时强杀服务进程，重启后核对数据。

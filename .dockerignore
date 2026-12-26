@@ -1,0 +1,7 @@
+.git
+.claude
+target
+crates/web/assets/index.html
+web/ui/node_modules
+web/ui/dist
+container/.env
