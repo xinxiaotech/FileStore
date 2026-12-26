@@ -8,6 +8,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `crates/cli/src`：命令行。`cli.rs` 命令定义；`commands.rs` 分派命令，每组命令自己的在 `…_cmd.rs`（`location_cmd.rs`、`metadata_cmd.rs` 等）；`open.rs` 打开元数据库、按需接入存储位置；`daemon.rs`、`serve.rs` 常驻进程（`serve`、`mount`），`daemon_commands.rs` 执行转来的命令，`daemon_log.rs` 是它自己说的话，`daemon_lock.rs` 是它的锁；`client.rs`、`remote.rs` 把命令转给运行中的常驻进程；`mounts.rs` 挂载管理（每个平台一个后端）；`service/` 登记成系统服务（每个平台一个后端）；`local_config.rs` 本机配置（自动挂载的记录，不进元数据库）；`files.rs`、`blob.rs` 文件和 blob 命令。
 - `crates/web`：HTTP 接口、WebDAV、内嵌的网页界面。`lib.rs` 的 `route` 只分派，每组接口自己的在 `…_api.rs`；`server.rs` 收发请求，`auth.rs` 登录，`params.rs`、`reply.rs` 是读参数和回答的共同部分，`setup.rs` 是还没有文件系统时的服务。
 - `crates/fuse`、`crates/winfsp`：挂载前端。`crates/fuse` 里 `lib.rs` 是文件系统的各个操作，`mount.rs` 挂上和撤掉，`mount_table.rs` 读系统的挂载表。
+- `flake.nix`、`nix/`：NixOS 用的包（`package.nix`）、模块（`module.nix`）和虚拟机里的测试（`test.nix`），教程是 `docs/guide/nixos.md`。编译时读的文件在 `crates/` 之外的，要加进 `package.nix` 的 `src`。
 - 外部驱动（单独的程序，经标准输入输出通信，设计在 `docs/design/external-drivers.md`）：`crates/core/src/storage/external` 是说明文件、启用、进程和协议，`crates/core/src/storage/contract.rs` 是 `driver test` 逐项做的检查，`crates/cli/src/drivers_cmd.rs` 是命令；`crates/driver-rclone` 是 rclone 驱动，`drivers/example-dir` 是给写驱动的人看的 Python 例子（测试也用它）。改了协议要同时改这几处和设计文档。
 - `web/ui/src`：网页前端源码（React + TypeScript）。构建产物 `crates/web/assets/index.html` 不提交（已被忽略），由 `sh web/build.sh` 生成；没有它 `crates/web` 无法编译，`build.rs` 会提示。
   - `views/`：各页面和对话框的视图，只收数据和回调，不取数据、不读时钟。`model/` 是界面用的数据形状（小驼峰），`fixtures/` 是示意数据，`showcase/` 是展示页，把各视图在各状态下摆出来看（`npm run dev` 后打开 `/showcase.html`，不进正式构建）：左边目录、右边一次一组，地址是 `#组/故事`（只写故事 id 也行）。故事在 `showcase/groups/` 里，一组一个文件，只给这一组用的部件也放在那个文件里；新的一组放一个新文件就会出现，不用登记；组和故事的 id 都不能重复。视图加展示页就是网页界面的预期样子。
@@ -46,6 +47,7 @@ FileStore：把多个存储位置（外置盘、分区、网盘）合成一个�
 - `tests/pjdfstest/run.sh`：在容器里挂载并跑 POSIX 一致性测试（需要 Docker 和 `/dev/fuse`，先 `cargo build --release -p filestore-cli`）。改了命名层或挂载前端要跑。
 - `tests/container/run.sh`：构建好镜像后（`docker build -f container/Dockerfile -t filestore .`），用 `container/` 里的 compose 文件运行一遍：创建、后插的盘、换容器、挂载到宿主机、强杀后恢复。改了 `container/` 或挂载管理要跑。
 - `tests/service/run.sh`：在一个运行着 systemd 的容器里真的登记系统服务、重启（需要 Docker）。改了 `crates/cli/src/service` 要跑；macOS 和 Windows 的在 CI 里跑，不要在自己的机器上跑 `--test service -- --ignored`，它会改用户的系统设置。
+- `nix build path:.#checks.x86_64-linux.module`：在 NixOS 虚拟机里试模块，要有 Nix，最好有 `/dev/kvm`；平时由 CI 的 `nix` 任务跑。写 `path:.`：发布的 Nix 还读不了 SHA-256 的 Git 仓库。`path:.` 会复制整个目录，本机有 `target/` 时在一份干净的拷贝里运行。
 - `tests/winfsp/smoke.ps1`：Windows 上真实 WinFsp 的冒烟测试，只在 CI 的 `windows-mount` 任务里跑。
 - 外部驱动的测试要用 Python 3.8 以上，rclone 驱动的（`crates/driver-rclone/tests/rclone.rs`）要在搜索路径里有 rclone 1.64 以上；没有时跳过并在输出里说明，`cargo test` 照样通过。改了 rclone 驱动要在有 rclone 的环境里跑一遍。
 - 崩溃测试（`crates/cli/tests/crash.rs`）：持续上传时强杀服务进程，重启后核对数据。

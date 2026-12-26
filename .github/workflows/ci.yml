@@ -170,6 +170,16 @@ jobs:
           path: image.tar.gz
           retention-days: 1
 
+  # flake：构建程序，在一台 NixOS 虚拟机里用模块启动、挂载、重启一遍。
+  # 写 path:.，因为发布的 Nix 还读不了 SHA-256 的 Git 仓库。
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix build path:. -L
+      - run: nix build path:.#checks.x86_64-linux.module -L
+
   # 全部测试通过之后，把上面试过的那两个镜像发布成 ghcr.io/<仓库>:edge。只有这个任务能写包。
   publish-image:
     if: github.event_name == 'push'

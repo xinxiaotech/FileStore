@@ -186,6 +186,44 @@ fn refuse_other_daemon(db: &Path) -> Result<(), Failure> {
     }
 }
 
+/// 用 Nix 装的程序会出现在哪些目录里：升级之后这些路径不变，指向新的程序。
+fn nix_profiles() -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = [
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
+    ]
+    .map(Into::into)
+    .into();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        all.push(home.join(".nix-profile/bin"));
+        all.push(home.join(".local/state/nix/profile/bin"));
+        if let Some(name) = home.file_name() {
+            all.push(Path::new("/etc/profiles/per-user").join(name).join("bin"));
+        }
+    }
+    all
+}
+
+/// 以后还在的路径。`/nix/store` 里的在升级、清理旧版本之后就没有了，换成 `profiles` 里指向它的那个。
+fn lasting(program: PathBuf, profiles: &[PathBuf]) -> Result<PathBuf, Failure> {
+    if !program.starts_with("/nix/store") {
+        return Ok(program);
+    }
+    same_program(&program, profiles).ok_or_else(|| {
+        format!(
+            "这个程序在 {}，升级、清理旧版本之后这个路径就没有了，不能登记。NixOS 上在系统配置里用 \
+             services.filestore；或者先装进系统或用户的 profile，再用装好的那个登记。刚升级过的，重新启动服务再试",
+            program.display()
+        )
+    })
+}
+
+fn same_program(program: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let real = program.canonicalize().ok()?;
+    let mut all = dirs.iter().map(|d| d.join(program.file_name().unwrap()));
+    all.find(|p| p.canonicalize().is_ok_and(|r| r == real))
+}
+
 const WEBDAV: &str = "--webdav";
 
 /// 服务用的登录。
@@ -206,6 +244,7 @@ fn plan(db: &Path, listen: &str, webdav: bool, login: &Login) -> Result<Plan, Fa
             program.display()
         ));
     }
+    let program = lasting(program, &nix_profiles())?;
     let mut args = vec!["--db".into(), text(db)?, "serve".into()];
     args.extend(["--listen".into(), listen.into()]);
     if webdav {
@@ -521,5 +560,30 @@ fn example() -> Installed {
             env: vec![("PATH".into(), "/usr/bin:/opt/a b/bin".into())],
         },
         boot: false,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_from_nix_is_registered_by_a_path_that_lasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |p: &str| dir.path().join(p);
+        for d in ["store", "old", "now"] {
+            std::fs::create_dir(at(d)).unwrap();
+        }
+        std::fs::write(at("store/filestore"), "").unwrap();
+        std::fs::write(at("old/filestore"), "").unwrap();
+        std::os::unix::fs::symlink(at("store/filestore"), at("now/filestore")).unwrap();
+        let program = at("store/filestore");
+        let dirs = [at("none"), at("old"), at("now")];
+        assert_eq!(same_program(&program, &dirs), Some(at("now/filestore")));
+        assert_eq!(same_program(&program, &dirs[..2]), None);
+
+        // 不是用 Nix 装的照原样；是的、又没有装进 profile 的不登记。
+        assert_eq!(lasting(program.clone(), &dirs).unwrap(), program);
+        assert!(lasting("/nix/store/x/bin/filestore".into(), &[]).is_err());
     }
 }
