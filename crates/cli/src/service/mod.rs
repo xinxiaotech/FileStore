@@ -39,6 +39,9 @@ pub enum ServiceCommand {
         #[arg(long, value_name = "地址", default_value = "127.0.0.1:8080")]
         listen: String,
         /// 开机就启动，不等登录（只有 Linux 有）；退出登录后也继续运行
+        ///
+        /// 会打开 systemd 的 linger：你的用户服务都会这样，不只是 FileStore。打开时列出别的受影响的；卸载，或者
+        /// 不加它重新登记时关掉。原来就开着的不动。
         #[arg(long)]
         boot: bool,
     },

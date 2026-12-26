@@ -173,6 +173,45 @@ fn set_linger(on: bool) -> Result<(), Failure> {
     tool("loginctl", &[what, &name]).map(drop)
 }
 
+/// 别的会跟着开机就启动的用户服务和定时器：打开、关掉 linger 时说给用户听。
+fn others() -> Vec<String> {
+    let shown = systemctl(&[
+        "show",
+        "default.target",
+        "timers.target",
+        "--property=Wants",
+    ]);
+    let shown = shown.unwrap_or_default();
+    let units = shown.lines().filter_map(|l| l.strip_prefix("Wants="));
+    let mut all: Vec<String> = units
+        .flat_map(str::split_whitespace)
+        .filter(|u| *u != UNIT && (u.ends_with(".service") || u.ends_with(".timer")))
+        .map(Into::into)
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// 打开 linger 影响的不只是这个服务。
+fn tell_opened() {
+    println!(
+        "为此打开了 systemd 的 linger：你的用户服务都会开机就启动、退出登录后也不停，不只是 FileStore"
+    );
+    match &others()[..] {
+        [] => println!("  现在没有别的受影响；以后启用的用户服务也会这样"),
+        all => println!("  别的受影响的：{}", all.join("、")),
+    }
+    println!("  卸载，或者不加 --boot 重新登记时会关掉它");
+}
+
+fn tell_closed() {
+    println!("关掉了登记时打开的 linger：你的用户服务恢复成登录后启动、退出登录后停止");
+    if let all @ [_, ..] = &others()[..] {
+        println!("  别的受影响的：{}", all.join("、"));
+    }
+}
+
 fn text() -> Result<Option<String>, Failure> {
     read_file(&path()?)
 }
@@ -201,6 +240,7 @@ pub fn write(i: &Installed) -> Result<(), Failure> {
             (ours, opened) = (true, true);
         } else if !i.boot && on && ours {
             set_linger(false)?;
+            tell_closed();
             ours = false;
         }
         if !i.boot && lingers() {
@@ -215,7 +255,11 @@ pub fn write(i: &Installed) -> Result<(), Failure> {
     }
     written?;
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--quiet", UNIT]).map(drop)
+    systemctl(&["enable", "--quiet", UNIT])?;
+    if opened {
+        tell_opened();
+    }
+    Ok(())
 }
 
 pub fn start(_: &Installed) -> Result<(), Failure> {
@@ -236,6 +280,7 @@ pub fn remove(_: &Installed) -> Result<(), Failure> {
     let _ = systemctl(&["reset-failed", UNIT]);
     if linger {
         set_linger(false)?;
+        tell_closed();
     }
     Ok(())
 }

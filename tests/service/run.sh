@@ -70,7 +70,11 @@ login
 until_web "登录后没有启动"
 
 step "开机就启动的，重启之后不登录也在运行"
-as_user "$F" service install --boot
+as_user bash -c 'printf "[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/other.service'
+as_user systemctl --user enable -q other.service
+out=$(as_user "$F" service install --boot)
+echo "$out"
+grep -q "别的受影响的：.*other.service" <<<"$out" || fail "没有说明影响到别的服务"
 as_user mkdir files
 as_user "$F" mount files --auto-mount
 docker restart -t 60 "$NAME" >/dev/null

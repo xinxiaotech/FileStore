@@ -192,12 +192,22 @@ fn starting_at_boot_turns_lingering_on_and_off_again() {
     let install = ["service", "install", "--listen", LISTEN];
     let at_boot = [&install[..], &["--boot"]].concat();
     let before = lingers();
-    fs.ok(&at_boot);
+    let said = fs.ok(&at_boot);
+    assert_eq!(
+        said.contains("为此打开了 systemd 的 linger"),
+        !before,
+        "{said}"
+    );
     assert!(lingers());
     assert!(fs.status().contains("开机时自动启动"));
     fs.ok(&install);
     assert_eq!(lingers(), before);
     fs.ok(&at_boot);
-    fs.ok(&["service", "uninstall"]);
+    let said = fs.ok(&["service", "uninstall"]);
+    assert_eq!(
+        said.contains("关掉了登记时打开的 linger"),
+        !before,
+        "{said}"
+    );
     assert_eq!(lingers(), before);
 }
