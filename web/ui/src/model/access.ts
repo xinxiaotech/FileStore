@@ -7,12 +7,10 @@ export interface AccessInfo {
   listen: string
   /** 只监听本机：别的机器连不上。 */
   listenLocal: boolean
-  /** 只监听本机，网页却是用别的地址打开的：中间有代理。 */
+  /** 网页是用别的地址打开的，而服务只接受本机的连接：中间有代理。 */
   viaProxy: boolean
   /** 有没有设置登录。 */
   auth: boolean
-  /** 这个页面能不能开关 WebDAV：设置了登录，或者是在那台机器上打开的。 */
-  canChange: boolean
   /** byFlag：这次启动带了 `--webdav`。recorded：本机配置里记着打开，不带它启动也会打开。没有开时 address 是开了之后的地址。 */
   webdav: { on: boolean; address: string; byFlag: boolean; recorded: boolean }
 }

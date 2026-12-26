@@ -58,7 +58,7 @@ pub(crate) fn spawn(
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() && !auth_configured() {
         eprintln!(
-            "警告：界面监听在 {addr}，没有登录保护，同网络的人都能管理你的文件；可设置环境变量 FILESTORE_AUTH=用户名:密码"
+            "注意：界面监听在 {addr}，但没有设置登录，只接受这台机器上的连接；要让别的机器连，请设置环境变量 FILESTORE_AUTH=用户名:密码"
         );
     }
     listener.set_nonblocking(true)?;

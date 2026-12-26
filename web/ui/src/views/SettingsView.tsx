@@ -137,7 +137,7 @@ export function SettingsView({ data: d, now, onRename, onRootOwner, onBackup, on
               <Note kind="info">
                 {d.access.auth
                   ? '已设置登录：所有请求（界面、接口、WebDAV）都要通过 HTTP Basic 认证。它在明文 HTTP 上不安全，请放在加密的代理之后。'
-                  : '没有设置登录时，只接受用本机地址打开的请求；要监听别的地址，先设置登录，并放在加密的代理之后。'}
+                  : '没有设置登录，只接受这台机器上的连接，但这台机器上的每个用户都能用。要让别的机器连，或者电脑是几个人共用的，请设置登录；从别的机器连时，放在加密的代理之后。'}
               </Note>
               <div className="row">
                 <button type="button" className="btn" onClick={onSetAuth}>{d.access.auth ? '修改登录' : '设置登录'}</button>

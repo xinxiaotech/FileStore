@@ -1,4 +1,4 @@
-//! 谁可以用：登录，没有设置登录时只接受用本机地址打开的页面。
+//! 谁可以用：登录；没有设置登录时只有这台机器，而且只接受用本机地址打开的页面。
 
 use crate::http::{Request, Response};
 
@@ -54,7 +54,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 登录，没有设置登录时是 Host 和 Origin 的检查；拒绝时返回响应。
+/// 每个请求都先过这里：设置了登录的要通过认证，没有设置的只接受本机的。拒绝时返回响应。
 pub(crate) fn guard(req: &Request) -> Option<Response> {
     if auth_configured() {
         // 有登录保护时，没有通过认证的请求一律拒绝；通过的可以从任何地址访问，
@@ -69,7 +69,14 @@ pub(crate) fn guard(req: &Request) -> Option<Response> {
         ));
         return Some(r);
     }
-    // 没有登录时只接受用本机的地址打开的页面，免得别的网页借浏览器发请求。
+    // 请求头谁都写得出来，所以先看连接是不是真的从本机来。
+    if !req.peer_loopback {
+        return Some(Response::error(
+            403,
+            "没有设置登录，只接受这台机器上的连接；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码",
+        ));
+    }
+    // 本机的浏览器里，别的网页也能发请求过来：只接受用本机的地址打开的页面。
     match req.headers.get("host") {
         Some(h) if is_local_host(h) => {}
         _ => return Some(Response::error(403, "host not allowed")),
