@@ -52,7 +52,7 @@ booted
 login
 
 step "登记、出错后再启动、停止、卸载，和 linger"
-as_user "$TEST" --ignored --test-threads=1 || fail "测试没有通过"
+as_user "$TEST" --ignored || fail "测试没有通过"
 
 step "手工写的 filestore.service 不动它"
 as_user "$F" fs create

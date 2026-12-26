@@ -6,17 +6,31 @@
 mod common;
 
 use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use common::{cli, http, request};
 
 const LISTEN: &str = "127.0.0.1:18091";
 
+/// 一个用户只有一份登记，端口也是同一个：几个测试同时运行时一个一个来。
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 struct Fs {
     dir: tempfile::TempDir,
+    /// 去掉登记之后才放开。
+    _turn: MutexGuard<'static, ()>,
 }
 
 impl Fs {
+    fn new() -> Self {
+        // 前一个失败了，不影响这一个。
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            _turn: turn,
+        }
+    }
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
         c.arg("--db").arg(self.db()).args(args);
@@ -81,9 +95,7 @@ fn kill(db: &std::path::Path) {
 #[test]
 #[ignore = "会改这个用户的系统设置"]
 fn a_registered_service_starts_stops_and_leaves_nothing_behind() {
-    let fs = Fs {
-        dir: tempfile::tempdir().unwrap(),
-    };
+    let fs = Fs::new();
     let install = ["service", "install", "--listen", LISTEN];
 
     // 元数据库还没有时不登记。
@@ -175,9 +187,7 @@ fn a_registered_service_starts_stops_and_leaves_nothing_behind() {
 #[test]
 #[ignore = "会改这个用户的系统设置"]
 fn registering_from_the_web_leaves_the_running_one_alone() {
-    let fs = Fs {
-        dir: tempfile::tempdir().unwrap(),
-    };
+    let fs = Fs::new();
     cli(&fs.db(), &["fs", "create"]);
     let mut serve = fs.command(&["serve", "--listen", LISTEN]);
     serve.stderr(std::process::Stdio::piped());
@@ -207,9 +217,7 @@ fn registering_from_the_web_leaves_the_running_one_alone() {
 #[test]
 #[ignore = "会改这个用户的系统设置"]
 fn starting_at_boot_turns_lingering_on_and_off_again() {
-    let fs = Fs {
-        dir: tempfile::tempdir().unwrap(),
-    };
+    let fs = Fs::new();
     let lingers = || {
         let o = Command::new("sh")
             .args(["-c", "loginctl show-user $(id -u) --property=Linger"])
