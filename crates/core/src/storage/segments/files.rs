@@ -266,7 +266,8 @@ impl Files for Disk {
     fn is_gone(&self, name: &str) -> io::Result<bool> {
         match self.0.path().join(name).symlink_metadata() {
             Ok(_) => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            // 路径上是别的盘时，没有不等于删掉了。
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.guard().map(|()| true),
             // 正在删掉的，问它也被拒绝。
             Err(e) if sys::is_passing(&e) => Ok(false),
             Err(e) => Err(e),

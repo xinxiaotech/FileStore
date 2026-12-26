@@ -510,7 +510,10 @@ impl Engine {
             return false;
         };
         let path = format!("{SEGMENT}/{}", a.id.file_name());
-        self.unlink_once(&path).is_ok() && self.files.sync_dir().is_ok()
+        // 落盘之后再看一次，理由见 [`Self::tidy`]。
+        self.unlink_once(&path).is_ok()
+            && self.files.sync_dir().is_ok()
+            && self.files.is_gone(&path).unwrap_or(false)
     }
 
     /// 有没有 [`Self::flush`] 要做的。
@@ -627,6 +630,13 @@ impl Engine {
             if !removed.is_empty() {
                 // 名字没有从盘上去掉之前，说到它们的删除记录还要留着。
                 self.files.sync_dir().map_err(|e| classify(&e))?;
+                // 刚才路径上可能是别的盘，在那里当然没有；落盘时核对过，是原来的盘：再看一次。
+                for g in &gone {
+                    let away = self.files.is_gone(&super::index::path(&g.name));
+                    if !away.map_err(|e| classify(&e))? {
+                        removed.remove(&g.id);
+                    }
+                }
                 self.lock().index.forget(&removed);
                 freed += (gone.iter().filter(|g| removed.contains(&g.id)))
                     .map(|g| g.len)

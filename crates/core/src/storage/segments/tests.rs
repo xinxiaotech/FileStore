@@ -1,6 +1,7 @@
 //! 一处一处的：格式里各处坏了、旧的拷贝、合并和删除赶在一起、整个驱动在真的目录上。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ use super::super::{
 };
 use super::crash_tests::{LOCATION, content, in_parallel, oid, small};
 use super::driver::{SegmentDriver, SegmentStore};
-use super::files::Files;
+use super::files::{Files, SegmentFile};
 use super::format::{
     Directory, Entry, FileHead, Kind, RecordHead, SegmentId, UNIT, aligned, encode_sources, sum16,
     units,
@@ -2227,6 +2228,62 @@ fn files_missing_on_another_disk_are_not_taken_as_removed() {
     let s = store(&root, small());
     s.claim(LOCATION).unwrap();
     (0..8).for_each(|n| assert_eq!(s.get(oid(n)), Err(StorageError::NotFound)));
+}
+
+/// 删段文件的时候路径上是别的盘，落盘之前原来的盘回来了：那里不存在的不算删掉。
+#[test]
+fn files_removed_while_another_disk_was_there_are_not_forgotten() {
+    struct Swapped {
+        files: Arc<dyn Files>,
+        away: Arc<AtomicBool>,
+    }
+    impl Files for Swapped {
+        fn create(&self, name: &str) -> io::Result<Arc<dyn SegmentFile>> {
+            self.files.create(name)
+        }
+        fn open(&self, name: &str, write: bool) -> io::Result<Arc<dyn SegmentFile>> {
+            self.files.open(name, write)
+        }
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.files.list()
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.files.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            match self.away.load(Ordering::Relaxed) {
+                true => Err(io::ErrorKind::NotFound.into()),
+                false => self.files.remove(name),
+            }
+        }
+        fn is_gone(&self, name: &str) -> io::Result<bool> {
+            Ok(self.away.load(Ordering::Relaxed) || self.files.is_gone(name)?)
+        }
+        fn is_passing(&self, e: &io::Error) -> bool {
+            self.files.is_passing(e)
+        }
+        fn sync_dir(&self) -> io::Result<()> {
+            self.away.store(false, Ordering::Relaxed);
+            self.files.sync_dir()
+        }
+        fn free(&self) -> io::Result<u64> {
+            self.files.free()
+        }
+    }
+    let sim = Sim::new(1);
+    let away = Arc::new(AtomicBool::new(false));
+    let files = Swapped {
+        files: sim.files(),
+        away: away.clone(),
+    };
+    let e = Engine::open(Arc::new(files), LOCATION, small(), true).unwrap();
+    fill(&e, 0..20);
+    (0..20).for_each(|n| assert!(e.delete(oid(n)).is_ok()));
+    away.store(true, Ordering::Relaxed);
+    e.flush().unwrap();
+    assert!(!away.load(Ordering::Relaxed));
+    drop(e);
+    assert_gone(&open(&sim.power_cut(Unsynced::Lost, 1)), 0..20);
 }
 
 /// 接入时有一次读不出来，过几步又断电（或者盘满了）：盘上什么也没有坏，再接入时每个段文件都读得懂。
