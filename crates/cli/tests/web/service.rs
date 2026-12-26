@@ -484,3 +484,29 @@ fn the_page_opens_and_requests_from_elsewhere_are_refused() {
     s.read_to_string(&mut out).unwrap();
     assert!(out.starts_with("HTTP/1.1 403"), "{out}");
 }
+
+/// 许可随程序走：不要元数据库就能显示，网页上的和命令行的是同一份。
+#[test]
+fn licenses_come_with_the_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    let o = Command::new(env!("CARGO_BIN_EXE_filestore"))
+        .arg("--db")
+        .arg(&db)
+        .arg("licenses")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let shown = String::from_utf8(o.stdout).unwrap();
+    assert!(shown.starts_with("MIT License"), "{shown}");
+    for part in ["Zstandard", "SQLite", "react", "Rust standard library"] {
+        assert!(shown.contains(part), "没有 {part}");
+    }
+    assert!(!db.exists());
+
+    create_fs(&db, &[]);
+    let (_server, addr) = serve(&db, &[]);
+    let (code, page) = http(&addr, "GET", "/third-party-licenses.txt", &[], b"");
+    assert_eq!(code, 200);
+    assert!(shown.ends_with(&*String::from_utf8_lossy(&page)));
+}

@@ -137,7 +137,10 @@
 
 ## 发布
 
-- **第一个 release 之前要做** 随程序附上第三方许可声明的文件：zstd（BSD）和其他编进程序里的库（各个 crate、网页界面用的包）都要求分发时带上版权和许可的文字。现在没有这个文件，也没有生成它的办法。
+- **第三方组件的许可**：`licenses/THIRD-PARTY-LICENSES.txt` 由 `licenses/generate.py` 按发布的三个平台的依赖生成，随每个下载的包附上，`filestore licenses` 和网页设置页也能看；CI 核对它和依赖一致，遇到没确认过的许可就失败。许可有几种可选时用 MIT。
+  - **差别** Rust 标准库的部分是从工具链里抄来存在 `licenses/rust-std.json` 的（现在是 rustc 1.101.0），CI 不核对它和构建用的 rustc 是不是同一版；第一个 release 之前和升级 rustc 之后要运行 `python3 licenses/generate.py --rust`。标准库里的 crate 不写版本：工具链的说明里看不出是哪个。
+  - **差别** `block2`、`dispatch2`、`objc2`、`objc2-encode`（只在 macOS 上用）的上游只写了按 MIT 许可，没有许可全文和版权行；用的是标准的 MIT 文本，注明了这一点。
+  - **未验证** 没有请懂法律的人看过。WinFsp 按 GPLv3 的开源软件例外使用：条件是 FileStore 保持开源许可，并在界面和给用户的文档里写它的版权和地址（设置页和 README 里有）。以后要把 WinFsp 的安装程序一起发布，只能用没有改动的官方版。
 
 ## 测试
 

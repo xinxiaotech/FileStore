@@ -57,6 +57,11 @@ use crate::server::spawn;
 
 const INDEX: &str = include_str!("../assets/index.html");
 
+/// FileStore 自己的许可。
+pub const LICENSE: &str = include_str!("../../../LICENSE");
+/// 编进程序和网页界面的第三方组件和它们的许可文本，由 `licenses/generate.py` 生成。
+pub const THIRD_PARTY_LICENSES: &str = include_str!("../../../licenses/THIRD-PARTY-LICENSES.txt");
+
 /// 界面用到的各部分。
 pub struct Services {
     pub fs: Arc<Fs>,
@@ -115,6 +120,17 @@ fn index_page() -> Response {
     }
 }
 
+/// 界面里“第三方组件的许可”链接到这里。
+fn licenses_page() -> Response {
+    Response {
+        status: 200,
+        content_type: "text/plain; charset=utf-8".into(),
+        extra: vec![],
+        body: THIRD_PARTY_LICENSES.as_bytes().to_vec(),
+        stream: None,
+    }
+}
+
 fn handle(svc: &Services, mut req: Request) -> Response {
     if let Some(r) = guard(&req) {
         return r;
@@ -138,6 +154,9 @@ fn handle(svc: &Services, mut req: Request) -> Response {
     }
     if req.path == "/" {
         return index_page();
+    }
+    if req.path == "/third-party-licenses.txt" {
+        return licenses_page();
     }
     let result = route(svc, &mut req);
     match result {

@@ -156,6 +156,12 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               <div><Pending state="待设计">把子树交给指定节点管理（归属权、就近缓存、跨子树改名的限制）</Pending></div>
             </div>
           </Card>
+          <Card title="许可">
+            <div className="stack" style={{ gap: 8 }}>
+              <span>FileStore 按 MIT 许可发布。<a href="/third-party-licenses.txt" target="_blank" rel="noreferrer">第三方组件的许可</a></span>
+              <span className="muted">Windows 上的挂载使用 <a href="https://github.com/winfsp/winfsp" target="_blank" rel="noreferrer">WinFsp</a>：WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos</span>
+            </div>
+          </Card>
           <Card title="危险操作">
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <div><b>停止服务</b><div className="muted">服务就是正在运行的 filestore serve 或 mount。停止时先卸载全部挂载，再退出。</div></div>
