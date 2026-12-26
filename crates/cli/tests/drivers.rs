@@ -371,12 +371,18 @@ fn interrupting_a_test_cleans_up_or_says_what_is_left() {
     let Some(python) = python() else { return };
     let r = Rig::new(python);
     let place = r.dir.path().join("place");
-    // 写得很慢，好在写到一半时打断；读标记也慢，清理要花一会儿。
+    // 写得很慢，好在写到一半时打断；撤销标记也慢，第二次打断时清理还没有做完。
     let program = r.config().join("drivers/example-dir/driver.py");
     let text = std::fs::read_to_string(&program).unwrap();
     let slow = text.replace(
         "def op_put(request, body):\n",
         "def op_put(request, body):\n    import time; time.sleep(5)\n",
+    );
+    assert_ne!(text, slow);
+    let text = slow;
+    let slow = text.replace(
+        "def op_uninit(request, body):\n",
+        "def op_uninit(request, body):\n    import time; time.sleep(5)\n",
     );
     assert_ne!(text, slow);
     std::fs::write(&program, slow).unwrap();
