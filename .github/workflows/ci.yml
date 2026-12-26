@@ -142,13 +142,62 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # 构建容器镜像，用 container/ 里的 compose 文件真的运行、挂载一遍。镜像不发布。
+  # 构建容器镜像，用 container/ 里的 compose 文件真的运行、挂载一遍。
   container:
-    runs-on: ubuntu-latest
+    name: container ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -f container/Dockerfile -t filestore .
+      - run: docker build --provenance=false -f container/Dockerfile -t filestore .
       - run: tests/container/run.sh
+      - run: docker save filestore | gzip > image.tar.gz
+        if: github.event_name == 'push'
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar.gz
+          retention-days: 1
+
+  # 全部测试通过之后，把上面试过的那两个镜像发布成 ghcr.io/<仓库>:edge。只有这个任务能写包。
+  publish-image:
+    if: github.event_name == 'push'
+    needs: [linux, other-platforms, windows-mount, container]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    concurrency: publish-image
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-*
+      - shell: bash
+        run: |
+          # 推送挨得近时，早的可能后跑完：不让它盖掉新的。
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$newest" != "$GITHUB_SHA" ]; then echo "main 已经有更新的提交，不发布这一个"; exit 0; fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "image-$arch/image.tar.gz"
+            [ "$(docker image inspect -f '{{.Architecture}}' filestore)" = "$arch" ]
+            docker tag filestore "$image:edge-$arch"
+            docker push "$image:edge-$arch"
+            docker image rm filestore "$image:edge-$arch"
+          done
+          docker buildx imagetools create -t "$image:edge" "$image:edge-amd64" "$image:edge-arm64"
+          docker buildx imagetools inspect "$image:edge"
 
   # 用真实的 WinFsp 挂载，在资源管理器同样的文件接口上做一遍读写。
   windows-mount:

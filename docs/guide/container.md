@@ -4,13 +4,18 @@
 
 每一步后面标着有没有试过。**试过**是指在 Ubuntu 24.04 和 26.04 的虚拟机上用 Docker 29 试过，插盘是用挂载一个新的文件系统代替的；没有在真的 NAS 系统上试过。
 
-## 1. 构建镜像
+## 1. 取得镜像和配置
 
-现在没有发布好的镜像，要自己构建。在仓库根目录运行（试过）：
+镜像是 `ghcr.io/xinxiaotech/filestore:edge`，有 x86-64 和 ARM64 两种，启动时会自动下载。`edge` 是最新的开发版，随 `main` 分支更新；现在还没有正式版本。
+
+配置文件在仓库的 `container` 目录里，把仓库取下来：
 
 ```sh
-docker build -f container/Dockerfile -t filestore .
+git clone https://github.com/xinxiaotech/FileStore.git
+cd FileStore
 ```
+
+想自己构建（试过）：在仓库根目录运行 `docker build -f container/Dockerfile -t filestore .`，再在下一步的 `.env` 里写 `FILESTORE_IMAGE=filestore`。
 
 ## 2. 准备目录和设置
 
@@ -68,16 +73,16 @@ docker compose exec filestore filestore mount /media/filestore/files --auto-moun
 
 ## 5. 升级
 
-更新仓库，重新构建镜像，再运行第 3 步或第 4 步的 `docker compose … up -d`。元数据库和数据都不在容器里，换容器不影响它们（试过）。第一个 release 之前，新版本可能打不开旧版本的元数据库。
+更新仓库（`git pull`），在 `container` 目录里运行 `docker compose pull` 下载新的镜像（自己构建的就重新构建），再运行第 3 步或第 4 步的 `docker compose … up -d`。元数据库和数据都不在容器里，换容器不影响它们（试过）。第一个 release 之前，新版本可能打不开旧版本的元数据库。
 
 ## 6. 卸载
 
 ```sh
 docker compose -f compose.yaml -f compose.mount.yaml down
-docker image rm filestore
+docker image rm ghcr.io/xinxiaotech/filestore:edge
 ```
 
-没有用过第 4 步的，去掉 `-f compose.mount.yaml`。到这里程序就没有了，留下的只有你自己建的目录：
+没有用过第 4 步的，去掉 `-f compose.mount.yaml`；自己构建的，镜像名是 `filestore`。到这里程序就没有了，留下的只有你自己建的目录：
 
 - `FILESTORE_DATA`：元数据库、本机配置，用了加密的话还有主密钥。
 - 各存储位置的目录：文件的内容。

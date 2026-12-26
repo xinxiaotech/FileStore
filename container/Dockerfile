@@ -17,6 +17,9 @@ COPY --from=ui /src/web/ui/dist/index.html crates/web/assets/index.html
 RUN cargo build --release --locked -p filestore-cli
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.source=https://github.com/xinxiaotech/FileStore \
+  org.opencontainers.image.description="FileStore：把多个存储位置合成一个文件系统" \
+  org.opencontainers.image.licenses=MIT
 # fuse3：挂载要用它的 fusermount3。user_allow_other：普通用户运行时也能让别的用户用挂载。
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates fuse3 \

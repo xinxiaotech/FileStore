@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../container"
 
 T="$(mktemp -d /tmp/filestore-container.XXXXXX)"
-export COMPOSE_PROJECT_NAME=filestore-test
+export COMPOSE_PROJECT_NAME=filestore-test FILESTORE_IMAGE=filestore
 export FILESTORE_USER="$(id -u):$(id -g)" FILESTORE_AUTH=me:secret FILESTORE_LISTEN=127.0.0.1:18080
 export FILESTORE_DATA="$T/data" FILESTORE_DISKS="$T/disks" FILESTORE_MOUNTS="$T/mounts"
 chmod 755 "$T"
@@ -32,7 +32,7 @@ cleanup() {
 trap cleanup EXIT
 
 step "只有网页：没有额外的权限"
-$COMPOSE up -d --no-build
+$COMPOSE up -d --pull never
 until_ok api -f "$URL/api/setup" || fail "服务没有起来"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" = 401 ] || fail "没有登录也能打开"
 api "$URL/api/setup" | grep -q "\"default_owner\":{\"uid\":$(id -u),\"gid\":$(id -g),\"user\":\"$(id -un)\"" || fail "默认的 uid 不是运行容器的用户"
@@ -53,7 +53,7 @@ fs location online usb >/dev/null
 step "删掉容器再建，换成能挂载的：文件还在"
 $COMPOSE down
 COMPOSE="$COMPOSE -f compose.mount.yaml"
-$COMPOSE up -d --no-build
+$COMPOSE up -d --pull never
 until_ok api -f "$URL/api/status" || fail "服务没有起来"
 [ "$(fs file cat /a.txt)" = hello ] || fail "换了容器之后文件不在了"
 

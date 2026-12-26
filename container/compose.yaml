@@ -3,10 +3,7 @@
 name: filestore
 services:
   filestore:
-    image: filestore
-    build:
-      context: ..
-      dockerfile: container/Dockerfile
+    image: ${FILESTORE_IMAGE:-ghcr.io/xinxiaotech/filestore:edge}
     hostname: filestore
     restart: unless-stopped
     user: ${FILESTORE_USER:?在 .env 里写 UID:GID，见 .env.example}

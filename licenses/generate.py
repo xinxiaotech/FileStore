@@ -23,8 +23,13 @@ ROOT = HERE.parent
 OUT = HERE / "THIRD-PARTY-LICENSES.txt"
 RUST_STD = HERE / "rust-std.json"
 
-# 发布哪些平台的程序，和 .github/workflows/ci.yml 的 build 任务一致。
-TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+# 发布哪些平台的程序，和 .github/workflows/ci.yml 的 build、container 任务一致。
+TARGETS = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
 PROGRAMS = ["filestore-cli", "filestore-driver-rclone"]
 
 # 接受的许可，以及认出它的文本用的句子。有几种可选时选排在前面的。
