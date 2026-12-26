@@ -192,8 +192,10 @@ jobs:
           for arch in amd64 arm64; do
             archive="docker-archive:image-$arch/image.tar.gz"
             [ "$(skopeo inspect -f '{{.Architecture}}' "$archive")" = "$arch" ]
-            # 不用 docker push：有的构建机导出的层没有压缩，它会照原样推上去，下载要大三倍。
-            skopeo copy "$archive" "docker://$image:edge-$arch"
+            # ARM64 那台导出的层没有压缩，docker push 会照原样推上去，下载要大三倍。先压缩成目录再推：
+            # 直接推的话，仓库里已经有没压缩的同一层时，skopeo 会沿用它；--preserve-digests 也是为了这个。
+            skopeo copy --dest-compress "$archive" "dir:layers-$arch"
+            skopeo copy --preserve-digests "dir:layers-$arch" "docker://$image:edge-$arch"
           done
           docker buildx imagetools create -t "$image:edge" "$image:edge-amd64" "$image:edge-arm64"
           docker buildx imagetools inspect "$image:edge"
