@@ -23,7 +23,7 @@
 cargo build --release
 ```
 
-得到 `target/release/filestore`。网页界面已内嵌在程序里，构建不需要前端工具。
+得到 `target/release/filestore`。网页界面内嵌在程序里，它的构建产物不在仓库里：新克隆的仓库要先运行 `sh web/build.sh`（需要 Docker）。用 Nix 的见[在 NixOS 上使用](docs/guide/nixos.md)，不用这一步。
 
 挂载需要系统装有对应组件：Linux 装 `fuse3`，macOS 装 macFUSE，Windows 装 WinFsp（并用 `--features winfsp` 构建）。不挂载、只用命令行、网页和 WebDAV 则都不需要。
 
