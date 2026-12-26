@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { errorText, failText } from '../api'
+import { setRootOwner } from '../api/account'
 import { getEncryption } from '../api/encryption'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
 import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, checkMetadata } from '../api/settings'
@@ -9,6 +10,7 @@ import { dbCheckText } from '../api/status'
 import { takeIntent, useApp } from '../app'
 import { notImplemented } from '../components/notImplemented'
 import { Overlay } from '../components/Overlay'
+import { RootOwner } from '../components/RootOwner'
 import { useSubmit } from '../components/useSubmit'
 import { size } from '../format'
 import { useLoad } from '../hooks'
@@ -30,7 +32,7 @@ function stamp(ms: number): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
-type Open = 'name' | 'backup' | 'stop' | 'snapshot'
+type Open = 'name' | 'owner' | 'backup' | 'stop' | 'snapshot'
 
 export function SettingsPage() {
   const { status: s, now, notify, reload } = useApp()
@@ -120,8 +122,7 @@ export function SettingsPage() {
   const data: SettingsData = {
     fs: {
       name: s.name,
-      owner: s.ownerUid == null ? null : `${s.ownerUid}:${s.ownerGid ?? s.ownerUid}`,
-      uid: null,
+      rootOwner: s.rootOwner,
       tileSize: s.tileSize == null ? '—' : size(s.tileSize),
       version: s.schemaVersion,
       createdAt: s.createdAt,
@@ -165,6 +166,7 @@ export function SettingsPage() {
         data={data}
         now={now}
         onRename={() => show('name')}
+        onRootOwner={() => show('owner')}
         onBackup={() => show('backup')}
         onVerify={verify}
         onRestore={() => notImplemented('在网页上从备份恢复', { reason: '恢复是把备份校验后写成一个新的元数据库文件，服务要改用它启动。', alternative: `${onMachine}filestore --db <新的元数据库路径> metadata restore <备份文件>（新路径上不能已有文件），再用它启动服务。` })}
@@ -185,6 +187,9 @@ export function SettingsPage() {
         <Overlay onClose={() => show(undefined)}>
           {open === 'name' && (
             <FsNameDialog name={s.name} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onSave={(name) => run(() => setFsName(name), name ? `文件系统的名称改成了“${name}”。` : '已去掉文件系统的名称。', '改名失败')} />
+          )}
+          {open === 'owner' && s.rootOwner && (
+            <RootOwner now={s.rootOwner} windows={s.platform === 'windows'} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onSave={(owner) => run(() => setRootOwner(owner), '根目录的 uid:gid 已经改好。', '没有改')} />
           )}
           {open === 'backup' && (
             <BackupDialog host={s.host} suggested={suggested} besideDb={!lastDir} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} encrypted={encryption?.snapshotsEncrypted} onBackup={(path, plain) => run(() => backupMetadata(path, plain), `元数据库已备份到 ${path}。`, '备份失败')} />

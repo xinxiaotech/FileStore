@@ -74,8 +74,10 @@ pub(crate) fn status(svc: &Services) -> Response {
                 "name",
                 json::string(&svc.meta.fs_name().ok().flatten().unwrap_or_default()),
             ),
-            ("owner_uid", json::opt_u64(owner.map(|(u, _)| u as u64))),
-            ("owner_gid", json::opt_u64(owner.map(|(_, g)| g as u64))),
+            (
+                "root_owner",
+                owner.map_or("null".into(), crate::accounts_api::owner_json),
+            ),
             ("created_at", json::opt_u64(svc.meta.created_at().ok())),
             ("db_path", json::string(&svc.db_path)),
             (

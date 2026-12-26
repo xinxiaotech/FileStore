@@ -1,9 +1,12 @@
+import type { AccountCheck } from '../model/account'
 import { TILE_SIZES } from '../model/create'
 import { Card, Field, Note, Select } from './parts'
+import { RootOwnerField } from './RootOwnerField'
 
 export interface CreateForm {
   name: string
   dbPath: string
+  /** 根目录的 uid:gid，或者用户名。 */
   owner: string
   /** TILE_SIZES 里某一项的 label。 */
   tileSize: string
@@ -15,6 +18,10 @@ export interface CreateViewProps {
   onCreate: () => void
   /** 元数据库路径能不能在页面上改：只在服务监听本机地址时可以。默认可以。 */
   pathEditable?: boolean
+  /** 填的用户是谁。 */
+  ownerCheck?: AccountCheck
+  /** 服务运行在 Windows 上，没有 uid。 */
+  windows?: boolean
   /** creating：创建的请求发出去了；starting：创建好了，等服务换成正常的界面。这期间表单不能改。 */
   busy?: 'creating' | 'starting'
   /** 出了什么错（一句完整的话，例如“创建失败：”加服务端给的原因），显示在按钮上方。 */
@@ -22,7 +29,7 @@ export interface CreateViewProps {
 }
 
 /** 首次使用：元数据库还不存在时只提供这一页。 */
-export function CreateView({ form, onForm, onCreate, pathEditable = true, busy, error }: CreateViewProps) {
+export function CreateView({ form, onForm, onCreate, pathEditable = true, ownerCheck, windows, busy, error }: CreateViewProps) {
   const set = busy ? undefined : (k: keyof CreateForm) => (v: string) => onForm({ ...form, [k]: v })
   return (
     <div className="fs" style={{ background: 'var(--bg)' }}>
@@ -46,7 +53,7 @@ export function CreateView({ form, onForm, onCreate, pathEditable = true, busy, 
                   <small className="hint">服务没有监听在本机地址，不能在页面上改。要换路径，用 <span className="mono">--db</span> 参数重新启动服务。</small>
                 </div>
               )}
-              <Field label="所有者" value={form.owner} mono onChange={set?.('owner')} placeholder="留空：运行服务的用户" hint="根目录的属主；从网页、WebDAV、命令行新建的文件都归它。写成数字的 UID，或 UID:GID（只写 UID 时 GID 同它），例如 1000:1000；留空就是运行服务的用户。Windows 上取不到用户时，请在这里填写。" />
+              <RootOwnerField value={form.owner} check={ownerCheck} onChange={set?.('owner')} windows={windows} />
               <Select
                 label="tile 大小"
                 value={form.tileSize}

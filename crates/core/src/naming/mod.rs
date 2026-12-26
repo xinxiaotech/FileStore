@@ -88,7 +88,7 @@ pub struct Ctx {
     pub groups: Vec<u32>,
     /// 新建项的属主（uid、gid）；没有时就是调用方自己。
     /// 用来把“检查权限用的身份”和“新建项归谁”分开：管理类入口以超级用户身份操作，
-    /// 但新建的文件和目录归文件系统的所有者。
+    /// 但新建的文件和目录用根目录的 uid、gid。
     pub owner: Option<(u32, u32)>,
     /// 调用方已经按完整的身份（附加组、内核权限）查过这次访问，这里不再查；身份只用来决定
     /// 新建项归谁、要不要清除 setuid 和 setgid 位，以及改属性的是不是现在的属主（见
@@ -344,16 +344,7 @@ pub fn init_root(meta: &Meta, uid: u32, gid: u32, now: Timestamp) -> Result<(), 
     Ok(())
 }
 
-/// 所有者写成 `UID` 或 `UID:GID`，只写 UID 时 GID 同它。
-pub fn parse_owner(s: &str) -> Result<(u32, u32), String> {
-    let (uid, gid) = s.split_once(':').unwrap_or((s, s));
-    match (uid.trim().parse(), gid.trim().parse()) {
-        (Ok(uid), Ok(gid)) => Ok((uid, gid)),
-        _ => Err("所有者要写成 UID 或 UID:GID，都是数字".into()),
-    }
-}
-
-/// 根目录的属主，也就是文件系统的所有者；根目录还不存在时是 `None`。
+/// 根目录的 uid、gid；根目录还不存在时是 `None`。
 pub fn root_owner(meta: &Meta) -> Result<Option<(u32, u32)>, FsError> {
     Ok(meta.with(|c| {
         use rusqlite::OptionalExtension;
@@ -511,7 +502,7 @@ impl Fs {
     }
 
     /// 管理类入口（网页、WebDAV、命令行、Windows 挂载）用的身份：有超级用户的权限，
-    /// 新建的文件和目录归根目录的属主（也就是文件系统的所有者）。
+    /// 新建的文件和目录用根目录的 uid、gid。
     pub fn admin_ctx(&self) -> Ctx {
         match self.getattr(ROOT) {
             Ok(a) => Ctx::administrator(a.uid, a.gid),

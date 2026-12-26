@@ -61,6 +61,16 @@ pub enum FileCommand {
     Stat { path: String },
     /// 改权限位（八进制）
     Chmod { mode: String, path: String },
+    /// 改属主和属组
+    ///
+    /// 只改这一个文件或目录，不改里面的。从网页、WebDAV、命令行新建的文件用根目录的，改 / 就改了它们
+    /// 以后用的。
+    Chown {
+        /// 用户名、UID，或者 用户:组；不写组就只改属主
+        #[arg(value_name = "用户[:组]")]
+        owner: String,
+        path: String,
+    },
     /// 改长度
     Truncate { path: String, length: u64 },
     /// 扩展属性
@@ -350,6 +360,20 @@ pub fn run(fs: &Fs, cmd: FileCommand, io: &mut Io) -> Result<(), String> {
                 ino,
                 &SetAttr {
                     mode: Some(m),
+                    ..Default::default()
+                },
+            )
+            .map_err(e)?;
+        }
+        FileCommand::Chown { owner, path } => {
+            let (uid, gid) = filestore_core::accounts::parse(&owner)?;
+            let ino = resolve(fs, &ctx, &path)?;
+            fs.setattr(
+                &ctx,
+                ino,
+                &SetAttr {
+                    uid: Some(uid),
+                    gid,
                     ..Default::default()
                 },
             )

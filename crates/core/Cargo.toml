@@ -18,6 +18,7 @@ zeroize = "1.9.2"
 zstd = { version = "0.13.6", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]

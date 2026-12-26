@@ -89,12 +89,23 @@ fn serve_without_a_filesystem_offers_creating_one() {
     );
     assert_eq!(http(&addr, "POST", &target, &[X], b"").0, 500);
     assert_eq!(std::fs::read(&existing).unwrap(), b"x");
-    // 所有者要是数字。
+    // 默认用的是运行服务的用户，页面先填好它；填的是谁可以查。
+    let (_, info) = http(&addr, "GET", "/api/setup", &[], b"");
+    let info = String::from_utf8(info).unwrap();
+    assert_eq!(
+        info.contains("\"default_owner\":null"),
+        cfg!(windows),
+        "{info}"
+    );
+    let (c, who) = http(&addr, "GET", "/api/account?owner=1234:5678", &[], b"");
+    assert_eq!(c, 200);
+    assert!(String::from_utf8(who).unwrap().contains("\"uid\":1234"));
+    // 没有这个用户。
     assert_eq!(
         http(
             &addr,
             "POST",
-            "/api/setup/create?tile_size=4096&owner=someone",
+            "/api/setup/create?tile_size=4096&owner=no-such-user-here",
             &[X],
             b""
         )
@@ -102,7 +113,7 @@ fn serve_without_a_filesystem_offers_creating_one() {
         400
     );
     assert!(!db.exists());
-    // 带上名称（“家庭库”）和所有者创建。
+    // 带上名称（“家庭库”）和根目录的 uid、gid 创建。
     assert_eq!(
         http(
             &addr,
@@ -133,15 +144,24 @@ fn serve_without_a_filesystem_offers_creating_one() {
     let (c, st) = http(&addr, "GET", "/api/status", &[], b"");
     assert_eq!(c, 200);
     let st = String::from_utf8(st).unwrap();
-    // 名称、所有者、创建时间都记下了。
+    // 名称、根目录的 uid 和 gid、创建时间都记下了。
     assert!(
         st.contains("\"name\":\"家庭库\"")
-            && st.contains("\"owner_uid\":1234")
-            && st.contains("\"owner_gid\":5678")
+            && st.contains("\"root_owner\":{\"uid\":1234,\"gid\":5678")
             && !st.contains("\"created_at\":null"),
         "{st}"
     );
     assert!(db.exists());
+
+    // 之后也能改，要带防跨站头；马上看得到。
+    let change = "/api/fs/root-owner?owner=42:43";
+    assert_eq!(http(&addr, "POST", change, &[], b"").0, 403);
+    assert_eq!(http(&addr, "POST", change, &[X], b"").0, 200);
+    let bad = "/api/fs/root-owner?owner=no-such-user-here";
+    assert_eq!(http(&addr, "POST", bad, &[X], b"").0, 400);
+    let (_, st) = http(&addr, "GET", "/api/status", &[], b"");
+    let st = String::from_utf8(st).unwrap();
+    assert!(st.contains("\"root_owner\":{\"uid\":42,\"gid\":43"), "{st}");
 }
 
 /// serve 在运行时独占着存储位置：只动元数据的命令照常可用，要读写文件内容的命令
@@ -364,7 +384,8 @@ fn commands_coexist_with_a_running_serve() {
         let o = run(&["task", "list"]);
         assert!(o.status.success(), "{}", text(&o));
         listed = text(&o);
-        if listed.contains("最近结束的") {
+        // 前面的任务也在“最近结束的”里：等检查自己结束。
+        if listed.contains("结束）：核对 ") && listed.contains("上次检查（") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
