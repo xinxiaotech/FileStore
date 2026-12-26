@@ -39,18 +39,10 @@ pub(crate) fn create_fs(
     if let Some(name) = name {
         meta.set_fs_name(name).map_err(|e| e.to_string())?;
     }
-    let file = std::fs::metadata(db).map_err(|e| e.to_string())?;
-    let owner_override = owner;
-    #[cfg(unix)]
-    let (uid, gid) = owner_override.unwrap_or_else(|| {
-        use std::os::unix::fs::MetadataExt;
-        (file.uid(), file.gid())
-    });
-    #[cfg(not(unix))]
-    let (uid, gid) = {
-        let _ = &file;
-        owner_override.unwrap_or((0, 0))
-    };
+    // Windows 上没有 uid，记成 0:0。
+    let (uid, gid) = owner
+        .or_else(filestore_core::accounts::current)
+        .unwrap_or((0, 0));
     filestore_core::naming::init_root(&meta, uid, gid, SystemClock.now()).map_err(|e| e.to_string())
 }
 

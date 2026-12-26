@@ -1,14 +1,18 @@
 import { date, dateTime, size, span } from '../format'
+import { type Account, type AccountCheck, accountIds, accountText } from '../model/account'
 import { snapshotLevel, type SettingsData, type SettingsDefaults, type SnapshotInfo } from '../model/settings'
 import { durationMs, reserveText } from '../model/units'
 import { useState } from 'react'
 import { Card, Check, Chip, Dialog, DurationField, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
+import { RootOwnerField } from './RootOwnerField'
 
 export interface SettingsViewProps {
   data: SettingsData
   now: number
   /** 给文件系统起名或改名。 */
   onRename: () => void
+  /** 改根目录的 uid:gid。 */
+  onRootOwner: () => void
   onBackup: () => void
   onVerify: () => void
   onRestore: () => void
@@ -32,7 +36,7 @@ export interface SettingsViewProps {
 /** 核对有效期最长几天，和服务端的一样。 */
 const CONFIRM_MAX_DAYS = 30
 
-export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onRename, onRootOwner, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const window = f ? durationMs(f.checkValidFor) : 0
   const windowOk = window != null && window >= 0 && window <= CONFIRM_MAX_DAYS * 24 * 3600_000
@@ -50,7 +54,7 @@ export function SettingsView({ data: d, now, onRename, onBackup, onVerify, onRes
               label={110}
               rows={[
                 ['名称', <span key="n" className="row" style={{ gap: 8 }}>{d.fs.name || <span className="muted">（没有起名字）</span>}<button type="button" className="btn small" onClick={onRename}>{d.fs.name ? '改名' : '起名'}</button></span>],
-                ['所有者', d.fs.owner == null ? '—' : <span key="o">{d.fs.owner}{d.fs.uid != null ? `（uid ${d.fs.uid}）` : ''} <span className="muted">新建的文件都归它</span></span>],
+                ['根目录', d.fs.rootOwner == null ? '—' : <span key="o" className="row" style={{ gap: 8 }}><span>uid:gid {accountText(d.fs.rootOwner)}</span><button type="button" className="btn small" onClick={onRootOwner}>修改</button></span>],
                 ['tile 大小', <span key="t">{d.fs.tileSize} <Chip kind="mute">创建后不能改</Chip></span>],
                 ['格式版本', d.fs.version],
                 ['创建于', d.fs.createdAt == null ? '—' : date(d.fs.createdAt)],
@@ -184,6 +188,22 @@ export function FsNameDialog(p: { name: string; busy?: boolean; error?: string; 
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" disabled={p.busy || next === p.name} onClick={() => p.onSave(next)}>{p.busy ? '正在保存…' : '保存'}</button></>}
     >
       <Field label="名称" value={name} onChange={setName} placeholder="例如：家里的文件" hint="只用来显示，方便认出是哪一个文件系统；留空就是不起名字。改名不影响文件和存储位置。" />
+      {p.error && <Note kind="bad">{p.error}</Note>}
+    </Dialog>
+  )
+}
+
+/** 改根目录的 uid:gid。check：正在填的是谁。 */
+export function RootOwnerDialog(p: { now: Account; value: string; check: AccountCheck; windows?: boolean; busy?: boolean; error?: string; onChange: (v: string) => void; onCancel: () => void; onSave: () => void }) {
+  const next = p.value.trim()
+  const wrong = p.check && 'error' in p.check
+  return (
+    <Dialog
+      title="修改根目录的 uid:gid"
+      foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn primary" disabled={p.busy || !next || wrong || next === accountIds(p.now)} onClick={p.onSave}>{p.busy ? '正在保存…' : '保存'}</button></>}
+    >
+      <RootOwnerField value={p.value} check={p.check} onChange={p.onChange} windows={p.windows} />
+      <span className="muted">只改根目录自己和以后新建的，已有的文件和目录不变；它们可以用命令行 <span className="mono">filestore file chown</span> 改。</span>
       {p.error && <Note kind="bad">{p.error}</Note>}
     </Dialog>
   )

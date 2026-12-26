@@ -108,6 +108,7 @@
 | `/api/recovery-hold/lift` | `/api/recovery-hold/release` | 接口、代码 |
 | `/api/metadata/verify` | `/api/metadata/check` | 接口、代码；verify 只指核对副本 |
 | `docs/design/speed-test.md`、`benchmarks.md` | `benchmark.md`、`measurements.md` | 前者是“测速”的设计，后者是测量记录 |
+| 文件系统的所有者（界面、文档）；`owner_uid`、`owner_gid`（`/api/status`） | 根目录的 uid:gid；`root_owner` | 就是根目录的属主、属组，另起一个名字像是别的东西 |
 
 ## 考虑过、没有改的
 

@@ -1,5 +1,6 @@
 import { get } from '../api'
 import { span } from '../format'
+import type { Account } from '../model/account'
 import type { RecoveryHold } from '../model/tasks'
 import type { LastCheckInfo, RepairPauseInfo } from './tasks'
 
@@ -7,9 +8,8 @@ import type { LastCheckInfo, RepairPauseInfo } from './tasks'
 export interface Status {
   /** 文件系统名称；没起过名字时是空串。 */
   name: string
-  /** 所有者（根目录的属主）；取不到时为 null。 */
-  ownerUid: number | null
-  ownerGid: number | null
+  /** 根目录的 uid、gid；取不到时为 null。 */
+  rootOwner: Account | null
   /** 创建时间（毫秒）；较早创建的文件系统没有记，为 null。 */
   createdAt: number | null
   /** 还在内存里、没有存到盘上的字节数。 */
@@ -97,6 +97,8 @@ export interface SetupInfo {
   needed: boolean
   defaultTileSize?: number
   dbPath?: string
+  /** 根目录的 uid、gid 没填时用的，就是运行服务的用户；服务在 Windows 上时为 null。 */
+  defaultOwner?: Account | null
   canChoosePath?: boolean
 }
 

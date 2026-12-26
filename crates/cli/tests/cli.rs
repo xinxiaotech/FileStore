@@ -1488,12 +1488,12 @@ fn default_database_location_is_used_without_db() {
 }
 
 #[test]
-fn new_entries_belong_to_the_file_system_owner() {
+fn new_entries_use_the_owner_of_the_root_directory() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     let created = create_fs(&db, &["--owner", "1234:5678"]);
     assert!(created.contains("已创建"), "{created}");
-    assert!(ok(&db, &["fs", "info"], None).contains("所有者：1234:5678"));
+    assert!(ok(&db, &["fs", "info"], None).contains("根目录的 uid:gid：1234:5678"));
     let disk = dir.path().join("disk");
     std::fs::create_dir(&disk).unwrap();
     let cfg = format!("path={}", disk.display());
@@ -1517,6 +1517,19 @@ fn new_entries_belong_to_the_file_system_owner() {
         let st = ok(&db, &["file", "stat", p], None);
         assert!(st.contains(" 1234 ") && st.contains(" 5678 "), "{p}: {st}");
     }
+
+    // 改根目录的：已有的不变，以后新建的用新的。只写用户时组不变。
+    ok(&db, &["file", "chown", "77", "/"], None);
+    ok(&db, &["file", "mkdir", "/new"], None);
+    for (p, uid, gid) in [("/", 77, 5678), ("/d", 1234, 5678), ("/new", 77, 5678)] {
+        let st = ok(&db, &["file", "stat", p], None);
+        assert!(
+            st.contains(&format!(" {uid} ")) && st.contains(&format!(" {gid} ")),
+            "{p}: {st}"
+        );
+    }
+    let bad = run(&db, &["file", "chown", "no-such-user-here", "/"], None);
+    assert!(!bad.status.success());
 }
 
 #[test]
@@ -1524,7 +1537,7 @@ fn an_owner_given_as_only_a_uid_uses_it_for_the_group_too() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fs.db");
     create_fs(&db, &["--owner", "42"]);
-    assert!(ok(&db, &["fs", "info"], None).contains("所有者：42:42"));
+    assert!(ok(&db, &["fs", "info"], None).contains("根目录的 uid:gid：42:42"));
     let bad = run(
         &dir.path().join("other.db"),
         &["fs", "create", "--owner", "abc"],

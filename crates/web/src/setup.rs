@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::accounts_api::{account, owner_json};
 use crate::auth::guard;
 use crate::http::{Request, Response};
 use crate::params::param;
@@ -17,7 +18,7 @@ pub struct CreateRequest {
     pub path: Option<String>,
     /// 文件系统名称；没填时是 `None`。
     pub name: Option<String>,
-    /// 所有者（uid, gid）；没填时是 `None`，用运行服务的用户。
+    /// 根目录的 uid、gid；没填时是 `None`，用运行服务的用户。
     pub owner: Option<(u32, u32)>,
 }
 
@@ -51,9 +52,15 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
                     filestore_core::meta::DEFAULT_TILE_SIZE.to_string(),
                 ),
                 ("db_path", json::string(db_path)),
+                // 没填时用的；Windows 上没有 uid，是 null。
+                (
+                    "default_owner",
+                    filestore_core::accounts::current().map_or("null".into(), owner_json),
+                ),
                 ("can_choose_path", can_choose.to_string()),
             ]),
         ),
+        ("GET", "/api/account") => account(&req).unwrap_or_else(|(c, m)| Response::error(c, &m)),
         ("POST", "/api/setup/create") => {
             if req.headers.get("x-requested-with").map(String::as_str) != Some("filestore") {
                 return Response::error(403, "missing X-Requested-With");
@@ -73,7 +80,7 @@ fn handle_setup(create: &CreateFn, db_path: &str, can_choose: bool, req: Request
                 .filter(|n| !n.is_empty());
             let owner = match param(&req, "owner").ok().map(str::trim) {
                 None | Some("") => None,
-                Some(o) => match filestore_core::naming::parse_owner(o) {
+                Some(o) => match filestore_core::accounts::parse_with_group(o) {
                     Ok(o) => Some(o),
                     Err(e) => return Response::error(400, &e),
                 },

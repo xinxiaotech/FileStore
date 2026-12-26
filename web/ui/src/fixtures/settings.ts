@@ -65,7 +65,7 @@ export const snapshotNewerThere: SnapshotInfo = { ...snapshotInfo, last: { ...sn
 export const snapshotNever: SnapshotInfo = { ...snapshotInfo, every: null, everyBuiltin: false, keep: 3, keepBuiltin: false, last: null, lastOk: null, next: null, locations: [] }
 
 export const settingsData: SettingsData = {
-  fs: { name: '家庭库', owner: 'user', uid: 1000, tileSize: '64 MiB', version: 5, createdAt: Date.UTC(2026, 9, 2) },
+  fs: { name: '家庭库', rootOwner: { uid: 1000, gid: 1000, user: 'user', group: 'user' }, tileSize: '64 MiB', version: 5, createdAt: Date.UTC(2026, 9, 2) },
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, integrity: '通过', backup: { last: NOW - 6 * 24 * 3600_000, target: '/mnt/backup/fs.db.bak' } },
   snapshot: snapshotInfo,
   access: { listen: '127.0.0.1:8080', auth: false, webdav: 'http://127.0.0.1:8080/dav/' },
@@ -82,4 +82,4 @@ export const settingsData: SettingsData = {
 export const settingsRemote: SettingsData = { ...settingsData, access: { listen: '0.0.0.0:8080', auth: true, webdav: 'https://nas.example/dav/' }, metadata: { ...settingsData.metadata, backup: { last: NOW - 3600_000, target: '/mnt/backup/fs.db.bak' } }, snapshot: snapshotFailed }
 
 /** 刚创建、没有起名字、从未备份。 */
-export const settingsUnnamed: SettingsData = { ...settingsData, fs: { ...settingsData.fs, name: '', owner: '1000:1000', uid: null }, metadata: { ...settingsData.metadata, backup: { last: null, target: null } }, snapshot: snapshotNever, access: { ...settingsData.access, webdav: null } }
+export const settingsUnnamed: SettingsData = { ...settingsData, fs: { ...settingsData.fs, name: '', rootOwner: { uid: 1000, gid: 1000, user: null, group: null } }, metadata: { ...settingsData.metadata, backup: { last: null, target: null } }, snapshot: snapshotNever, access: { ...settingsData.access, webdav: null } }

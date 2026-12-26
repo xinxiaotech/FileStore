@@ -473,6 +473,7 @@ dependencies = [
  "crc32fast",
  "ctrlc",
  "getrandom",
+ "libc",
  "proptest",
  "rusqlite",
  "rustix",

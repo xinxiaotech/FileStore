@@ -8,6 +8,6 @@ export const createFilesystem = (q: {
   path?: string
   /** 文件系统名称；不给就是没有起名字。 */
   name?: string
-  /** 所有者：数字的 UID 或 UID:GID；不给就是运行服务的用户。 */
+  /** 根目录的 uid:gid，或者用户名；不给就是运行服务的用户。 */
   owner?: string
 }) => post('/api/setup/create', { tile_size: q.tileSize, path: q.path, name: q.name, owner: q.owner })

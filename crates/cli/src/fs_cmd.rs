@@ -180,8 +180,11 @@ fn fs_info(meta: &Meta) -> Result<(), Failure> {
         "tile 大小：{}（创建后不可改）",
         tile.map_or("未初始化".to_string(), size_text)
     );
-    if let Some((u, g)) = filestore_core::naming::root_owner(meta).map_err(|e| e.to_string())? {
-        println!("所有者：{u}:{g}（根目录的属主；网页、WebDAV、命令行新建的文件归它）");
+    if let Some(owner) = filestore_core::naming::root_owner(meta).map_err(|e| e.to_string())? {
+        println!(
+            "根目录的 uid:gid：{}，从网页、WebDAV、命令行新建的文件也用它",
+            filestore_core::accounts::Named::of(owner)
+        );
     }
     let locs = locations::list(meta).map_err(|e| e.to_string())?;
     println!("存储位置：{} 个（见 location list）", locs.len());

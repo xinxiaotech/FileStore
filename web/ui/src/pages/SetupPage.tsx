@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { failText } from '../api'
 import { createFilesystem } from '../api/setup'
 import { getSetup, type SetupInfo } from '../api/status'
+import { useAccountCheck } from '../components/useAccountCheck'
+import { accountIds } from '../model/account'
 import { TILE_SIZES } from '../model/create'
 import { CreateView, type CreateForm } from '../views/CreateView'
 
@@ -26,9 +28,10 @@ async function waitForService(): Promise<boolean> {
 export function SetupPage({ info }: { info: SetupInfo }) {
   const defaultPath = info.dbPath ?? ''
   const defaultTile = TILE_SIZES.find((t) => t.bytes === info.defaultTileSize) ?? TILE_SIZES[0]
-  const [form, setForm] = useState<CreateForm>({ name: '', dbPath: defaultPath, owner: '', tileSize: defaultTile.label })
+  const [form, setForm] = useState<CreateForm>({ name: '', dbPath: defaultPath, owner: info.defaultOwner ? accountIds(info.defaultOwner) : '', tileSize: defaultTile.label })
   const [busy, setBusy] = useState<'creating' | 'starting'>()
   const [error, setError] = useState<string>()
+  const ownerCheck = useAccountCheck(form.owner)
   const canChoosePath = info.canChoosePath ?? false
 
   const create = async () => {
@@ -54,5 +57,5 @@ export function SetupPage({ info }: { info: SetupInfo }) {
     setBusy(undefined)
   }
 
-  return <CreateView form={form} onForm={setForm} onCreate={() => void create()} pathEditable={canChoosePath} busy={busy} error={error} />
+  return <CreateView form={form} onForm={setForm} onCreate={() => void create()} pathEditable={canChoosePath} ownerCheck={ownerCheck} windows={info.defaultOwner === null} busy={busy} error={error} />
 }

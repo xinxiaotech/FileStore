@@ -1,5 +1,6 @@
 //! FileStore 核心库。
 
+pub mod accounts;
 pub mod benchmark;
 pub mod check_valid_for;
 pub mod clock;

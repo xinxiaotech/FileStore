@@ -224,9 +224,10 @@ pub enum FsCommand {
         /// 文件按它切成一段一段：读写、合并、压缩都以一段为单位。
         #[arg(long, value_name = "字节数", default_value_t = filestore_core::meta::DEFAULT_TILE_SIZE)]
         tile_size: u64,
-        /// 文件系统的所有者，写成 UID 或 UID:GID（只写 UID 时 GID 同它）。
-        /// 根目录和网页、WebDAV、命令行新建的文件都归它；不指定时是运行本命令的用户
-        #[arg(long, value_parser = filestore_core::naming::parse_owner)]
+        /// 根目录的 uid 和 gid，写成 UID:GID、用户名或用户名:组名；不指定时是运行本命令的用户
+        ///
+        /// 从网页、WebDAV、命令行新建的文件也用它。之后可以用 file chown 改根目录的。
+        #[arg(long, value_name = "用户[:组]", value_parser = filestore_core::accounts::parse_with_group)]
         owner: Option<(u32, u32)>,
         /// 文件系统名称，只用来显示，可以之后用 fs set --name 改
         #[arg(long, value_name = "名称")]
@@ -862,6 +863,7 @@ impl Command {
                 | F::Mv { .. }
                 | F::Ln { .. }
                 | F::Chmod { .. }
+                | F::Chown { .. }
                 | F::Truncate { .. }
                 | F::Xattr(A::Set { .. } | A::Remove { .. })
                 | F::Tag(T::Set { .. } | T::Remove { .. })

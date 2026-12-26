@@ -1,3 +1,4 @@
+import type { Account } from './account'
 import type { Duration, Reserve } from './units'
 
 /** 整个文件系统的设置：存储位置自己没设置时用的值。 */
@@ -65,10 +66,8 @@ export interface SettingsData {
   fs: {
     /** 文件系统名称；没起过名字时是空串。 */
     name: string
-    /** 所有者（根目录的属主），写成“UID:GID”，或者用户名；取不到时为 null。 */
-    owner: string | null
-    /** 所有者写的是用户名时，另给出它的 UID。 */
-    uid: number | null
+    /** 根目录的 uid、gid；取不到时为 null。 */
+    rootOwner: Account | null
     tileSize: string
     version: number
     /** 创建时间（毫秒）；较早创建的文件系统没有记，为 null。 */
