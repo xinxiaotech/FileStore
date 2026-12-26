@@ -13,7 +13,7 @@ use super::{
 };
 use crate::cli::Failure;
 use crate::local_config::{escape, unescape};
-use crate::{daemon_lock, remote};
+use crate::remote;
 
 const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "FileStore";
@@ -28,6 +28,36 @@ pub fn check(boot: bool) -> Result<(), Failure> {
 
 fn path() -> Result<PathBuf, Failure> {
     Ok(crate::local_config::dir()?.join("service.txt"))
+}
+
+/// 由 [`launch`] 启动的 `serve` 运行期间拿着的锁：别人手工运行的 `serve` 不拿，这样才分得清。
+fn lock_of(file: &Path) -> PathBuf {
+    file.with_extension("lock")
+}
+
+/// 告诉 `serve` 要拿着哪把锁的环境变量。
+const LOCK_VAR: &str = "FILESTORE_SERVICE_LOCK";
+
+/// `serve` 一开始时调用。返回的要留到它退出。
+pub fn hold_lock() -> Result<Option<std::fs::File>, Failure> {
+    let Some(path) = std::env::var_os(LOCK_VAR).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let fail = |e: String| format!("{}：{e}", path.display());
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| fail(e.to_string()))?;
+    f.try_lock()
+        .map_err(|_| fail("登记的服务已经在运行".into()))?;
+    Ok(Some(f))
+}
+
+fn lock_held(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 fn log_of(file: &Path) -> PathBuf {
@@ -151,6 +181,7 @@ pub fn launch(file: &Path) -> Result<(), Failure> {
         std::process::Command::new(&plan.program)
             .args(&plan.args)
             .envs(plan.env.iter().map(|(k, v)| (k, v)))
+            .env(LOCK_VAR, lock_of(file))
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map_err(fail)?)
             .stderr(out)
@@ -179,7 +210,8 @@ pub fn stop(i: &Installed) -> Result<(), Failure> {
         .ok_or("它还没有启动完，过一会儿再停；或者在任务管理器里结束 filestore.exe")?;
     let args = ["service", "stop"].map(Into::into);
     remote::call(&ep, &args, None, &mut std::io::sink())?;
-    wait_stopped(|| !daemon_lock::held(db))
+    let lock = lock_of(&path()?);
+    wait_stopped(|| !lock_held(&lock))
 }
 
 pub fn remove(_: &Installed) -> Result<(), Failure> {
@@ -190,11 +222,12 @@ pub fn remove(_: &Installed) -> Result<(), Failure> {
     let log = log_of(&file);
     remove_file(&log.with_extension("old.log"))?;
     remove_file(&log)?;
+    remove_file(&lock_of(&file))?;
     remove_file(&file)
 }
 
-pub fn state(i: &Installed) -> State {
-    match i.plan.db().is_some_and(daemon_lock::held) {
+pub fn state(_: &Installed) -> State {
+    match path().is_ok_and(|p| lock_held(&lock_of(&p))) {
         true => State::Running,
         false => State::Stopped,
     }
@@ -211,6 +244,19 @@ pub fn last_lines() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_tells_whether_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = lock_of(&dir.path().join("service.txt"));
+        assert!(!lock_held(&path));
+        let f = std::fs::File::create(&path).unwrap();
+        assert!(!lock_held(&path));
+        f.try_lock().unwrap();
+        assert!(lock_held(&path));
+        drop(f);
+        assert!(!lock_held(&path));
+    }
 
     #[test]
     fn what_is_written_reads_back_the_same() {

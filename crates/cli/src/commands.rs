@@ -109,6 +109,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
             if let Some(file) = auth_file {
                 filestore_web::login_from_file(&file)?;
             }
+            let _running = crate::service::hold_lock()?;
             serve::serve(db, listen, webdav)
         }
         Command::Service(c) => crate::service::service(db, c),

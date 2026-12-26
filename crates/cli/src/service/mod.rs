@@ -137,6 +137,11 @@ pub(crate) fn service(db: &Option<PathBuf>, cmd: ServiceCommand) -> Result<(), F
     }
 }
 
+/// `serve` 一开始时调用，返回的要留到它退出。只在 Windows 上有用，见那里的说明。
+pub(crate) fn hold_lock() -> Result<Option<std::fs::File>, Failure> {
+    windows::hold_lock()
+}
+
 fn when(boot: bool) -> &'static str {
     match boot {
         true => "下次开机时",
@@ -288,6 +293,9 @@ fn status() -> Result<(), Failure> {
     }
     match state(&i) {
         State::Running => println!("状态：在运行"),
+        State::Stopped if i.plan.db().is_some_and(daemon_lock::held) => {
+            println!("状态：没有在运行；这个文件系统正由另外运行的 serve 或 mount 使用");
+        }
         State::Stopped => println!("状态：没有在运行"),
         State::Failed(why) => println!("状态：出错退出（{why}）"),
     }

@@ -143,6 +143,7 @@ fn a_registered_service_starts_stops_and_leaves_nothing_behind() {
         "{}",
         text(&o)
     );
+    assert!(fs.status().contains("正由另外运行的"), "{}", fs.status());
     drop(other);
 
     fs.ok(&["service", "start"]);
@@ -162,13 +163,10 @@ fn a_registered_service_starts_stops_and_leaves_nothing_behind() {
     fs.ok(&["service", "uninstall"]);
     assert!(fs.status().contains("没有登记"));
     until("停下", || !answers());
-    let left = std::fs::read_dir(fs.dir.path().join("conf ig"));
-    let left: Vec<_> = left
-        .into_iter()
-        .flatten()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    // Windows 上刚退出的进程可能还没有放开它的日志。
+    until("配置目录空了", || {
+        std::fs::read_dir(fs.dir.path().join("conf ig")).is_ok_and(|mut d| d.next().is_none())
+    });
     // 数据还在。
     cli(&fs.db(), &["file", "ls", "/"]);
 }
