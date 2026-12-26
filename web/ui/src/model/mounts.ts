@@ -40,11 +40,8 @@ export interface DirEntry {
 export interface MountsData {
   host: string
   platform: 'linux' | 'macos' | 'windows'
-  /**
-   * 这里为什么不能管理挂载；能管理时不给。
-   * unsupported：这个版本在这个系统上不能挂载；forbidden：没有设置登录，而请求不是从本机来的。
-   */
-  unavailable?: 'unsupported' | 'forbidden'
+  /** 这个版本在这个系统上不能挂载。 */
+  unsupported?: boolean
   /** 网页和 WebDAV 的地址、谁能连、登录。 */
   access: AccessInfo
   mounts: MountRow[]

@@ -13,18 +13,6 @@ use crate::params::{flag, need_post, param};
 use crate::reply::{R, bad, fs_err, ok};
 use crate::{Services, json};
 
-/// 看主密钥、换主密钥的，要是信得过的：设置了登录的已经验证过；没有设置登录时只信本机。
-fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
-    match crate::mounts_api::trusted(req) {
-        true => Ok(()),
-        false => Err((
-            403,
-            "没有设置登录时，只有本机能看和改主密钥、启用和停用加密；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码"
-                .into(),
-        )),
-    }
-}
-
 /// 在用的主密钥不在这台机器上时，它的编号；这台机器上存主密钥的文件读不出来时，原因。
 pub(crate) fn missing(svc: &Services) -> (Option<String>, Option<String>) {
     match encryption::current_master(&svc.meta) {
@@ -210,7 +198,6 @@ pub(crate) fn status(svc: &Services) -> R {
 /// `fresh=1` 总是另做一把。返回它的编号，不返回密钥。
 pub(crate) fn prepare(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     let id = keys::prepare_master(&svc.meta, flag(req, "fresh")?).map_err(fs_err)?;
     Ok(id_json(id))
 }
@@ -232,7 +219,6 @@ fn id_param(req: &Request) -> Result<KeyId, (u16, String)> {
 /// `POST /api/encryption/master/export?id=…`：把主密钥交给用户备份——各组字符，和存成文件的内容。
 pub(crate) fn export(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     let id = id_param(req)?;
     let secret = keys::export_master(&svc.meta, id).map_err(fs_err)?;
     let fs = svc.meta.fs_id().map_err(fs_err)?;
@@ -260,7 +246,6 @@ pub(crate) fn export(svc: &Services, req: &Request) -> R {
 /// `group=第几组:内容`。都对上了就记下备份确认过。
 pub(crate) fn confirm(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     refuse_in_query(req, &["group"])?;
     let id = id_param(req)?;
     let mut typed = Vec::new();
@@ -302,7 +287,6 @@ fn attach_waiting(svc: &Services) -> (Vec<String>, Vec<String>) {
 /// 内容）。收下之后把没有接入的存储位置再接入一次，返回各个的结果。
 pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     refuse_in_query(req, &["key"])?;
     let form = read_form(req)?;
     let key = form.iter().find(|(k, _)| k == "key");
@@ -328,7 +312,6 @@ pub(crate) fn import(svc: &Services, req: &mut Request) -> R {
 /// 接入一次。返回旧主密钥还有什么用得上：各存储位置上的，和手动备份。
 pub(crate) fn change(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     let leaked = flag(req, "leaked")?;
     let old = if flag(req, "lost")? {
         encryption::start_over(&svc.layer).map_err(fs_err)?;
@@ -367,7 +350,6 @@ pub(crate) fn change(svc: &Services, req: &Request) -> R {
 /// 存储位置还有多少副本要在后台换过来。
 pub(crate) fn location(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     let name = param(req, "name")?;
     match param(req, "to")? {
         "on" => encryption::set_encrypted(&svc.layer, name, true).map(drop),

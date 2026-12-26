@@ -531,3 +531,60 @@ fn licenses_come_with_the_program() {
     assert_eq!(code, 200);
     assert!(shown.ends_with(&*String::from_utf8_lossy(&page)));
 }
+
+/// 没有设置登录时，别的机器连过来一律拒绝，伪造请求里的 Host 也没有用：页面、读、写都一样。
+#[test]
+fn without_a_login_only_this_machine_gets_in() {
+    // 经这台机器对外的地址连自己，和别的机器连过来一样不是本机回环。只问路由，不发东西。
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let own = udp
+        .connect("192.0.2.1:9")
+        .and_then(|()| udp.local_addr())
+        .map(|a| a.ip());
+    let Some(own) = own.ok().filter(|ip| !ip.is_loopback()) else {
+        eprintln!("跳过：这台机器没有对外的地址");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fs.db");
+    create_fs(&db, &[]);
+    for login in [false, true] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        child.arg("--db").arg(&db);
+        child.args(["serve", "--webdav", "--listen", "0.0.0.0:0"]);
+        if login {
+            child.env("FILESTORE_AUTH", "me:secret");
+        }
+        let mut child = child.stderr(Stdio::piped()).spawn().unwrap();
+        let addr = web_address(&mut child);
+        let _server = Server(child);
+        let port = addr.rsplit(':').next().unwrap();
+        let get = |method: &str, target: &str, auth: &str| {
+            let mut s = TcpStream::connect(format!("{own}:{port}")).unwrap();
+            write!(
+                s,
+                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}\
+                 X-Requested-With: filestore\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
+        };
+        for (method, target) in [
+            ("GET", "/"),
+            ("GET", "/api/status"),
+            ("GET", "/api/mounts"),
+            ("POST", "/api/encryption/master/prepare"),
+            ("POST", "/api/fs/name?name=x"),
+            ("PROPFIND", "/dav/"),
+        ] {
+            let refused = if login { 401 } else { 403 };
+            assert_eq!(get(method, target, ""), refused, "{method} {target}");
+        }
+        if login {
+            let me = "Authorization: Basic bWU6c2VjcmV0\r\n";
+            assert_eq!(get("GET", "/api/status", me), 200);
+        }
+    }
+}

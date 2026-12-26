@@ -77,24 +77,17 @@ export function MountsView({ data: d, busy, error, webdavBusy, webdavError, defa
     </div>
   )
   const head = <PageHead title="访问方式" lead="用到这些文件的几种办法：挂载成目录或盘符，用 WebDAV 连，或者在网页里。" />
-  if (d.unavailable) {
+  if (d.unsupported) {
     return (
       <div className="fs">
         {head}
         <div className="stack">
           <ExposedNote a={d.access} />
           <Card title="挂载">
-            {d.unavailable === 'unsupported' ? (
-              <Note kind="warn">
-                <b>这个版本在这个系统上不能挂载。</b>
-                {d.platform === 'windows' ? 'Windows 上挂载需要先安装 WinFsp，并使用带 WinFsp 特性的版本。' : '请换用带挂载功能的版本。'}也可以不挂载，用下面的 WebDAV。
-              </Note>
-            ) : (
-              <Note kind="warn">
-                <b>没有设置登录时，只有本机能管理挂载和浏览服务器上的目录。</b>
-                在 {d.host} 上打开这个页面；或者设置环境变量 <span className="mono">FILESTORE_AUTH=用户名:密码</span> 后重新启动服务。
-              </Note>
-            )}
+            <Note kind="warn">
+              <b>这个版本在这个系统上不能挂载。</b>
+              {d.platform === 'windows' ? 'Windows 上挂载需要先安装 WinFsp，并使用带 WinFsp 特性的版本。' : '请换用带挂载功能的版本。'}也可以不挂载，用下面的 WebDAV。
+            </Note>
           </Card>
           {access}
         </div>

@@ -695,43 +695,6 @@ fn the_web_page_can_do_everything_and_shows_the_key_only_when_asked() {
     r.assert_nothing_leaked(&[&first, &second, &third]);
 }
 
-/// 没有设置登录时，别的机器伪造了请求里的 Host 也不能启用、停用加密，不能取主密钥。
-#[test]
-fn another_machine_can_not_switch_encryption_without_a_login() {
-    // 经这台机器对外的地址连自己，和别的机器连过来一样不是本机回环。只问路由，不发东西。
-    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let own = udp
-        .connect("192.0.2.1:9")
-        .and_then(|()| udp.local_addr())
-        .map(|a| a.ip());
-    let Some(own) = own.ok().filter(|ip| !ip.is_loopback()) else {
-        eprintln!("跳过：这台机器没有对外的地址");
-        return;
-    };
-    let mut r = Rig::new();
-    r.back_up_master(&[]);
-    r.add("a", &["--encrypt"]);
-    r.start_at("0.0.0.0:0");
-    let port = r.addr.rsplit(':').next().unwrap().to_string();
-    for target in [
-        "/api/location/encryption?name=a&to=off",
-        "/api/encryption/master/prepare",
-    ] {
-        let mut s = std::net::TcpStream::connect(format!("{own}:{port}")).unwrap();
-        write!(
-            s,
-            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-             X-Requested-With: filestore\r\nContent-Length: 0\r\n\r\n"
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        assert!(out.starts_with("HTTP/1.1 403"), "{target}：{out}");
-        assert!(out.contains("只有本机能看和改主密钥"), "{out}");
-    }
-    assert!(r.ok(&["key", "status"]).contains("a：加密"));
-}
-
 /// 主密钥和备份都没有了：先说清哪些读不出来，确定了才用新的重新开始；以后找到旧的，导入就能读。
 #[test]
 fn encryption_starts_over_after_the_master_key_is_lost() {

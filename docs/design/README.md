@@ -5,6 +5,7 @@
 - 总览
   - [layering.md](layering.md) — 三层划分与层间接口
 - 接口层
+  - [access-control.md](access-control.md) — 访问控制与安全：管理入口和挂载各是什么身份、谁能进、防得住什么、防不住什么
   - [interface-layer.md](interface-layer.md) — 文件系统与进程、CLI 需要的能力、待设计事项
 - 命名层
   - [naming-layer.md](naming-layer.md) — inode、目录项、改名与删除时机、权限、打开的文件

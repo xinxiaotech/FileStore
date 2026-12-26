@@ -4,16 +4,15 @@ import type { Status } from './status'
 
 const isLocal = (host: string) => ['127.0.0.1', 'localhost', '[::1]'].includes(host)
 
-/** 把状态整理成访问方式页要的样子。at：打开网页用的地址；canChange：这个请求能不能管理。 */
-export function accessOf(s: Status, at: { origin: string; hostname: string }, canChange: boolean): AccessInfo {
+/** 把状态整理成访问方式页要的样子。at：打开网页用的地址。 */
+export function accessOf(s: Status, at: { origin: string; hostname: string }): AccessInfo {
   return {
     host: s.host || '运行服务的机器',
     webAddress: `${at.origin}/`,
     listen: s.listen || '—',
     listenLocal: s.listenLocal,
-    viaProxy: s.listenLocal && !isLocal(at.hostname),
+    viaProxy: (s.listenLocal || !s.auth) && !isLocal(at.hostname),
     auth: s.auth,
-    canChange,
     webdav: { on: s.webdav, address: `${at.origin}/dav/`, byFlag: s.webdavByFlag, recorded: s.webdavRecorded },
   }
 }

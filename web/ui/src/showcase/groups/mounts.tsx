@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { daemon } from '../../fixtures/shell'
-import { mountsConfigError, mountsData, mountsEmpty, mountsForbidden, mountsForeground, mountsExposed, mountsMac, mountsNetwork, mountsPickerError, mountsPickerNotEmpty, mountsProxy, mountsProxyExposed, mountsUnsupported, mountsWindows } from '../../fixtures/mounts'
+import { mountsConfigError, mountsData, mountsEmpty, mountsForeground, mountsExposed, mountsMac, mountsNetwork, mountsPickerError, mountsPickerNotEmpty, mountsProxy, mountsProxyExposed, mountsUnsupported, mountsWindows } from '../../fixtures/mounts'
 import { MountsView, type MountsViewProps } from '../../views/MountsView'
 import type { MountsData } from '../../model/mounts'
 import { Framed } from '../Framed'
@@ -28,8 +28,8 @@ export default {
     { id: 'mnt-failed', title: '没有挂上', desc: '原因写在“挂载”按钮上面，填的都还在。', el: <MountsStory data={mountsData} defaultFormOpen error="挂载失败：挂载点 /mnt/archive 不是空目录" /> },
     { id: 'acc-network', title: '能从网络上连，有登录', desc: '写明谁能连、要登录、地址没有加密，和各系统怎么连。', el: <MountsStory data={mountsNetwork} /> },
     { id: 'acc-proxy', title: '在 HTTPS 代理后面', desc: '服务只监听本机，页面是经代理打开的。WebDAV 由启动参数打开，也记在了这台机器上。', el: <MountsStory data={mountsProxy} /> },
-    { id: 'acc-exposed', title: '能从网络上连，没有登录', desc: '顶上用红色说明有什么危险、怎么办。', el: <MountsStory data={mountsExposed} /> },
-    { id: 'acc-proxy-exposed', title: '经代理能连到，没有登录', desc: '服务只监听本机，但页面是经代理打开的：代理放进来的谁都能用，同样用红色说明。', el: <MountsStory data={mountsProxyExposed} /> },
+    { id: 'acc-exposed', title: '监听在网络上，没有登录', desc: '只有这台机器能连，说明怎样让别的机器也能连。', el: <MountsStory data={mountsExposed} /> },
+    { id: 'acc-proxy-exposed', title: '经代理能连到，没有登录', desc: '服务只监听本机，但页面是经代理打开的：代理放进来的谁都能用，顶上用红色说明。', el: <MountsStory data={mountsProxyExposed} /> },
     { id: 'acc-webdav-failed', title: 'WebDAV 没有打开', desc: '开关记不进本机配置，所以没有打开，写明原因。', el: <MountsStory data={mountsEmpty} webdavError="没有打开：写本机配置 /home/user/.config/filestore/mounts/fs-3f9a6c1e2b7d4a50.txt 失败：No space left on device (os error 28)" /> },
     { id: 'mnt-win', title: 'Windows', desc: '挂载点是盘符，没有“允许其他用户访问”。', el: <MountsStory data={mountsWindows} /> },
     { id: 'mnt-mac', title: 'macOS', desc: '失败原因里写的是 macFUSE。', el: <MountsStory data={mountsMac} /> },
@@ -37,6 +37,5 @@ export default {
     { id: 'mnt-pick-notempty', title: '选中的目录不空', desc: '不空的目录不能作挂载点（挂上去会盖住里面原来的内容），“用选中的目录作挂载点”不可点，并说明原因。', el: <MountsStory data={mountsPickerNotEmpty} defaultFormOpen /> },
     { id: 'mnt-pick-error', title: '有个目录读不了', desc: '打开一个没有权限的目录：列表留在原来的目录，上面写明原因。', el: <MountsStory data={mountsPickerError} defaultFormOpen /> },
     { id: 'mnt-unsupported', title: '这个版本不能挂载', desc: '不带挂载功能的版本：说明原因和怎么办，指到下面的 WebDAV；不显示挂载列表和表单。', el: <MountsStory data={mountsUnsupported} /> },
-    { id: 'mnt-forbidden', title: '不允许从这里管理挂载', desc: '没有设置登录，页面又是经端口转发（比如容器的）打开的：只有本机来的连接能管理挂载、开关 WebDAV 和浏览服务器上的目录。服务监听在网络上，顶上用红色说明。', el: <MountsStory data={mountsForbidden} /> },
   ],
 } satisfies StoryGroup

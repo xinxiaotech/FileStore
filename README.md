@@ -174,7 +174,11 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 ## 安全
 
-网页界面默认只监听本机地址，没有登录。要让别的机器访问，设置环境变量 `FILESTORE_AUTH=用户名:密码`（HTTP Basic，明文传输，只适合本机或可信网络，或放在加密的代理后面）。
+能打开网页的人就是管理员：能读、改、删全部文件，不受文件属主和权限位的限制。
+
+网页界面默认没有登录，只接受这台机器上的连接，但**这台机器上的每个用户都能用**；几个人共用的机器请设置登录。要让别的机器访问，监听对外的地址（`--listen 0.0.0.0:8080`），并设置环境变量 `FILESTORE_AUTH=用户名:密码`（HTTP Basic，明文传输，只适合本机或可信网络，或放在加密的代理后面）。
+
+细节见[访问控制与安全](docs/design/access-control.md)。
 
 ## 文档
 

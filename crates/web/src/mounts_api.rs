@@ -1,9 +1,8 @@
 //! 网页里管理挂载：挂载、卸载、列表（被外部卸载的也在里面，可以重新挂载或清除记录），
 //! 以及选挂载点用的服务端目录浏览。
 //!
-//! 这些操作会在运行服务的这台机器上做事，所以只对“可信的请求”开放：设置了登录
-//! （`FILESTORE_AUTH`）并且通过了认证，或者连接本身来自本机。浏览器的文件选择器拿不到真实路径，
-//! 也不是服务器上的路径，所以选目录由服务端列出子目录，页面自己画选择框。
+//! 浏览器的文件选择器拿不到真实路径，也不是服务器上的路径，所以选目录由服务端列出子目录，页面自己
+//! 画选择框。
 
 use std::path::{Path, PathBuf};
 
@@ -84,23 +83,6 @@ pub trait MountControl: Send + Sync {
     fn forget(&self, mountpoint: &str) -> Result<(), String>;
 }
 
-/// 请求可信吗：设置了登录就已经在入口处验证过了；没有登录时只信本机的连接。
-pub fn trusted(req: &Request) -> bool {
-    crate::auth::auth_configured() || req.peer_loopback
-}
-
-pub(crate) fn need_trusted(req: &Request) -> Result<(), (u16, String)> {
-    if trusted(req) {
-        Ok(())
-    } else {
-        Err((
-            403,
-            "没有设置登录时，只有本机能管理挂载、开关 WebDAV 和浏览目录；要从别处使用，请先设置环境变量 FILESTORE_AUTH=用户名:密码"
-                .into(),
-        ))
-    }
-}
-
 pub(crate) fn host_name() -> String {
     for k in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(v) = std::env::var(k)
@@ -159,20 +141,18 @@ fn mount_json(m: &MountInfo) -> String {
     ])
 }
 
-pub fn mounts(svc: &Services, req: &Request) -> R {
+pub fn mounts(svc: &Services) -> R {
     let platform = platform();
     let supported = svc.mounts.as_ref().is_some_and(|m| m.supported());
-    let allowed = trusted(req);
-    let (list, (config_file, config_error)) = match (&svc.mounts, allowed) {
-        (Some(m), true) => (m.list(), m.config()),
-        _ => (vec![], (None, None)),
+    let (list, (config_file, config_error)) = match &svc.mounts {
+        Some(m) => (m.list(), m.config()),
+        None => (vec![], (None, None)),
     };
     let items = list.iter().map(mount_json).collect();
     Ok(Response::json(
         200,
         json::object(&[
             ("supported", supported.to_string()),
-            ("allowed", allowed.to_string()),
             ("platform", json::string(platform)),
             ("host", json::string(&host_name())),
             ("mounts", json::array(items)),
@@ -195,7 +175,6 @@ fn control(svc: &Services) -> Result<&dyn MountControl, (u16, String)> {
 
 pub fn mount(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     let subtree = req.query.get("subtree").map_or("/", String::as_str);
     control(svc)?
         .mount(
@@ -215,7 +194,6 @@ pub fn mount(svc: &Services, req: &Request) -> R {
 /// 让列表里的一个挂载自动挂载（`auto_mount=1`），或不再自动挂载（不给 `auto_mount`）。
 pub fn auto_mount(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     control(svc)?
         .set_auto_mount(
             param(req, "mountpoint")?,
@@ -227,7 +205,6 @@ pub fn auto_mount(svc: &Services, req: &Request) -> R {
 
 pub fn umount(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     control(svc)?
         .umount(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
@@ -236,7 +213,6 @@ pub fn umount(svc: &Services, req: &Request) -> R {
 
 pub fn remount(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     control(svc)?
         .remount(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
@@ -245,7 +221,6 @@ pub fn remount(svc: &Services, req: &Request) -> R {
 
 pub fn forget(svc: &Services, req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     control(svc)?
         .forget(param(req, "mountpoint")?)
         .map_err(|e| (409, e))?;
@@ -260,7 +235,6 @@ fn parent_text(p: &Path) -> Option<String> {
 
 /// 列出服务器上一个目录的子目录。不带路径时：Windows 列出盘符，其他系统从用户目录开始。
 pub fn browse(req: &Request) -> R {
-    need_trusted(req)?;
     let path = req.query.get("path").map_or("", String::as_str);
     if path.is_empty() && cfg!(windows) {
         let drives: Vec<String> = ('A'..='Z')
@@ -321,7 +295,6 @@ pub fn browse(req: &Request) -> R {
 /// 在服务器上新建一个目录（选挂载点时顺手建）。
 pub fn make_dir(req: &Request) -> R {
     need_post(req)?;
-    need_trusted(req)?;
     let name = param(req, "name")?;
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         return Err(bad("目录名不能为空，也不能含路径分隔符"));

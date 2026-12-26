@@ -1,8 +1,7 @@
 //! 网页界面的服务端：本地 HTTP + JSON 接口，页面内嵌在二进制里。
 //!
-//! 写操作（非 GET）要带 `X-Requested-With: filestore` 头。没有设置登录时，`Host`、`Origin`
-//! 必须是本机地址，防止别的网页借浏览器发请求；会在服务器上做事的操作（挂载、浏览目录）
-//! 只接受来自本机的连接。设置环境变量 `FILESTORE_AUTH=用户名:密码` 后，所有请求（界面、接口、
+//! 写操作（非 GET）要带 `X-Requested-With: filestore` 头。没有设置登录时，只接受来自本机的
+//! 连接，而且 `Host`、`Origin` 必须是本机地址，防止别的网页借浏览器发请求。设置环境变量 `FILESTORE_AUTH=用户名:密码` 后，所有请求（界面、接口、
 //! WebDAV）都要通过 HTTP Basic 认证，认证通过的请求可以从别处访问和管理。
 
 mod accounts_api;
@@ -178,7 +177,7 @@ fn route(svc: &Services, req: &mut Request) -> R {
             200,
             json::object(&[("needed", "false".into())]),
         )),
-        "/api/mounts" => mounts_api::mounts(svc, req),
+        "/api/mounts" => mounts_api::mounts(svc),
         "/api/mounts/mount" => mounts_api::mount(svc, req),
         "/api/mounts/umount" => mounts_api::umount(svc, req),
         "/api/mounts/remount" => mounts_api::remount(svc, req),

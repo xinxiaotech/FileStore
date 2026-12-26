@@ -73,7 +73,7 @@ export function MountsPage() {
 
   const d = info.data
   const windows = d?.platform === 'windows'
-  const usable = !!d && d.supported && d.allowed
+  const usable = !!d && d.supported
   const canBrowse = usable && !windows
   useEffect(() => {
     if (canBrowse) load()
@@ -117,8 +117,8 @@ export function MountsPage() {
   const data: MountsData = {
     host: d.host || status.host || '运行服务的机器',
     platform: d.platform,
-    unavailable: !d.supported ? 'unsupported' : !d.allowed ? 'forbidden' : undefined,
-    access: accessOf(status, location, d.allowed),
+    unsupported: !d.supported,
+    access: accessOf(status, location),
     mounts: d.mounts,
     configFile: d.configFile,
     configError: d.configError,

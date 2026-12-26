@@ -65,7 +65,7 @@ export default {
     { id: 'enc-problem', title: '存主密钥的文件读不出来', desc: '不当成还没有用过加密。', el: page(encryptionProblem) },
     { id: 'dlg-key-backup', title: '备份主密钥', desc: '抄下或者存成文件；存好了要输回两组。', bare: true, el: <BackupMasterKeyDialog {...backup} keyData={exampleKey} ask={[3, 11]} /> },
     { id: 'dlg-key-backup-loading', title: '备份主密钥：正在取出', desc: '', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} /> },
-    { id: 'dlg-key-backup-failed', title: '备份主密钥：取不出来', desc: '例如没有设置登录、又不是从本机打开的网页。', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} error="没有准备好主密钥：没有设置登录时，只有本机能看和改主密钥" /> },
+    { id: 'dlg-key-backup-failed', title: '备份主密钥：取不出来', desc: '原因留在对话框里。', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} error="没有准备好主密钥：没有设置登录时，只有本机能看和改主密钥" /> },
     { id: 'dlg-key-backup-insecure', title: '备份主密钥：从别的机器、没有用 HTTPS', desc: '取出来之前先说明主密钥会不加密地经过网络。', bare: true, el: <BackupMasterKeyDialog {...backup} ask={[3, 11]} onShowAnyway={noop} /> },
     { id: 'dlg-key-backup-again', title: '再备份一次', desc: '以前确认过，不再问。', bare: true, el: <BackupMasterKeyDialog {...backup} keyData={exampleKey} ask={null} /> },
     { id: 'dlg-key-import-unknown', title: '导入主密钥：没有收到回应', desc: '不说没有导入；可以再点一次。', bare: true, el: <ImportMasterKeyDialog wanted={['7c41e09a']} error={new NoAnswer().message} onCancel={noop} onImport={noop} /> },

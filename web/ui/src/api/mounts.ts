@@ -4,12 +4,10 @@ import type { MountRow } from '../model/mounts'
 /** 接口给出的一个挂载：`MountRow` 里后端现在有的那几项（没有 df 的口径）。 */
 type ApiMount = Pick<MountRow, 'mountpoint' | 'subtree' | 'readOnly' | 'allowOther' | 'freshContents' | 'autoMount' | 'thisRunOnly' | 'status' | 'error'>
 
-/** `/api/mounts`：这台机器能不能挂载、这个请求能不能管理挂载，以及挂载列表。 */
+/** `/api/mounts`：这台机器能不能挂载，以及挂载列表。 */
 export interface MountsInfo {
   /** 这个版本在这个系统上能不能挂载。 */
   supported: boolean
-  /** 这个请求能不能管理挂载：设置了登录，或请求来自本机。 */
-  allowed: boolean
   platform: 'linux' | 'macos' | 'windows'
   host: string
   mounts: ApiMount[]

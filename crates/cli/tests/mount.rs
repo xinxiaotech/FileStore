@@ -880,10 +880,7 @@ fn the_web_api_manages_mounts_and_browses_directories() {
     assert_eq!(http(&addr, "GET", "/api/browse", "").0, 401);
     let (c, body) = http(&addr, "GET", "/api/mounts", auth);
     assert_eq!(c, 200, "{body}");
-    assert!(
-        body.contains("\"supported\":true") && body.contains("\"allowed\":true"),
-        "{body}"
-    );
+    assert!(body.contains("\"supported\":true"), "{body}");
     assert!(body.contains("\"mounts\":[]"), "{body}");
 
     // 浏览：列出子目录，不列文件和隐藏目录；能新建目录。
