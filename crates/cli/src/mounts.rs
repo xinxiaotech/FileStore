@@ -814,10 +814,14 @@ mod sys {
             root,
         };
         filestore_fuse::spawn(fs.clone(), p, &opts).map_err(|e| {
-            format!(
-                "挂载 {} 失败：{e}（需要安装 FUSE：Linux 的 fuse3，macOS 的 macFUSE）",
-                p.display()
-            )
+            let e = e.to_string();
+            // Ubuntu 25.04 以后带着一份 AppArmor 配置，只让 fusermount3 挂载到这几个目录下面。
+            let hint = if cfg!(target_os = "linux") && e.contains("mount failed: Permission denied") {
+                "系统的安全设置可能不允许挂载到这里：较新的 Ubuntu 上，普通用户只能挂载到家目录、/mnt、/media、/tmp 下面的目录"
+            } else {
+                "需要安装 FUSE：Linux 的 fuse3，macOS 的 macFUSE"
+            };
+            format!("挂载 {} 失败：{e}（{hint}）", p.display())
         })
     }
 
