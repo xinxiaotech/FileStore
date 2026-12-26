@@ -1,6 +1,6 @@
 import { date, dateTime, size, span } from '../format'
 import { type Account, type AccountCheck, accountIds, accountText } from '../model/account'
-import { snapshotLevel, type SettingsData, type SettingsDefaults, type SnapshotInfo } from '../model/settings'
+import { afterStop, snapshotLevel, type ServiceInfo, type SettingsData, type SettingsDefaults, type SnapshotInfo } from '../model/settings'
 import { durationMs, reserveText } from '../model/units'
 import { useState } from 'react'
 import { Card, Check, Chip, Dialog, DurationField, Field, Kv, Note, OfflineThresholdField, PageHead, Pending, ReserveField } from './parts'
@@ -18,6 +18,10 @@ export interface SettingsViewProps {
   onRestore: () => void
   onSetAuth: () => void
   onStop: () => void
+  /** 把服务登记成登录后自动启动；registering：正在登记，registerError：没有登记成的原因。 */
+  onRegister: () => void
+  registering?: boolean
+  registerError?: string
   /** 到访问方式页：WebDAV 的开关、谁能连、怎么连。 */
   onOpenAccess: () => void
   /** 现在做一份元数据库快照。 */
@@ -36,7 +40,7 @@ export interface SettingsViewProps {
 /** 核对有效期最长几天，和服务端的一样。 */
 const CONFIRM_MAX_DAYS = 30
 
-export function SettingsView({ data: d, now, onRename, onRootOwner, onBackup, onVerify, onRestore, onSetAuth, onStop, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
+export function SettingsView({ data: d, now, onRename, onRootOwner, onBackup, onVerify, onRestore, onSetAuth, onStop, onRegister, registering, registerError, onOpenAccess, onSnapshotNow, onSnapshotSettings, defaults: f, onDefaults, saveError, onSave }: SettingsViewProps) {
   const changed = JSON.stringify(f) !== JSON.stringify(d.defaults)
   const window = f ? durationMs(f.checkValidFor) : 0
   const windowOk = window != null && window >= 0 && window <= CONFIRM_MAX_DAYS * 24 * 3600_000
@@ -146,6 +150,7 @@ export function SettingsView({ data: d, now, onRename, onRootOwner, onBackup, on
               <span className="muted">现在只有一组共用的 HTTP Basic 账号；多用户、会话、令牌，以及 WebDAV 单独的应用密码、只读密码都还没定。</span>
             </div>
           </Card>
+          <ServiceCard service={d.service} listen={d.access.listen} busy={registering} error={registerError} onRegister={onRegister} />
           <Card title="多机访问" right={<Pending state="待决定">是否做</Pending>}>
             <div className="stack" style={{ gap: 12 }}>
               <span className="muted">让别的机器上的程序（如容器平台的节点）通过薄客户端使用同一个文件系统。存储位置仍只被这台机器接入。</span>
@@ -168,7 +173,7 @@ export function SettingsView({ data: d, now, onRename, onRootOwner, onBackup, on
           </Card>
           <Card title="危险操作">
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <div><b>停止服务</b><div className="muted">服务就是正在运行的 filestore serve 或 mount。停止时先卸载全部挂载，再退出。</div></div>
+              <div><b>停止服务</b><div className="muted">服务就是正在运行的 filestore serve 或 mount。停止时先卸载全部挂载，再退出。{d.service && afterStop(d.service)}</div></div>
               <button type="button" className="btn danger" onClick={onStop}>停止</button>
             </div>
           </Card>
@@ -233,8 +238,8 @@ export function BackupDialog(p: { host: string; suggested: string; besideDb?: bo
   )
 }
 
-/** 停止常驻进程前的确认。mountCount：现在有几个挂载。 */
-export function StopDialog(p: { host: string; mountCount: number; busy?: boolean; error?: string; onCancel: () => void; onStop: () => void }) {
+/** 停止常驻进程前的确认。mountCount：现在有几个挂载；service：自动启动的登记，还没有读到时不给。 */
+export function StopDialog(p: { host: string; mountCount: number; service?: ServiceInfo; busy?: boolean; error?: string; onCancel: () => void; onStop: () => void }) {
   return (
     <Dialog
       title="停止服务？"
@@ -242,8 +247,53 @@ export function StopDialog(p: { host: string; mountCount: number; busy?: boolean
       foot={<><button type="button" className="btn" onClick={p.onCancel}>取消</button><button type="button" className="btn danger" disabled={p.busy} onClick={p.onStop}>{p.busy ? '正在停止…' : '停止'}</button></>}
     >
       <div>它会先把还没写完的数据写完{p.mountCount > 0 ? `、卸载 ${p.mountCount} 个挂载` : ''}，再退出。文件和存储位置里的数据不受影响。</div>
-      <Note kind="warn">停止之后这个网页、WebDAV 和挂载都不能用了，后台的补齐和回收也停下。要再用，得到 <b>{p.host}</b> 上重新启动服务（<span className="mono">filestore serve</span> 或 <span className="mono">filestore mount</span>）；网页上没法启动它。</Note>
+      <Note kind="warn">停止之后这个网页、WebDAV 和挂载都不能用了，后台的补齐和回收也停下。{afterStop(p.service)}要马上再用，得到 <b>{p.host}</b> 上启动它{startWith(p.service)}；网页上没法启动它。</Note>
     </Dialog>
+  )
+}
+
+/** 停止之后用什么命令再启动。 */
+function startWith(s: ServiceInfo | undefined) {
+  if (s?.state === 'unsupported') return null
+  if (s?.state === 'registered' && !s.otherDb && !s.missingProgram) return <>（<span className="mono">filestore service start</span>）</>
+  return <>（<span className="mono">filestore serve</span> 或 <span className="mono">filestore mount</span>）</>
+}
+
+/** 自动启动：服务有没有登记给操作系统。listen：正在运行的监听的地址。 */
+function ServiceCard({ service: s, listen, busy, error, onRegister }: { service?: ServiceInfo; listen: string; busy?: boolean; error?: string; onRegister: () => void }) {
+  const mono = (t: string) => <span className="mono" style={{ overflowWrap: 'anywhere' }}>{t}</span>
+  const body = () => {
+    if (!s) return <span className="muted">正在读取…</span>
+    if (s.state === 'unknown') return <Note kind="bad">看不出有没有登记自动启动：{s.reason}。</Note>
+    if (s.state === 'unsupported') return <span className="muted">不能在这里登记。{s.reason}。</span>
+    if (s.state === 'not-registered') {
+      return (
+        <>
+          <span>没有登记：重启电脑后服务不会自己启动，网页、WebDAV 和自动挂载要等手工启动它才能用。</span>
+          {error && <Note kind="bad">{error}</Note>}
+          <div className="row"><button type="button" className="btn primary" disabled={busy} onClick={onRegister}>{busy ? '正在登记…' : '登录后自动启动'}</button></div>
+          <span className="muted">只登记，从下次登录起生效，正在运行的服务不受影响。用现在的监听地址和登录设置。你已经用别的办法（例如自己写的系统服务）启动它的，不用登记。</span>
+        </>
+      )
+    }
+    if (s.otherDb) return <Note kind="warn">自动启动登记的是另一个文件系统（{mono(s.otherDb)}），不是现在这个；一个用户只能登记一个。要换成这个，先在这台机器上运行 {mono('filestore service uninstall')}。</Note>
+    return (
+      <>
+        <Kv label={110} rows={[['什么时候', s.boot ? '开机时，不用等登录' : '登录后'], ['监听', mono(s.listen)], ['登记在', mono(s.place)], ['日志', mono(s.log)]]} />
+        {s.missingProgram && <Note kind="bad">登记的程序不在了（{mono(s.missingProgram)}），启动不了。用现在的程序再运行一次 {mono('filestore service install')}。</Note>}
+        {s.listen !== listen && <Note kind="info">自动启动时监听的地址和现在的（{listen}）不一样。</Note>}
+        {s.bootCommand && (
+          <span className="muted">要开机就启动、不等登录：停止服务，再在这台机器上运行 {mono(s.bootCommand)}。它会让你的全部用户服务都这样，不只是 FileStore。</span>
+        )}
+        <span className="muted">不再自动启动：在这台机器上运行 {mono('filestore service uninstall')}，由系统启动的服务会同时停止。</span>
+      </>
+    )
+  }
+  const on = s?.state === 'registered' && !s.otherDb && !s.missingProgram
+  return (
+    <Card title="自动启动" right={on ? <Chip kind="ok">{s.boot ? '开机时启动' : '登录后启动'}</Chip> : undefined}>
+      <div className="stack" style={{ gap: 12 }}>{body()}</div>
+    </Card>
   )
 }
 

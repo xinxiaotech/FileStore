@@ -390,6 +390,7 @@ pub(crate) fn start_daemon(
                     let mounts = mounts.clone();
                     Box::new(move |on| mounts.record_webdav(on))
                 }),
+                service: Box::new(crate::service::FromWeb::new(&o.db_path)),
                 listen: Default::default(),
                 verify: Default::default(),
                 stop: Some(stop),

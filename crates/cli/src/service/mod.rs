@@ -15,6 +15,7 @@ use clap::Subcommand;
 use crate::cli::Failure;
 use crate::{daemon_lock, local_config};
 
+mod from_web;
 mod launchd;
 mod systemd;
 mod windows;
@@ -26,6 +27,8 @@ use windows as os;
 // 别的 Unix 没有 systemd 时，运行它会说明。
 #[cfg(not(any(target_os = "macos", windows)))]
 use systemd as os;
+
+pub(crate) use from_web::FromWeb;
 
 #[derive(Subcommand)]
 pub enum ServiceCommand {
@@ -183,6 +186,57 @@ fn refuse_other_daemon(db: &Path) -> Result<(), Failure> {
     }
 }
 
+const WEBDAV: &str = "--webdav";
+
+/// 服务用的登录。
+enum Login {
+    None,
+    /// `用户名:密码`，要记下来。
+    New(String),
+    /// 用以前记下的。
+    Kept,
+}
+
+/// 要登记的内容；新的登录在这里记下。
+fn plan(db: &Path, listen: &str, webdav: bool, login: &Login) -> Result<Plan, Failure> {
+    let program = std::env::current_exe().map_err(|e| format!("找不到这个程序在哪里：{e}"))?;
+    if !program.exists() {
+        return Err(format!(
+            "运行中的程序已经不在原来的地方（{}），可能是刚升级过；重新启动服务之后再登记",
+            program.display()
+        ));
+    }
+    let mut args = vec!["--db".into(), text(db)?, "serve".into()];
+    args.extend(["--listen".into(), listen.into()]);
+    if webdav {
+        args.push(WEBDAV.into());
+    }
+    let mut env = vec![(
+        local_config::DIR_VAR.to_string(),
+        text(&local_config::dir()?)?,
+    )];
+    // 系统启动它时的搜索路径很短，外部驱动要的程序（例如 rclone）可能找不到。Windows 上本来就用用户的。
+    if cfg!(unix)
+        && let Ok(path) = std::env::var("PATH")
+        && !path.contains(char::is_control)
+    {
+        env.push(("PATH".into(), path));
+    }
+    if !matches!(login, Login::None) {
+        let auth = auth_file()?;
+        args.extend(["--auth-file".into(), text(&auth)?]);
+        if let Login::New(v) = login {
+            filestore_web::check_login(v)?;
+            write_private(&auth, &format!("{v}\n"))?;
+        }
+    }
+    Ok(Plan {
+        program: text(&program)?,
+        args,
+        env,
+    })
+}
+
 fn install(db: &Option<PathBuf>, listen: &str, boot: bool) -> Result<(), Failure> {
     let db = db
         .as_ref()
@@ -206,54 +260,38 @@ fn install(db: &Option<PathBuf>, listen: &str, boot: bool) -> Result<(), Failure
     if !running {
         refuse_other_daemon(&db)?;
     }
-    let program = std::env::current_exe().map_err(|e| format!("找不到这个程序在哪里：{e}"))?;
-    let mut args = vec!["--db".into(), text(&db)?, "serve".into()];
-    args.extend(["--listen".into(), listen.into()]);
-    let auth = auth_file()?;
-    let kept = old.is_some() && auth.exists();
     let login = match std::env::var("FILESTORE_AUTH") {
-        Ok(v) if !v.is_empty() => {
-            filestore_web::check_login(&v)?;
-            write_private(&auth, &format!("{v}\n"))?;
-            "用环境变量 FILESTORE_AUTH 里的，记在"
-        }
-        _ if kept => "沿用以前记下的，在",
-        _ => "",
+        Ok(v) if !v.is_empty() => Login::New(v),
+        _ if old.is_some() && auth_file()?.exists() => Login::Kept,
+        _ => Login::None,
     };
-    if !login.is_empty() {
-        args.extend(["--auth-file".into(), text(&auth)?]);
-    }
-    let mut env = vec![(
-        local_config::DIR_VAR.to_string(),
-        text(&local_config::dir()?)?,
-    )];
-    // 系统启动它时的搜索路径很短，外部驱动要的程序（例如 rclone）可能找不到。Windows 上本来就用用户的。
-    if cfg!(unix)
-        && let Ok(path) = std::env::var("PATH")
-        && !path.contains(char::is_control)
-    {
-        env.push(("PATH".into(), path));
-    }
+    // 在网页上登记时带着的。
+    let webdav = old
+        .as_ref()
+        .is_some_and(|o| o.plan.args.iter().any(|a| a == WEBDAV));
     let new = Installed {
-        plan: Plan {
-            program: text(&program)?,
-            args,
-            env,
-        },
+        plan: plan(&db, listen, webdav, &login)?,
         boot,
     };
     if running && let Some(o) = &old {
         os::stop(o)?;
     }
-    os::write(&new)?;
+    for l in os::write(&new)? {
+        println!("{l}");
+    }
     println!(
         "已登记，{}自动启动：{}",
         if boot { "开机时" } else { "登录后" },
         os::place()?
     );
+    let auth = auth_file()?;
     match login {
-        "" => println!("登录：没有设置，只接受这台机器上的连接"),
-        l => println!("登录：{l} {}", auth.display()),
+        Login::None => println!("登录：没有设置，只接受这台机器上的连接"),
+        Login::New(_) => println!(
+            "登录：用环境变量 FILESTORE_AUTH 里的，记在 {}",
+            auth.display()
+        ),
+        Login::Kept => println!("登录：沿用以前记下的，在 {}", auth.display()),
     }
     os::start(&new)
         .and_then(|()| wait_ready(&new))
@@ -268,7 +306,9 @@ fn uninstall() -> Result<(), Failure> {
     if state(&i) != State::Stopped {
         os::stop(&i)?;
     }
-    os::remove(&i)?;
+    for l in os::remove(&i)? {
+        println!("{l}");
+    }
     let auth = auth_file()?;
     if i.plan.value("--auth-file").map(Path::new) == Some(&auth) {
         remove_file(&auth)?;

@@ -617,3 +617,110 @@ fn a_login_file_that_cannot_be_used_stops_the_start() {
     let login = ("Authorization", "Basic bWU6c2VjcmV0");
     assert_eq!(http(&addr, "GET", "/api/status", &[login], b"").0, 200);
 }
+
+/// 自动启动的登记。用假的 systemctl 和临时的配置目录，不碰运行测试的用户的设置；真的登记在
+/// `tests/service/run.sh` 和 CI 里试。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_running_service_can_be_registered_to_start_at_login() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+        eprintln!("跳过：root 不能登记成登录后启动");
+        return;
+    }
+    let db = dir.path().join("a b.db");
+    create_fs(&db, &[]);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let calls = dir.path().join("calls");
+    let start = |auth: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_filestore"));
+        c.arg("--db").arg(&db);
+        c.args(["serve", "--listen", "127.0.0.1:0", "--webdav"]);
+        c.env("PATH", &bin)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+            .env("FILESTORE_CONFIG_DIR", dir.path().join("config"))
+            .env("FILESTORE_AUTH", auth);
+        let mut server = Server(c.stderr(Stdio::piped()).spawn().unwrap());
+        let addr = web_address(&mut server.0);
+        (server, addr)
+    };
+    let login = ("Authorization", "Basic bWU6c2VjcmV0");
+    let ask = |addr: &str, method: &str, path: &str| {
+        let (code, body) = http(addr, method, path, &[X, login], b"");
+        (code, String::from_utf8(body).unwrap())
+    };
+    let register = "/api/service/register";
+    let (server, addr) = start("me:secret");
+
+    // 没有 systemd：说明原因，不登记。
+    let (code, body) = ask(&addr, "GET", "/api/service");
+    assert!(
+        code == 200 && body.contains("\"state\":\"unsupported\"") && body.contains("容器"),
+        "{body}"
+    );
+    assert_eq!(ask(&addr, "POST", register).0, 409);
+    assert!(!dir.path().join("config/service-auth").exists());
+
+    let fake = bin.join("systemctl");
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display());
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, body) = ask(&addr, "GET", "/api/service");
+    assert!(body.contains("\"state\":\"not-registered\""), "{body}");
+    assert_eq!(ask(&addr, "GET", register).0, 405);
+    let (code, body) = ask(&addr, "POST", register);
+    assert_eq!(code, 200, "{body}");
+
+    // 登记的是正在运行的这个：元数据库、地址、WebDAV、登录都一样；密码只在只有本人能读的文件里。
+    let unit = dir.path().join("xdg/systemd/user/filestore.service");
+    let text = std::fs::read_to_string(&unit).unwrap();
+    for part in ["a b.db", &addr, "\"--webdav\"", "service-auth"] {
+        assert!(text.contains(part), "{part}：{text}");
+    }
+    assert!(!text.contains("secret"));
+    let auth = dir.path().join("config/service-auth");
+    assert_eq!(std::fs::read_to_string(&auth).unwrap(), "me:secret\n");
+    let mode = std::fs::metadata(&auth).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // 只登记，不启动也不停止。
+    let said = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        said.contains("--user enable --quiet filestore.service"),
+        "{said}"
+    );
+    for l in said.lines() {
+        assert!(!l.contains(" start") && !l.contains(" stop"), "{said}");
+    }
+
+    let (_, body) = ask(&addr, "GET", "/api/service");
+    assert!(
+        body.contains("\"state\":\"registered\"")
+            && body.contains(&addr)
+            && body.contains("journalctl")
+            && body.contains("\"other_db\":null"),
+        "{body}"
+    );
+    let (code, body) = ask(&addr, "POST", register);
+    assert!(code == 409 && body.contains("已经登记过了"), "{body}");
+    drop(server);
+
+    // 登记的是另一个文件系统的，说出是哪个。
+    let other = text.replace("a b.db", "other.db");
+    std::fs::write(&unit, other).unwrap();
+    let (_server, addr) = start("me:secret");
+    let (_, body) = ask(&addr, "GET", "/api/service");
+    assert!(body.contains("other.db\""), "{body}");
+    // 手工写的看不懂，照实说，也不盖掉。
+    std::fs::write(&unit, "[Service]\n").unwrap();
+    let (_, body) = ask(&addr, "GET", "/api/service");
+    assert!(
+        body.contains("\"state\":\"unknown\"") && body.contains("没有动它"),
+        "{body}"
+    );
+    assert_eq!(ask(&addr, "POST", register).0, 409);
+    assert_eq!(std::fs::read_to_string(&unit).unwrap(), "[Service]\n");
+}

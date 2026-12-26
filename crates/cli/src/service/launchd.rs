@@ -23,6 +23,15 @@ pub fn check(boot: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// 正在运行的服务里能不能登记自己；不能时说明原因。
+pub fn check_here() -> Result<(), Failure> {
+    check(false)
+}
+
+pub fn can_boot() -> bool {
+    false
+}
+
 fn home() -> Result<PathBuf, Failure> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     home.map(PathBuf::from)
@@ -146,13 +155,19 @@ pub fn read() -> Result<Option<Installed>, Failure> {
     Ok(Some(Installed { plan, boot: false }))
 }
 
-pub fn write(i: &Installed) -> Result<(), Failure> {
+/// 只写文件，下次登录时系统装入它；现在就要用它的话再 [`start`]。
+pub fn write(i: &Installed) -> Result<Vec<String>, Failure> {
     let log = log()?;
     let dir = log.parent().expect("在一个目录里");
     std::fs::create_dir_all(dir).map_err(|e| format!("建 {} 失败：{e}", dir.display()))?;
     write_file(&path()?, &render(i, &super::text(&log)?))?;
-    // 装着旧的内容时，新的要重新装入才算数。
-    unload()
+    enable();
+    Ok(Vec::new())
+}
+
+/// 用户以前停用过它的话，登录时不会装入，手工装入也会失败。
+fn enable() {
+    let _ = tool("launchctl", &["enable", &target()]);
 }
 
 fn loaded() -> Option<String> {
@@ -169,12 +184,9 @@ fn unload() -> Result<(), Failure> {
 }
 
 pub fn start(_: &Installed) -> Result<(), Failure> {
-    // 装入时就会启动。
-    if loaded().is_some() {
-        return tool("launchctl", &["kickstart", &target()]).map(drop);
-    }
-    // 用户以前停用过它的话，装入会失败。
-    let _ = tool("launchctl", &["enable", &target()]);
+    // 装着的可能是旧的内容，重新装入；装入时就会启动。
+    unload()?;
+    enable();
     let path = place()?;
     tool("launchctl", &["bootstrap", &domain(), &path])
         .map(drop)
@@ -191,14 +203,14 @@ pub fn stop(i: &Installed) -> Result<(), Failure> {
     wait_stopped(|| state(i) != State::Running)
 }
 
-pub fn remove(_: &Installed) -> Result<(), Failure> {
+pub fn remove(_: &Installed) -> Result<Vec<String>, Failure> {
     unload()?;
     remove_file(&path()?)?;
     let log = log()?;
     remove_file(&log)?;
     // 里面还有别的就留着。
     let _ = std::fs::remove_dir(log.parent().expect("在一个目录里"));
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn read_state(shown: &str) -> State {

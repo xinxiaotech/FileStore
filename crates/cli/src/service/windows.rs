@@ -26,6 +26,15 @@ pub fn check(boot: bool) -> Result<(), Failure> {
     }
 }
 
+/// 正在运行的服务里能不能登记自己；不能时说明原因。
+pub fn check_here() -> Result<(), Failure> {
+    check(false)
+}
+
+pub fn can_boot() -> bool {
+    false
+}
+
 fn path() -> Result<PathBuf, Failure> {
     Ok(crate::local_config::dir()?.join("service.txt"))
 }
@@ -123,7 +132,7 @@ pub fn read() -> Result<Option<Installed>, Failure> {
     }
 }
 
-pub fn write(i: &Installed) -> Result<(), Failure> {
+pub fn write(i: &Installed) -> Result<Vec<String>, Failure> {
     /// 登录时运行的一项最多这么长，更长的系统不理会。
     const LONGEST: usize = 260;
     let file = path()?;
@@ -142,7 +151,7 @@ pub fn write(i: &Installed) -> Result<(), Failure> {
         "reg",
         &["add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", &run, "/f"],
     )
-    .map(drop)
+    .map(|_| Vec::new())
 }
 
 /// 不让启动的进程继承这个进程的标准输入输出：接在管道上时，读的那一头会一直等到服务退出。
@@ -214,7 +223,7 @@ pub fn stop(i: &Installed) -> Result<(), Failure> {
     wait_stopped(|| !lock_held(&lock))
 }
 
-pub fn remove(_: &Installed) -> Result<(), Failure> {
+pub fn remove(_: &Installed) -> Result<Vec<String>, Failure> {
     if listed() {
         tool("reg", &["delete", KEY, "/v", NAME, "/f"])?;
     }
@@ -223,7 +232,8 @@ pub fn remove(_: &Installed) -> Result<(), Failure> {
     remove_file(&log.with_extension("old.log"))?;
     remove_file(&log)?;
     remove_file(&lock_of(&file))?;
-    remove_file(&file)
+    remove_file(&file)?;
+    Ok(Vec::new())
 }
 
 pub fn state(_: &Installed) -> State {

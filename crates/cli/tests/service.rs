@@ -171,6 +171,37 @@ fn a_registered_service_starts_stops_and_leaves_nothing_behind() {
     cli(&fs.db(), &["file", "ls", "/"]);
 }
 
+/// 在网页上登记：不影响正在运行的，下次由系统启动的是同一个。
+#[test]
+#[ignore = "会改这个用户的系统设置"]
+fn registering_from_the_web_leaves_the_running_one_alone() {
+    let fs = Fs {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    cli(&fs.db(), &["fs", "create"]);
+    let mut serve = fs.command(&["serve", "--listen", LISTEN]);
+    serve.stderr(std::process::Stdio::piped());
+    let mut server = common::Server(serve.spawn().unwrap());
+    common::web_address(&mut server.0);
+    let state = || {
+        let (code, body) = http(LISTEN, "GET", "/api/service", &[], b"");
+        assert_eq!(code, 200);
+        String::from_utf8(body).unwrap()
+    };
+    assert!(state().contains("\"not-registered\""), "{}", state());
+    let (code, body) = http(LISTEN, "POST", "/api/service/register", &[common::X], b"");
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(state().contains("\"registered\""), "{}", state());
+    assert!(server.0.try_wait().unwrap().is_none());
+    assert!(fs.status().contains("正由另外运行的"), "{}", fs.status());
+
+    drop(server);
+    fs.ok(&["service", "start"]);
+    assert!(state().contains("\"registered\""), "{}", state());
+    fs.ok(&["service", "uninstall"]);
+    until("停下", || !answers());
+}
+
 /// 开机就启动：linger 是这里打开的才关掉。
 #[cfg(target_os = "linux")]
 #[test]

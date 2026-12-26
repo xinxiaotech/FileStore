@@ -3,7 +3,7 @@ import { errorText, failText } from '../api'
 import { setRootOwner } from '../api/account'
 import { getEncryption } from '../api/encryption'
 import { getFsReserve, setFsReserve, toReserve } from '../api/locations'
-import { backupMetadata, getCompression, getSnapshots, setCompression, setFsName, setSnapshotSettings, stopDaemon, checkMetadata } from '../api/settings'
+import { backupMetadata, getCompression, getService, getSnapshots, registerService, setCompression, setFsName, setSnapshotSettings, stopDaemon, checkMetadata } from '../api/settings'
 import { startTask, startedHere } from '../api/tasks'
 import { getCheckValidFor, setCheckValidFor } from '../api/waiting'
 import { dbCheckText } from '../api/status'
@@ -119,6 +119,21 @@ export function SettingsPage() {
       )
       .finally(() => setBusy(false))
   }
+  const service = useLoad(getService, [])
+  const [registering, setRegistering] = useState(false)
+  const [registerError, setRegisterError] = useState<string>()
+  const register = () => {
+    if (registering) return
+    setRegistering(true)
+    setRegisterError(undefined)
+    registerService()
+      .then(
+        () => notify('ok', '已登记，从下次登录起自动启动。'),
+        (e: unknown) => setRegisterError(failText('没有登记', e)),
+      )
+      .then(() => service.reload())
+      .finally(() => setRegistering(false))
+  }
   const data: SettingsData = {
     fs: {
       name: s.name,
@@ -135,6 +150,7 @@ export function SettingsPage() {
     },
     snapshot: snapshots.data ? snapshots.data.info : snapshots.error ? { error: snapshots.error } : undefined,
     access: { listen: s.listen, auth: s.auth, webdav: s.webdav ? davAddress : null },
+    service: service.data ?? (service.error ? { state: 'unknown', reason: service.error } : undefined),
     defaults: saved,
     defaultsError: fsReserve.error ?? checkValidFor.error ?? compression.error,
     builtinReserve: fsReserve.data && toReserve(fsReserve.data.builtin),
@@ -172,6 +188,9 @@ export function SettingsPage() {
         onRestore={() => notImplemented('在网页上从备份恢复', { reason: '恢复是把备份校验后写成一个新的元数据库文件，服务要改用它启动。', alternative: `${onMachine}filestore --db <新的元数据库路径> metadata restore <备份文件>（新路径上不能已有文件），再用它启动服务。` })}
         onSetAuth={() => notImplemented(s.auth ? '在网页上修改登录' : '在网页上设置登录', { reason: '登录由启动服务时的环境变量决定，不保存在元数据库里。', alternative: '设置环境变量 FILESTORE_AUTH=用户名:密码 后重新启动服务。' })}
         onStop={() => (s.canStop ? show('stop') : notImplemented('在网页上停止这个进程', { alternative: '在运行服务的终端里按 Ctrl-C（或给进程发 SIGINT）：它会先卸载全部挂载，再退出。' }))}
+        onRegister={register}
+        registering={registering}
+        registerError={registerError}
         onOpenAccess={() => navigate('mounts')}
         onSnapshotNow={snapshotNow}
         onSnapshotSettings={() => show('snapshot')}
@@ -205,7 +224,7 @@ export function SettingsPage() {
             />
           )}
           {open === 'stop' && (
-            <StopDialog host={s.host} mountCount={s.mountCount} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onStop={() => run(stopDaemon, '服务正在停止。', '停止失败')} />
+            <StopDialog host={s.host} mountCount={s.mountCount} service={data.service} busy={sent.busy} error={sent.error} onCancel={() => show(undefined)} onStop={() => run(stopDaemon, '服务正在停止。', '停止失败')} />
           )}
         </Overlay>
       )}

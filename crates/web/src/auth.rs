@@ -17,7 +17,7 @@ pub(crate) fn is_local_host(h: &str) -> bool {
 static FROM_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// 登录：`用户名:密码`，从文件里读来的，或者环境变量 `FILESTORE_AUTH`。
-fn login() -> Option<String> {
+pub(crate) fn login() -> Option<String> {
     let env = || std::env::var("FILESTORE_AUTH").ok();
     let login = FROM_FILE.get().cloned().or_else(env);
     login.filter(|v| !v.is_empty())

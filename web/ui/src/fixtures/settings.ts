@@ -1,4 +1,4 @@
-import type { SettingsData, SnapshotInfo } from '../model/settings'
+import type { ServiceInfo, SettingsData, SnapshotInfo } from '../model/settings'
 import { NOW } from './locations'
 
 const H = 3600_000
@@ -64,11 +64,32 @@ export const snapshotNewerThere: SnapshotInfo = { ...snapshotInfo, last: { ...sn
 /** 刚创建，还没做过快照；间隔改成了不定期做、保留 3 份。 */
 export const snapshotNever: SnapshotInfo = { ...snapshotInfo, every: null, everyBuiltin: false, keep: 3, keepBuiltin: false, last: null, lastOk: null, next: null, locations: [] }
 
+/** 登录后自动启动。 */
+export const serviceAtLogin: ServiceInfo & { state: 'registered' } = {
+  state: 'registered',
+  boot: false,
+  place: '/home/user/.config/systemd/user/filestore.service',
+  log: 'journalctl --user -u filestore',
+  listen: '127.0.0.1:8080',
+  bootCommand: 'filestore --db /home/user/.local/share/filestore/fs.db service install --boot --listen 127.0.0.1:8080',
+  missingProgram: null,
+  otherDb: null,
+}
+
+/** 开机就启动。 */
+export const serviceAtBoot: ServiceInfo = { ...serviceAtLogin, boot: true, bootCommand: null }
+
+export const serviceUnsupported: ServiceInfo = {
+  state: 'unsupported',
+  reason: '这里连不上 systemd（容器里通常没有它，由别的系统服务运行的也连不上用户的）。要自动启动，用运行 FileStore 的那个办法来设，例如容器的重启策略',
+}
+
 export const settingsData: SettingsData = {
   fs: { name: '家庭库', rootOwner: { uid: 1000, gid: 1000, user: 'user', group: 'user' }, tileSize: '64 MiB', version: 5, createdAt: Date.UTC(2026, 9, 2) },
   metadata: { path: '~/.local/share/filestore/fs.db', size: 38 * 1024 ** 2, integrity: '通过', backup: { last: NOW - 6 * 24 * 3600_000, target: '/mnt/backup/fs.db.bak' } },
   snapshot: snapshotInfo,
   access: { listen: '127.0.0.1:8080', auth: false, webdav: 'http://127.0.0.1:8080/dav/' },
+  service: { state: 'not-registered' },
   defaults: { checkValidFor: { value: 1, unit: 'day' }, compression: true, reserve: { size: { value: 20, unit: 'GiB' }, percent: null }, offlineThreshold: { failures: 5, seconds: 30 }, notifyOffline: true },
   builtinReserve: { size: { value: 1, unit: 'GiB' }, percent: null },
   nodes: [
@@ -79,7 +100,7 @@ export const settingsData: SettingsData = {
 }
 
 /** 设置了登录，监听在非本机地址。 */
-export const settingsRemote: SettingsData = { ...settingsData, access: { listen: '0.0.0.0:8080', auth: true, webdav: 'https://nas.example/dav/' }, metadata: { ...settingsData.metadata, backup: { last: NOW - 3600_000, target: '/mnt/backup/fs.db.bak' } }, snapshot: snapshotFailed }
+export const settingsRemote: SettingsData = { ...settingsData, access: { listen: '0.0.0.0:8080', auth: true, webdav: 'https://nas.example/dav/' }, service: serviceAtBoot, metadata: { ...settingsData.metadata, backup: { last: NOW - 3600_000, target: '/mnt/backup/fs.db.bak' } }, snapshot: snapshotFailed }
 
 /** 刚创建、没有起名字、从未备份。 */
 export const settingsUnnamed: SettingsData = { ...settingsData, fs: { ...settingsData.fs, name: '', rootOwner: { uid: 1000, gid: 1000, user: null, group: null } }, metadata: { ...settingsData.metadata, backup: { last: null, target: null } }, snapshot: snapshotNever, access: { ...settingsData.access, webdav: null } }

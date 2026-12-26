@@ -61,6 +61,40 @@ export interface SnapshotInfo {
   locations: { location: string; count: number; newest: number | null; error: string | null }[]
 }
 
+/** 服务有没有登记给操作系统、由它自动启动。 */
+export type ServiceInfo =
+  | {
+      state: 'registered'
+      /** 开机就启动，不等登录。 */
+      boot: boolean
+      /** 登记在哪里；日志在哪里（文件，或者看日志的命令）。 */
+      place: string
+      log: string
+      /** 自动启动时监听的地址，和正在运行的可能不一样。 */
+      listen: string
+      /** 改成开机就启动要运行的命令；不能改或已经是时为 null。 */
+      bootCommand: string | null
+      /** 登记的程序不在了时，它原来的路径。 */
+      missingProgram: string | null
+      /** 登记的是另一个文件系统时，它的元数据库。 */
+      otherDb: string | null
+    }
+  | { state: 'not-registered' }
+  /** 在这里登记不了 / 看不出来有没有登记：原因。 */
+  | { state: 'unsupported'; reason: string }
+  | { state: 'unknown'; reason: string }
+
+/** 停止之后会不会自己再启动，照登记的情况说。 */
+export function afterStop(s: ServiceInfo | undefined): string {
+  if (s?.state === 'registered' && !s.otherDb) {
+    if (s.missingProgram) return '登记了自动启动，但登记的程序不在了，不会自己再启动。'
+    return `停止后不会马上再启动；${s.boot ? '下次开机时' : '下次登录后'}会自动启动。`
+  }
+  if (s?.state === 'registered' || s?.state === 'not-registered') return '没有给它登记自动启动：除非你另外设了别的办法，停止后不会自己再启动，重启电脑后也不会。'
+  if (s?.state === 'unsupported') return '停止后会不会再启动，由运行它的办法决定，例如容器的重启策略。'
+  return '看不出它有没有登记自动启动，停止后可能会在下次登录或开机时启动。'
+}
+
 /** 设置页的数据形状。写着“后端还没有时不给”的字段留空（undefined）时，视图在那里标“未实现”。 */
 export interface SettingsData {
   fs: {
@@ -81,6 +115,8 @@ export interface SettingsData {
   /** 元数据库快照；后端还没有时不给。读的时候出错时是 { error }。 */
   snapshot?: SnapshotInfo | { error: string }
   access: { listen: string; auth: boolean; webdav: string | null }
+  /** 自动启动的登记；还没有读到时不给。 */
+  service?: ServiceInfo
   /** 整个文件系统的设置现在保存着的值；页面上正在改的在 SettingsDefaults 表单里。后端还没有时不给。 */
   defaults?: SettingsDefaults
   /** 读整个文件系统的设置失败时的原因；这时 defaults 不给，卡片上说明读不到，不当成没实现。 */

@@ -29,6 +29,7 @@ mod repair_api;
 mod reply;
 pub mod rules_api;
 mod server;
+mod service_api;
 mod setup;
 mod snapshot_api;
 mod status_api;
@@ -40,6 +41,7 @@ pub use auth::{check_login, login_from_file};
 pub use filestore_core::events::Events;
 pub use mounts_api::{MountControl, MountFlags, MountInfo, MountStatus};
 pub use server::Server;
+pub use service_api::{Registered, ServiceControl, ServiceState};
 pub use setup::{CreateFn, CreateRequest, serve_setup};
 pub use webdav_api::Webdav;
 
@@ -77,6 +79,8 @@ pub struct Services {
     pub db_path: String,
     /// 管理挂载的能力；没有就没有挂载功能。
     pub mounts: Option<Arc<dyn MountControl>>,
+    /// 看、改自动启动的登记。
+    pub service: Box<dyn ServiceControl>,
     /// `/dav/` 下的 WebDAV 开不开。
     pub webdav: Webdav,
     /// 网页实际监听的地址，界面里显示；`serve` 绑定端口之后填上，创建时留空。
@@ -262,6 +266,8 @@ fn route(svc: &Services, req: &mut Request) -> R {
         "/api/fs/name" => admin_api::fs_name(svc, req),
         "/api/fs/root-owner" => accounts_api::set_root_owner(svc, req),
         "/api/account" => accounts_api::account(req),
+        "/api/service" => service_api::state(svc),
+        "/api/service/register" => service_api::register(svc, req),
         "/api/stop" => admin_api::stop(svc, req),
         _ => Err((404, "not found".into())),
     }

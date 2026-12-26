@@ -69,6 +69,22 @@ if web; then fail "没有登录就启动了"; fi
 login
 until_web "登录后没有启动"
 
+as_user "$F" service uninstall
+
+step "在网页上登记：不影响正在运行的，重启并登录之后自己启动"
+docker exec -d -u user -e XDG_RUNTIME_DIR=/run/user/1100 -e HOME=/home/user -w /home/user "$NAME" "$F" serve
+until_web "没有启动"
+answer=$(docker exec "$NAME" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080
+printf "POST /api/service/register HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Requested-With: filestore\r\nContent-Length: 0\r\n\r\n" >&3
+cat <&3')
+grep -q '"ok":true' <<<"$answer" || fail "$answer"
+web || fail "正在运行的停了"
+docker restart -t 60 "$NAME" >/dev/null
+booted
+if web; then fail "没有登录就启动了"; fi
+login
+until_web "登录后没有启动"
+
 step "开机就启动的，重启之后不登录也在运行"
 as_user bash -c 'printf "[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/other.service'
 as_user systemctl --user enable -q other.service

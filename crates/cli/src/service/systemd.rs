@@ -34,6 +34,36 @@ pub fn check(boot: bool) -> Result<(), Failure> {
     }
 }
 
+/// 正在运行的服务里能不能登记自己（登录后启动）；不能时说明原因。
+pub fn check_here() -> Result<(), Failure> {
+    let scope: &[&str] = if root() { &[] } else { &["--user"] };
+    if tool(
+        "systemctl",
+        &[scope, &["show", "--property=Version"]].concat(),
+    )
+    .is_err()
+    {
+        return Err(
+            "这里连不上 systemd（容器里通常没有它，由别的系统服务运行的也连不上用户的）。要自动启动，\
+             用运行 FileStore 的那个办法来设，例如容器的重启策略"
+                .into(),
+        );
+    }
+    match root() {
+        true => Err(
+            "FileStore 是以 root 运行的，没有“登录后启动”。停止它之后运行 filestore service install --boot，\
+             登记成开机就启动的系统服务"
+                .into(),
+        ),
+        false => Ok(()),
+    }
+}
+
+/// 能不能从登录后启动改成开机就启动：root 登记的本来就是。
+pub fn can_boot() -> bool {
+    !root()
+}
+
 fn path() -> Result<PathBuf, Failure> {
     if root() {
         return Ok(PathBuf::from("/etc/systemd/system").join(UNIT));
@@ -194,22 +224,25 @@ fn others() -> Vec<String> {
 }
 
 /// 打开 linger 影响的不只是这个服务。
-fn tell_opened() {
-    println!(
+fn opened_text() -> Vec<String> {
+    vec![
         "为此打开了 systemd 的 linger：你的用户服务都会开机就启动、退出登录后也不停，不只是 FileStore"
-    );
-    match &others()[..] {
-        [] => println!("  现在没有别的受影响；以后启用的用户服务也会这样"),
-        all => println!("  别的受影响的：{}", all.join("、")),
-    }
-    println!("  卸载，或者不加 --boot 重新登记时会关掉它");
+            .into(),
+        match &others()[..] {
+            [] => "  现在没有别的受影响；以后启用的用户服务也会这样".into(),
+            all => format!("  别的受影响的：{}", all.join("、")),
+        },
+        "  卸载，或者不加 --boot 重新登记时会关掉它".into(),
+    ]
 }
 
-fn tell_closed() {
-    println!("关掉了登记时打开的 linger：你的用户服务恢复成登录后启动、退出登录后停止");
+fn closed_text() -> Vec<String> {
+    let mut said =
+        vec!["关掉了登记时打开的 linger：你的用户服务恢复成登录后启动、退出登录后停止".to_string()];
     if let all @ [_, ..] = &others()[..] {
-        println!("  别的受影响的：{}", all.join("、"));
+        said.push(format!("  别的受影响的：{}", all.join("、")));
     }
+    said
 }
 
 fn text() -> Result<Option<String>, Failure> {
@@ -226,8 +259,9 @@ pub fn read() -> Result<Option<Installed>, Failure> {
     Ok(Some(Installed { plan, boot }))
 }
 
-pub fn write(i: &Installed) -> Result<(), Failure> {
+pub fn write(i: &Installed) -> Result<Vec<String>, Failure> {
     let path = path()?;
+    let mut said = Vec::new();
     let mut ours = text()?.is_some_and(|t| t.contains(LINGER));
     let mut opened = false;
     if !root() {
@@ -240,12 +274,13 @@ pub fn write(i: &Installed) -> Result<(), Failure> {
             (ours, opened) = (true, true);
         } else if !i.boot && on && ours {
             set_linger(false)?;
-            tell_closed();
+            said = closed_text();
             ours = false;
         }
         if !i.boot && lingers() {
-            println!(
+            said.push(
                 "注意：你的用户服务已经设置成开机就启动（linger，不是这里设置的），这个也会开机就启动"
+                    .into(),
             );
         }
     }
@@ -257,9 +292,9 @@ pub fn write(i: &Installed) -> Result<(), Failure> {
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--quiet", UNIT])?;
     if opened {
-        tell_opened();
+        said = opened_text();
     }
-    Ok(())
+    Ok(said)
 }
 
 pub fn start(_: &Installed) -> Result<(), Failure> {
@@ -272,17 +307,17 @@ pub fn stop(_: &Installed) -> Result<(), Failure> {
     systemctl(&["stop", UNIT]).map(drop)
 }
 
-pub fn remove(_: &Installed) -> Result<(), Failure> {
+pub fn remove(_: &Installed) -> Result<Vec<String>, Failure> {
     let linger = text()?.is_some_and(|t| t.contains(LINGER));
     systemctl(&["disable", "--quiet", UNIT])?;
     remove_file(&path()?)?;
     systemctl(&["daemon-reload"])?;
     let _ = systemctl(&["reset-failed", UNIT]);
-    if linger {
-        set_linger(false)?;
-        tell_closed();
+    if !linger {
+        return Ok(Vec::new());
     }
-    Ok(())
+    set_linger(false)?;
+    Ok(closed_text())
 }
 
 pub fn state(_: &Installed) -> State {

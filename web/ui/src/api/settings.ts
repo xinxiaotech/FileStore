@@ -1,5 +1,5 @@
 import { ask, get, post } from '../api'
-import type { SnapshotInfo } from '../model/settings'
+import type { ServiceInfo, SnapshotInfo } from '../model/settings'
 import type { Status } from './status'
 
 /** 检查元数据库的完整性。有问题不算请求失败，结果在返回值里。 */
@@ -14,6 +14,12 @@ export const setFsName = (name: string) => post('/api/fs/name', { name })
 
 /** 让常驻进程停止：先卸载全部挂载，再退出。之后网页就连不上了。 */
 export const stopDaemon = () => post('/api/stop')
+
+/** 服务有没有登记成自动启动。 */
+export const getService = () => get<ServiceInfo>('/api/service')
+
+/** 把正在运行的服务登记成登录后自动启动；不影响正在运行的。 */
+export const registerService = () => post('/api/service/register')
 
 /** 接口给的元数据库快照的情况（字段已转成小驼峰）。间隔 0 是不定期做。 */
 interface SnapshotsReply {
