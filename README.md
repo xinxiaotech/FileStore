@@ -184,4 +184,6 @@ schtasks /Create /TN FileStore /SC ONLOGON /TR "\"C:\Program Files\FileStore\fil
 
 ## 许可证
 
-[MIT](LICENSE)
+FileStore 按 [MIT](LICENSE) 许可发布。编进程序的第三方组件和它们的许可在 [licenses/THIRD-PARTY-LICENSES.txt](licenses/THIRD-PARTY-LICENSES.txt)，随下载的程序附上；`filestore licenses` 和网页的设置页也能看。
+
+Windows 上的挂载使用 [WinFsp](https://github.com/winfsp/winfsp)：WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos。它不包含在 FileStore 里，要另外安装。

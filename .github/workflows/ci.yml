@@ -87,6 +87,8 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+      # 依赖变了而许可说明没有重新生成、或者有许可没确认过的组件时在这里失败。
+      - run: python3 licenses/generate.py --check
       - uses: actions/upload-artifact@v7
         with:
           name: web-ui
@@ -121,14 +123,17 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install --cask macfuse && brew install pkgconf
       - run: cargo build --release -p filestore-cli -p filestore-driver-rclone
+      # 每个包里都带上许可。
+      - run: mkdir package && cp target/release/filestore${{ matrix.exe }} LICENSE licenses/THIRD-PARTY-LICENSES.txt package/
+        shell: bash
       - uses: actions/upload-artifact@v7
         with:
           name: filestore-${{ matrix.os }}
-          path: target/release/filestore${{ matrix.exe }}
+          path: package
           if-no-files-found: error
           retention-days: 3
       # rclone 驱动：程序和说明文件，两个都放进驱动目录的 rclone/ 里。
-      - run: mkdir driver-package && cp target/release/filestore-driver-rclone${{ matrix.exe }} crates/driver-rclone/driver.json driver-package/
+      - run: mkdir driver-package && cp target/release/filestore-driver-rclone${{ matrix.exe }} crates/driver-rclone/driver.json LICENSE licenses/THIRD-PARTY-LICENSES.txt driver-package/
         shell: bash
       - uses: actions/upload-artifact@v7
         with:
@@ -152,8 +157,10 @@ jobs:
         run: choco install winfsp -y --no-progress
       - run: cargo build --release -p filestore-cli --features winfsp
       - run: pwsh -File tests/winfsp/smoke.ps1 target/release/filestore.exe
+      - run: mkdir package && cp target/release/filestore.exe LICENSE licenses/THIRD-PARTY-LICENSES.txt package/
+        shell: bash
       - uses: actions/upload-artifact@v7
         with:
           name: filestore-windows-winfsp
-          path: target/release/filestore.exe
+          path: package
           retention-days: 3

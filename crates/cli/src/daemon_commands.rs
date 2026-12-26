@@ -381,6 +381,7 @@ impl Service {
             | Command::Policy(_)
             | Command::Driver(_)
             | Command::Serve { .. }
+            | Command::Licenses
             | Command::Location(
                 LocationCommand::Add { .. }
                 | LocationCommand::List

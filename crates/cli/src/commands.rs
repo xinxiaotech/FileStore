@@ -2,6 +2,7 @@
 //!
 //! 这里还有没有常驻进程时的 `mounts`，和给 `file`、`debug blob` 打开它们要用的部分。
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,6 +21,19 @@ use crate::open::*;
 use crate::status_cmd::status;
 use crate::tasks_cmd::print_tasks;
 use crate::{blob, files, serve};
+
+/// 两份文件原样写出去；管道的另一头不读了（`| head`）不算失败。
+fn licenses() -> Result<(), Failure> {
+    let text = format!(
+        "{}\n{}",
+        filestore_web::LICENSE,
+        filestore_web::THIRD_PARTY_LICENSES
+    );
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
 
 pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
     let way = cli.command.way();
@@ -86,6 +100,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), Failure> {
         Command::Key(c) => crate::key_cmd::key(db, c),
         Command::File(c) => file(db, c),
         Command::Debug(DebugCommand::Blob(c)) => blob_command(db, c),
+        Command::Licenses => licenses(),
         Command::Serve { listen, webdav } => serve::serve(db, listen, webdav),
         Command::Mount {
             mountpoint,

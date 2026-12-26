@@ -116,6 +116,8 @@ pub enum Command {
         #[arg(long)]
         webdav: bool,
     },
+    /// 显示 FileStore 和其中第三方组件的许可
+    Licenses,
     /// 排查问题用的底层命令
     #[command(subcommand, hide = true)]
     Debug(DebugCommand),
@@ -761,7 +763,7 @@ impl Command {
                 ),
             ) => Here,
             Self::Driver(V::List | V::Enable { .. } | V::Disable { .. } | V::Test { .. }) => Here,
-            Self::Serve { .. } => Here,
+            Self::Serve { .. } | Self::Licenses => Here,
             // 没有常驻进程时，自己就是常驻进程：那时独占。
             Self::Mount { .. } => Daemon,
             // 没有常驻进程时报错；看和去掉自动挂载的记录除外，那是本机配置。
