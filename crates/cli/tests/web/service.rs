@@ -380,24 +380,24 @@ fn commands_coexist_with_a_running_serve() {
     let (c, _) = http(&web_addr, "POST", "/api/tasks/start?task=check", &[X], b"");
     assert_eq!(c, 200);
     let mut listed = String::new();
+    // 前面命令行做的那次检查也在“最近结束的”里，服务自己开始的调和也可能还没有完：等到要的都有了。
+    let complete = |t: &str| {
+        t.matches("结束）：核对 ").count() == 2
+            && t.contains("完整性检查（手动开始，")
+            && t.contains("调和：每 5 分钟一次，下次约 ")
+            && t.contains("回收：每 1 分钟一次，")
+            && t.contains("上次检查（")
+    };
     for _ in 0..1200 {
         let o = run(&["task", "list"]);
         assert!(o.status.success(), "{}", text(&o));
         listed = text(&o);
-        // 前面的任务也在“最近结束的”里：等检查自己结束。
-        if listed.contains("结束）：核对 ") && listed.contains("上次检查（") {
+        if complete(&listed) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(
-        listed.contains("完整性检查（手动开始，")
-            && listed.contains("结束）：核对 ")
-            && listed.contains("调和：每 5 分钟一次，下次约 ")
-            && listed.contains("回收：每 1 分钟一次，")
-            && listed.contains("上次检查（"),
-        "{listed}"
-    );
+    assert!(complete(&listed), "{listed}");
     // 查看状态：转给 serve 回答，看得到存储位置真实的状态。
     for args in [&["location", "status"][..], &["status"]] {
         let o = run(args);
