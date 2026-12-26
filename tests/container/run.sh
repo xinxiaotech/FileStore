@@ -1,11 +1,11 @@
 #!/bin/bash
 # 用真的 Docker 试一遍 container/ 里的镜像和 compose 文件。需要 Linux、Docker、curl 和 /dev/fuse。
 # 先构建镜像：docker build -f container/Dockerfile -t filestore .
-# 用法：tests/container/run.sh        临时目录建在 /var/tmp，做完删掉
+# 用法：tests/container/run.sh        临时目录建在 /tmp（较新的 Ubuntu 不让挂载到 /var/tmp 下面），做完删掉
 set -euo pipefail
 cd "$(dirname "$0")/../../container"
 
-T="$(mktemp -d /var/tmp/filestore-container.XXXXXX)"
+T="$(mktemp -d /tmp/filestore-container.XXXXXX)"
 export COMPOSE_PROJECT_NAME=filestore-test
 export FILESTORE_USER="$(id -u):$(id -g)" FILESTORE_AUTH=me:secret FILESTORE_LISTEN=127.0.0.1:18080
 export FILESTORE_DATA="$T/data" FILESTORE_DISKS="$T/disks" FILESTORE_MOUNTS="$T/mounts"

@@ -2,7 +2,7 @@
 
 适合 NAS 和已经用 Docker 管理其他服务的 Linux 机器：开机启动、意外退出后重启都由 Docker 负责，不往系统里装别的东西。macOS 和 Windows 上请直接运行程序：那里的 Docker 在虚拟机里，挂载出来的目录宿主机用不了，读写宿主机的盘也绕远。
 
-每一步后面标着有没有试过。**试过**是指在 Ubuntu 24.04 的虚拟机上用 Docker 29 试过，插盘是用挂载一个新的文件系统代替的；没有在真的 NAS 系统上试过。
+每一步后面标着有没有试过。**试过**是指在 Ubuntu 24.04 和 26.04 的虚拟机上用 Docker 29 试过，插盘是用挂载一个新的文件系统代替的；没有在真的 NAS 系统上试过。
 
 ## 1. 构建镜像
 
@@ -52,14 +52,14 @@ docker compose up -d
 先建放挂载点的目录，和里面当挂载点的空目录。挂载点必须是它里面的子目录，不能是它自己：
 
 ```sh
-sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/filestore-mounts /srv/filestore-mounts/files
+sudo install -d -o "$(id -u)" -g "$(id -g)" /media/filestore /media/filestore/files
 ```
 
-运行容器的用户要在宿主机的 `/etc/passwd` 里，随便写的 uid 不能挂载。路径不一样的话，改 `.env` 里的 `FILESTORE_MOUNTS`。然后启动，并挂载一次（试过）：
+运行容器的用户要在宿主机的 `/etc/passwd` 里，随便写的 uid 不能挂载。路径不一样的话，改 `.env` 里的 `FILESTORE_MOUNTS`。较新的 Ubuntu 用 AppArmor 限制 `fusermount3`，只能挂载到家目录、`/mnt`、`/media`、`/tmp` 下面；放在 `/srv` 这样的地方会报 `Permission denied`（在 Ubuntu 26.04 上试过）。然后启动，并挂载一次（试过）：
 
 ```sh
 docker compose -f compose.yaml -f compose.mount.yaml up -d
-docker compose exec filestore filestore mount /srv/filestore-mounts/files --auto-mount
+docker compose exec filestore filestore mount /media/filestore/files --auto-mount
 ```
 
 也可以在网页的“访问方式”页挂载。`--auto-mount` 让它以后随容器启动自动挂载；容器被强杀之后重新启动，也会自己恢复（试过）。要让别的用户也能用，加上 `--allow-other`（试过）。
